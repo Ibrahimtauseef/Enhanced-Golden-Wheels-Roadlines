@@ -1,0 +1,1190 @@
+export type Role = 'CONSIGNOR' | 'TRANSPORTER' | 'ADMIN';
+export type KycStatus = 'PENDING' | 'IN_REVIEW' | 'APPROVED' | 'REJECTED';
+export type LoadStatus =
+  | 'DRAFT'
+  | 'OPEN'
+  | 'NEGOTIATING'
+  | 'BOOKED'
+  | 'IN_TRANSIT'
+  | 'DELIVERED'
+  | 'CANCELLED'
+  | 'DISPUTED';
+export type BidStatus = 'PENDING' | 'COUNTERED' | 'ACCEPTED' | 'REJECTED' | 'WITHDRAWN';
+export type EwayBillStatus = 'NOT_LINKED' | 'PENDING_VALIDATION' | 'VALIDATED' | 'INVALID' | 'EXPIRED';
+export type EscrowType = 'DEPOSIT' | 'FEE' | 'RELEASE' | 'REFUND';
+export type DocType =
+  | 'RC'
+  | 'PERMIT'
+  | 'INSURANCE'
+  | 'PUC'
+  | 'DL'
+  | 'GST'
+  | 'PAN'
+  | 'POD'
+  | 'CHASSIS_RUB'
+  | 'DRIVER_PHOTO'
+  | 'TRUCK_PHOTO';
+export type DisputeStatus = 'OPEN' | 'UNDER_REVIEW' | 'RESOLVED';
+export type ChassisStatus = 'PENDING' | 'VERIFIED' | 'RERUB_REQUESTED';
+export type DriverVerificationStatus =
+  | 'NOT_STARTED'
+  | 'CONSENT_REQUIRED'
+  | 'PENDING'
+  | 'VERIFIED'
+  | 'MISMATCH'
+  | 'EXPIRED'
+  | 'MANUAL_REVIEW'
+  | 'UNAVAILABLE'
+  | 'REJECTED';
+export type VehicleClassCode = 'LMV' | 'MGV' | 'HMV' | 'TRANS' | 'TRAILER';
+
+export interface User {
+  id: string;
+  phone: string;
+  name: string;
+  role: Role;
+  companyId: string;
+  otpVerifiedAt?: string;
+  createdAt: string;
+}
+
+export interface Company {
+  id: string;
+  name: string;
+  gstin: string;
+  pan: string;
+  city: string;
+  primaryOriginCity?: string;
+  primaryDestCity?: string;
+  kyc: KycStatus;
+  rating: number;
+  reviewCount?: number;
+  entityMismatchNote?: string;
+}
+
+export interface DocumentRecord {
+  id: string;
+  type: DocType;
+  title: string;
+  fileKey: string;
+  vehicleId?: string;
+  driverId?: string;
+  tripId?: string;
+  companyId?: string;
+  mimeType?: string;
+  previewDataUrl?: string;
+  expiresAt?: string;
+  uploadedBy?: string;
+  status: KycStatus;
+  reviewNote?: string;
+  uploadedAt: string;
+  vehicle?: Vehicle;
+  company?: Company;
+  driver?: Driver;
+}
+
+export type ExpirySeverity = 'EXPIRED' | 'CRITICAL' | 'WARNING';
+export type ExpiryEntityKind = 'VEHICLE' | 'DRIVER' | 'DOCUMENT';
+
+export interface ExpiryAlertItem {
+  id: string;
+  entityKind: ExpiryEntityKind;
+  entityId: string;
+  companyId: string;
+  companyName: string;
+  docType: DocType | 'PERMIT' | 'DL';
+  title: string;
+  subjectLabel: string;
+  expiresAt: string;
+  daysRemaining: number;
+  severity: ExpirySeverity;
+  actionUrl: string;
+}
+
+export interface ExpiryAlertsResponse {
+  summary: {
+    total: number;
+    expired: number;
+    critical: number;
+    warning: number;
+  };
+  alerts: ExpiryAlertItem[];
+}
+
+export interface Driver {
+  id: string;
+  name: string;
+  phone: string;
+  dlNumberMasked: string;
+  companyId: string;
+  companyName: string;
+  authorizedClasses: VehicleClassCode[];
+  dlValidUntil: string;
+  status: DriverVerificationStatus;
+  rating?: number;
+  reviewCount?: number;
+  consentAccepted: boolean;
+  consentAt?: string;
+  consentVersion?: string;
+  consentPurpose?: string;
+  checkedAt?: string;
+  sourceLabel?: string;
+  reviewNote?: string;
+  createdAt: string;
+}
+
+export interface GpsRouteHistoryEntry {
+  originCity: string;
+  destCity: string;
+  originLat: number;
+  originLng: number;
+  destLat: number;
+  destLng: number;
+  tripsCount: number;
+  lastSeenAt: string;
+  source: 'GPS_PROVIDER_API' | 'GOOGLE_MAPS_HISTORY' | 'REGISTERED_ROUTE';
+}
+
+export interface Vehicle {
+  id: string;
+  regNo: string;
+  category: string;
+  capacityMt: number;
+  ownerId: string;
+  ownerName: string;
+  ownerContactName?: string;
+  ownerPhone?: string;
+  kyc: KycStatus;
+  vahanStatus: 'MATCHED' | 'NAME_MISMATCH' | 'PENDING_CHECK';
+  vahanOwnerName: string;
+  vahanConsentAt?: string;
+  vahanConsentVersion?: string;
+  vahanConsentPurpose?: string;
+  vahanCheckedAt?: string;
+  vahanSource?: string;
+  parivahanSyncStatus?: 'SYNCED' | 'PENDING' | 'MISMATCH';
+  parivahanLastSyncedAt?: string;
+  parivahanRto?: string;
+  parivahanRef?: string;
+  parivahanMode?: 'LIVE_API' | 'SANDBOX_GATEWAY';
+  morthDriverSyncStatus?: 'SYNCED' | 'PENDING' | 'EXPIRED';
+  morthLastSyncedAt?: string;
+  requiredDriverClass?: VehicleClassCode;
+  chassisNo: string;
+  chassisMasked?: string;
+  chassisStatus: ChassisStatus;
+  chassisNote?: string;
+  permitUntil: string;
+  batchId?: string;
+  driverId?: string;
+  driverName?: string;
+  driverPhone?: string;
+  isAvailable?: boolean;
+  availableCity?: string;
+  preferredDest?: string;
+  availableFrom?: string;
+  indicativeRatePaise?: number;
+  currentLat?: number;
+  currentLng?: number;
+  currentLocationLabel?: string;
+  gpsUpdatedAt?: string;
+  gpsRouteHistory?: GpsRouteHistoryEntry[];
+  createdAt: string;
+  documents?: DocumentRecord[];
+}
+
+export interface TruckDirectoryItem {
+  id: string;
+  regNo: string;
+  category: string;
+  capacityMt: number;
+  ownerId: string;
+  ownerName: string;
+  ownerContactName?: string;
+  ownerPhone?: string;
+  ownerRating: number;
+  ownerReviewCount?: number;
+  kyc: KycStatus;
+  vahanStatus: 'MATCHED' | 'NAME_MISMATCH' | 'PENDING_CHECK';
+  chassisStatus: ChassisStatus;
+  chassisMasked: string;
+  permitUntil: string;
+  requiredDriverClass: VehicleClassCode;
+  driverId?: string;
+  driverName?: string;
+  driverPhone?: string;
+  driverRating?: number;
+  driverReviewCount?: number;
+  driverVerified: boolean;
+  parivahanSyncStatus?: 'SYNCED' | 'PENDING' | 'MISMATCH';
+  morthDriverSyncStatus?: 'SYNCED' | 'PENDING' | 'EXPIRED';
+  availableCity: string;
+  preferredDest: string;
+  availableFrom: string;
+  indicativeRatePaise: number;
+  currentLat?: number;
+  currentLng?: number;
+  currentLocationLabel?: string;
+  gpsUpdatedAt?: string;
+  distanceFromSourceKm?: number;
+  within10Km?: boolean;
+  routeMatched?: boolean;
+  routeMatchType?: 'EXACT_ROUTE' | 'RETURN_ROUTE' | 'GPS_ENDPOINT' | 'ORIGIN_ONLY';
+  routeMatchScore?: number;
+  usualRoutes?: string[];
+  matchReason: string;
+  contactsLocked?: boolean;
+}
+
+export interface ParivahanVehicleVerifyResult {
+  verified: boolean;
+  mode: 'LIVE_API' | 'SANDBOX_GATEWAY';
+  regNo: string;
+  compactRegNo: string;
+  chassisNo: string;
+  chassisMasked: string;
+  rcActive: boolean;
+  chassisMatched: boolean;
+  vahanStatus: 'MATCHED' | 'NAME_MISMATCH' | 'PENDING_CHECK';
+  chassisStatus: ChassisStatus;
+  parivahanSyncStatus: 'SYNCED' | 'PENDING' | 'MISMATCH';
+  rtoCode: string;
+  rtoOffice: string;
+  registeredOwner: string;
+  ownerMatches: boolean;
+  makerModel: string;
+  vehicleClass: string;
+  fuelType: string;
+  permitUntil: string;
+  fitnessUntil: string;
+  insuranceUntil: string;
+  parivahanRef: string;
+  sourceLabel: string;
+  checkedAt: string;
+  message: string;
+  vehicle?: Vehicle;
+}
+
+export interface LoadRecommendedTruck {
+  id: string;
+  regNo: string;
+  category: string;
+  capacityMt: number;
+  ownerId: string;
+  ownerName: string;
+  isOwnFleet: boolean;
+  availableCity: string;
+  preferredDest: string;
+  distanceFromSourceKm?: number;
+  routeMatched: boolean;
+  routeMatchType: 'EXACT_ROUTE' | 'RETURN_ROUTE' | 'GPS_ENDPOINT' | 'ORIGIN_ONLY';
+  usualRoutes?: string[];
+  bodyTypeMatched: boolean;
+  capacityFit: boolean;
+  materialFit: boolean;
+  fitScore: number;
+  fitReasons: string[];
+  kyc: KycStatus;
+  ownerPhone?: string;
+  driverName?: string;
+  driverPhone?: string;
+  contactsLocked?: boolean;
+}
+
+export interface RecommendedLoad {
+  load: Load;
+  matchScore: number;
+  matchReasons: string[];
+  matchedVehicleRegNo?: string;
+  corridorMatchType?: 'EXACT_PRIMARY' | 'RETURN_CORRIDOR' | 'HISTORY_EXACT' | 'PREFERENCE' | 'CITY_ONLY';
+  predictedPrimaryRoute?: string;
+  recommendedBodySummary?: string;
+  recommendedTrucks?: LoadRecommendedTruck[];
+}
+
+export interface TransporterLoadSearchItem {
+  load: Load;
+  matchScore: number;
+  routeMatchType: 'EXACT_ROUTE' | 'RETURN_CORRIDOR' | 'ORIGIN_NEARBY' | 'DEST_MATCH' | 'CORRIDOR_OPEN';
+  matchReasons: string[];
+  recommendedBodySummary: string;
+  recommendedTrucks: LoadRecommendedTruck[];
+}
+
+export interface TransporterLoadSearchResponse {
+  originCity: string;
+  destCity: string;
+  vehicleType: string;
+  material: string;
+  exactRouteCount: number;
+  totalCount: number;
+  fallbackUsed: boolean;
+  items: TransporterLoadSearchItem[];
+}
+
+export interface HistoricalFreightPoint {
+  month: string;
+  ratePerMtPaise: number;
+  tripRatePaise: number;
+  volumeLoads: number;
+}
+
+export interface CorridorFixture {
+  code: string;
+  route: string;
+  vehicleType: string;
+  weightMt: number;
+  agreedPaise: number;
+  perMtPaise: number;
+  settledAt: string;
+  isLiveBooking?: boolean;
+}
+
+export interface MarketBenchmark {
+  distanceKm: number;
+  lowPaise: number;
+  midPaise: number;
+  highPaise: number;
+  perMtMidPaise: number;
+  perKmMidPaise?: number;
+  industryMedianPaise?: number;
+  vehicleMultiplierLabel?: string;
+  dieselIndexNote?: string;
+  sixMonthChangePct?: number;
+  history?: HistoricalFreightPoint[];
+  recentFixtures?: CorridorFixture[];
+}
+
+export interface Load {
+  id: string;
+  code: string;
+  consignorId: string;
+  consignorName: string;
+  originCity: string;
+  originAddress: string;
+  destCity: string;
+  destAddress: string;
+  distanceKm: number;
+  material: string;
+  hsn: string;
+  weightMt: number;
+  vehicleType: string;
+  handlingNotes?: string;
+  budgetPaise: number;
+  loadingAt: string;
+  status: LoadStatus;
+  ewayBillNumber?: string;
+  ewayBillStatus?: EwayBillStatus;
+  ewayBillValidUntil?: string;
+  ewayBillCheckedAt?: string;
+  ewayBillSource?: string;
+  ewayBillNote?: string;
+  createdAt: string;
+  bidCount?: number;
+  pendingBidCount?: number;
+  bookingId?: string;
+  bookingCode?: string;
+  advancePaid?: boolean;
+  advancePercent?: number;
+  tripId?: string;
+  myLatestBid?: Bid;
+  recommendedBodySummary?: string;
+  recommendedTrucks?: LoadRecommendedTruck[];
+}
+
+export interface Bid {
+  id: string;
+  loadId: string;
+  transporterId: string;
+  transporterName: string;
+  transporterRating: number;
+  transporterReviewCount?: number;
+  proposedByRole: 'CONSIGNOR' | 'TRANSPORTER';
+  amountPaise: number;
+  advancePercent?: number;
+  status: BidStatus;
+  parentBidId?: string;
+  note?: string;
+  createdAt: string;
+}
+
+export interface Booking {
+  id: string;
+  code: string;
+  loadId: string;
+  transporterCompanyId?: string;
+  transporterUserId?: string;
+  vehicleId?: string;
+  driverId?: string;
+  driverName?: string;
+  driverPhone?: string;
+  agreedPaise: number;
+  advancePercent?: number;
+  advancePaise: number;
+  balancePaise: number;
+  razorpayOrderId?: string;
+  advancePaid: boolean;
+  balanceReleased: boolean;
+  ownerAccepted?: boolean;
+  ownerAcceptedAt?: string;
+  ownerAcceptedBy?: string;
+  ownerConditionsNote?: string;
+  ownerContactName?: string;
+  ownerPhone?: string;
+  contactsUnlocked?: boolean;
+  contactsLockReason?: string;
+  createdAt: string;
+  load?: Load;
+  vehicle?: Vehicle;
+  tripId?: string;
+}
+
+export function getAdvancePercent(item?: {
+  advancePercent?: number;
+  agreedPaise?: number;
+  advancePaise?: number;
+} | null): number {
+  if (!item) return 15;
+  if (typeof item.advancePercent === 'number' && Number.isFinite(item.advancePercent)) {
+    return item.advancePercent;
+  }
+  if (
+    typeof item.agreedPaise === 'number' &&
+    item.agreedPaise > 0 &&
+    typeof item.advancePaise === 'number'
+  ) {
+    return Math.round((item.advancePaise * 100) / item.agreedPaise);
+  }
+  return 15;
+}
+
+export interface EscrowEntry {
+  id: string;
+  bookingId: string;
+  bookingCode: string;
+  type: EscrowType;
+  amountPaise: number;
+  paymentRef: string;
+  note: string;
+  createdAt: string;
+}
+
+export interface TripMilestone {
+  key: 'LOADED' | 'IN_TRANSIT' | 'BORDER_CROSSED' | 'AT_DESTINATION' | 'DELIVERED';
+  label: string;
+  location: string;
+  completedAt?: string;
+}
+
+export interface GpsPing {
+  id: string;
+  tripId: string;
+  lat: number;
+  lng: number;
+  locationLabel: string;
+  speedKmph: number;
+  at: string;
+}
+
+export interface Trip {
+  id: string;
+  bookingId: string;
+  vehicleId: string;
+  startedAt?: string;
+  deliveredAt?: string;
+  etaText: string;
+  receiverName?: string;
+  podFileKey?: string;
+  milestones: TripMilestone[];
+  pings: GpsPing[];
+  booking?: Booking;
+  load?: Load;
+  vehicle?: Vehicle;
+}
+
+export interface TripInvoiceData {
+  invoiceNumber: string;
+  invoiceDateIso: string;
+  generatedAtIso: string;
+  tripId: string;
+  bookingId: string;
+  bookingCode: string;
+  loadCode: string;
+  sacCode: string;
+  sacDescription: string;
+  taxMechanism: string;
+  supplyType: 'INTRA_STATE' | 'INTER_STATE';
+  placeOfSupply: string;
+  supplier: {
+    companyId: string;
+    name: string;
+    gstin: string;
+    pan: string;
+    city: string;
+    stateName: string;
+    stateCode: string;
+  };
+  recipient: {
+    companyId: string;
+    name: string;
+    gstin: string;
+    pan: string;
+    city: string;
+    address: string;
+    stateName: string;
+    stateCode: string;
+  };
+  consignment: {
+    originCity: string;
+    originAddress: string;
+    destCity: string;
+    destAddress: string;
+    distanceKm: number;
+    material: string;
+    hsn: string;
+    weightMt: number;
+    vehicleType: string;
+    vehicleRegNo: string;
+    driverName: string;
+    driverPhone: string;
+    startedAt?: string;
+    deliveredAt: string;
+    receiverName: string;
+    podFileKey: string;
+  };
+  financials: {
+    baseFreightPaise: number;
+    perMtRatePaise: number;
+    perKmRatePaise: number;
+    gstRatePercent: number;
+    cgstRatePercent: number;
+    sgstRatePercent: number;
+    igstRatePercent: number;
+    cgstPaise: number;
+    sgstPaise: number;
+    igstPaise: number;
+    totalTaxPaise: number;
+    grandTotalPaise: number;
+    advancePercent?: number;
+    advancePaise: number;
+    advancePaid: boolean;
+    advanceRef?: string;
+    balancePercent?: number;
+    balancePaise: number;
+    balanceReleased: boolean;
+    balanceRef?: string;
+    hasOpenDispute: boolean;
+    escrowNetPaidPaise: number;
+    amountInWords: string;
+  };
+}
+
+export interface Dispute {
+  id: string;
+  bookingId: string;
+  bookingCode: string;
+  raisedById: string;
+  raisedByName: string;
+  raisedByRole: Role;
+  reason: string;
+  description: string;
+  evidenceKeys: string[];
+  status: DisputeStatus;
+  resolution?: string;
+  decision?: 'RELEASE' | 'REFUND' | 'SPLIT';
+  splitTransporterPaise?: number;
+  splitConsignorPaise?: number;
+  resolvedAt?: string;
+  createdAt: string;
+  booking?: Booking;
+  load?: Load;
+  trip?: Trip;
+}
+
+export interface AuditLog {
+  id: string;
+  actorId: string;
+  actorName: string;
+  action: string;
+  entity: string;
+  entityId: string;
+  meta?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface FleetBatch {
+  id: string;
+  code: string;
+  title: string;
+  corridor: string;
+  totalCount: number;
+  approvedCount: number;
+  finalizedAt?: string;
+  authorizedBy?: string;
+}
+
+export interface NotificationItem {
+  id: string;
+  role: Role;
+  companyId?: string;
+  title: string;
+  body: string;
+  category: 'BID' | 'ESCROW' | 'TRIP' | 'KYC' | 'DISPUTE' | 'SUPPORT' | 'MATCH';
+  targetUrl: string;
+  read: boolean;
+  createdAt: string;
+}
+
+export interface Review {
+  id: string;
+  tripId: string;
+  bookingId: string;
+  loadId: string;
+  loadCode: string;
+  route: string;
+  reviewerId: string;
+  reviewerName: string;
+  transporterCompanyId: string;
+  transporterName: string;
+  driverId?: string;
+  driverName?: string;
+  transporterRating: number;
+  driverRating: number;
+  comment: string;
+  tags: string[];
+  createdAt: string;
+}
+
+export interface RoutePreference {
+  companyId: string;
+  primaryOriginCity?: string;
+  primaryDestCity?: string;
+  originCities: string[];
+  destCities: string[];
+  vehicleTypes: string[];
+  browserPushEnabled: boolean;
+  updatedAt: string;
+}
+
+export type HeatSignal = 'HIGH_DEMAND' | 'BALANCED' | 'SURPLUS_FLEET';
+
+export interface RegionHeatCell {
+  id: 'WEST' | 'SOUTH' | 'NORTH' | 'EAST' | 'CENTRAL';
+  name: string;
+  nameHi: string;
+  hubsLabel: string;
+  availableLoads: number;
+  totalLoads: number;
+  availableTonnageMt: number;
+  activeTransporters: number;
+  activeTrucks: number;
+  readyTrucks: number;
+  avgBudgetPaise: number;
+  loadToTruckRatio: number;
+  demandIntensity: number;
+  supplyIntensity: number;
+  signal: HeatSignal;
+  topCorridors: string[];
+}
+
+export interface CityHeatCell {
+  city: string;
+  regionId: 'WEST' | 'SOUTH' | 'NORTH' | 'EAST' | 'CENTRAL';
+  availableLoads: number;
+  totalLoads: number;
+  availableTonnageMt: number;
+  activeTransporters: number;
+  activeTrucks: number;
+  readyTrucks: number;
+  avgBudgetPaise: number;
+  signal: HeatSignal;
+}
+
+export interface MarketHeatMapData {
+  generatedAt: string;
+  totals: {
+    availableLoads: number;
+    availableTonnageMt: number;
+    activeTransporters: number;
+    activeTrucks: number;
+  };
+  regions: RegionHeatCell[];
+  cities: CityHeatCell[];
+}
+
+export function formatINR(paise: number): string {
+  const rupees = Math.round(paise / 100);
+  return new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency: 'INR',
+    maximumFractionDigits: 0,
+  }).format(rupees);
+}
+
+export function formatDateIN(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return d.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+export function formatDateTimeIN(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return d.toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function daysUntil(iso: string): number {
+  return Math.ceil((new Date(iso).getTime() - Date.now()) / 86400000);
+}
+
+export function maskIdentifier(val: string, prefix = 4, suffix = 4): string {
+  const clean = val.replace(/\s+/g, '');
+  if (clean.length <= prefix + suffix) return clean;
+  return `${clean.slice(0, prefix)}••••${clean.slice(-suffix)}`;
+}
+
+export function requiredClassForVehicle(category: string, capacityMt: number): VehicleClassCode {
+  const cat = category.toLowerCase();
+  if (
+    cat.includes('trailer') ||
+    cat.includes('puller') ||
+    cat.includes('low-bed') ||
+    cat.includes('high-bed') ||
+    capacityMt >= 40
+  ) {
+    return 'TRAILER';
+  }
+  if (
+    capacityMt >= 18 ||
+    cat.includes('32ft') ||
+    cat.includes('multi-axle') ||
+    cat.includes('10-wheeler') ||
+    cat.includes('12-wheeler') ||
+    cat.includes('14-wheeler') ||
+    cat.includes('16-wheeler') ||
+    cat.includes('18-wheeler') ||
+    cat.includes('dumper') ||
+    cat.includes('hyva') ||
+    cat.includes('bulker')
+  ) {
+    return 'HMV';
+  }
+  return 'TRANS';
+}
+
+export interface VehicleEligibilityResult {
+  eligible: boolean;
+  vahanConsentRecorded: boolean;
+  vahanMatched: boolean;
+  kycApproved: boolean;
+  permitValid: boolean;
+  reasons: string[];
+  reason: string;
+}
+
+export function evaluateVehicleEligibility(
+  vehicle: Pick<Vehicle, 'regNo' | 'kyc' | 'vahanStatus' | 'vahanConsentAt' | 'permitUntil'>
+): VehicleEligibilityResult {
+  const vahanConsentRecorded = Boolean(vehicle.vahanConsentAt);
+  const vahanMatched = vehicle.vahanStatus === 'MATCHED';
+  const kycApproved = vehicle.kyc === 'APPROVED';
+  const permitValid = new Date(vehicle.permitUntil).getTime() > Date.now();
+
+  const reasons: string[] = [];
+  if (!vahanConsentRecorded) {
+    reasons.push('Fleet owner consent for Vahan RC lookup has not been recorded.');
+  }
+  if (!vahanMatched) {
+    reasons.push(
+      vehicle.vahanStatus === 'NAME_MISMATCH'
+        ? 'Vahan RC registered owner does not match fleet KYC entity.'
+        : 'Vahan RC registry lookup is still pending.'
+    );
+  }
+  if (!kycApproved) {
+    reasons.push(`Vehicle KYC status is ${vehicle.kyc.replace(/_/g, ' ')} (requires APPROVED).`);
+  }
+  if (!permitValid) {
+    reasons.push('National Permit validity has expired.');
+  }
+
+  return {
+    eligible: reasons.length === 0,
+    vahanConsentRecorded,
+    vahanMatched,
+    kycApproved,
+    permitValid,
+    reasons,
+    reason:
+      reasons.length === 0
+        ? `Eligible (${vehicle.regNo} Vahan RC consented & matched, KYC approved)`
+        : reasons[0],
+  };
+}
+
+export interface DriverEligibilityResult {
+  eligible: boolean;
+  consentRecorded: boolean;
+  sarathiVerified: boolean;
+  validDate: boolean;
+  classMatched: boolean;
+  reason: string;
+  requiredClass: VehicleClassCode;
+}
+
+export function evaluateDriverEligibility(
+  driver: Pick<Driver, 'status' | 'consentAccepted' | 'dlValidUntil' | 'authorizedClasses'>,
+  vehicle: Pick<Vehicle, 'category' | 'capacityMt' | 'requiredDriverClass'>
+): DriverEligibilityResult {
+  const reqClass =
+    vehicle.requiredDriverClass ?? requiredClassForVehicle(vehicle.category, vehicle.capacityMt);
+
+  const consentRecorded = Boolean(driver.consentAccepted);
+  const sarathiVerified = driver.status === 'VERIFIED';
+  const validDate = new Date(driver.dlValidUntil).getTime() > Date.now();
+  const classes = driver.authorizedClasses || [];
+  const classMatched =
+    reqClass === 'TRAILER'
+      ? classes.includes('TRAILER') || (classes.includes('HMV') && classes.includes('TRANS'))
+      : reqClass === 'HMV'
+      ? classes.includes('HMV') || classes.includes('TRAILER')
+      : classes.includes('TRANS') || classes.includes('HMV') || classes.includes('TRAILER');
+
+  if (!consentRecorded) {
+    return {
+      eligible: false,
+      consentRecorded,
+      sarathiVerified,
+      validDate,
+      classMatched,
+      reason: 'Driver consent must be captured and verified via Sarathi Parivahan before dispatch.',
+      requiredClass: reqClass,
+    };
+  }
+
+  if (!sarathiVerified) {
+    return {
+      eligible: false,
+      consentRecorded,
+      sarathiVerified,
+      validDate,
+      classMatched,
+      reason: `Driver licence status is ${driver.status.replace(/_/g, ' ')} (requires VERIFIED).`,
+      requiredClass: reqClass,
+    };
+  }
+  if (!validDate) {
+    return {
+      eligible: false,
+      consentRecorded,
+      sarathiVerified,
+      validDate,
+      classMatched,
+      reason: 'Driver transport validity has expired.',
+      requiredClass: reqClass,
+    };
+  }
+
+  if (!classMatched) {
+    return {
+      eligible: false,
+      consentRecorded,
+      sarathiVerified,
+      validDate,
+      classMatched,
+      reason: `Vehicle requires ${reqClass} class; driver holds [${classes.join(', ') || 'None'}].`,
+      requiredClass: reqClass,
+    };
+  }
+
+  return {
+    eligible: true,
+    consentRecorded,
+    sarathiVerified,
+    validDate,
+    classMatched,
+    reason: `Eligible (${classes.join(', ')} covers ${reqClass})`,
+    requiredClass: reqClass,
+  };
+}
+
+export interface IndianCityGroup {
+  label: string;
+  cities: string[];
+}
+
+export const INDIAN_CITY_GROUPS: IndianCityGroup[] = [
+  {
+    label: 'Major Metros & National Freight Hubs',
+    cities: [
+      'Mumbai',
+      'Navi Mumbai (JNPT)',
+      'Pune',
+      'Delhi',
+      'Gurugram',
+      'Noida',
+      'Ahmedabad',
+      'Surat',
+      'Bengaluru',
+      'Chennai',
+      'Hyderabad',
+      'Kolkata',
+    ],
+  },
+  {
+    label: 'West India (Maharashtra · Gujarat · Goa)',
+    cities: [
+      'Thane',
+      'Bhiwandi',
+      'Nashik',
+      'Aurangabad',
+      'Nagpur',
+      'Kolhapur',
+      'Solapur',
+      'Satara',
+      'Sangli',
+      'Ahmednagar',
+      'Jalgaon',
+      'Ratnagiri',
+      'Vadodara',
+      'Bharuch',
+      'Ankleshwar',
+      'Vapi',
+      'Hazira',
+      'Rajkot',
+      'Jamnagar',
+      'Morbi',
+      'Bhavnagar',
+      'Mundra',
+      'Kandla (Gandhidham)',
+      'Mehsana',
+      'Sanand',
+      'Goa (Verna / Vasco)',
+    ],
+  },
+  {
+    label: 'North & NCR (HR · PB · RJ · UP · UK · HP · JK)',
+    cities: [
+      'Faridabad',
+      'Ghaziabad',
+      'Greater Noida',
+      'Manesar',
+      'Bhiwadi',
+      'Neemrana',
+      'Panipat',
+      'Sonipat',
+      'Ambala',
+      'Hisar',
+      'Rohtak',
+      'Chandigarh',
+      'Baddi',
+      'Ludhiana',
+      'Jalandhar',
+      'Amritsar',
+      'Bathinda',
+      'Haridwar',
+      'Rudrapur',
+      'Dehradun',
+      'Jaipur',
+      'Jodhpur',
+      'Udaipur',
+      'Kota',
+      'Ajmer',
+      'Alwar',
+      'Bikaner',
+      'Agra',
+      'Kanpur',
+      'Lucknow',
+      'Varanasi',
+      'Prayagraj',
+      'Meerut',
+      'Moradabad',
+      'Bareilly',
+      'Gorakhpur',
+      'Aligarh',
+      'Jammu',
+    ],
+  },
+  {
+    label: 'South India (KA · TN · TS · AP · KL)',
+    cities: [
+      'Hosur',
+      'Mysuru',
+      'Mangaluru',
+      'Hubballi-Dharwad',
+      'Belagavi',
+      'Ballari',
+      'Tumakuru',
+      'Sriperumbudur',
+      'Coimbatore',
+      'Tiruppur',
+      'Salem',
+      'Madurai',
+      'Tiruchirappalli',
+      'Erode',
+      'Vellore',
+      'Thoothukudi (Tuticorin)',
+      'Krishnapatnam',
+      'Secunderabad',
+      'Warangal',
+      'Nizamabad',
+      'Vijayawada',
+      'Visakhapatnam',
+      'Guntur',
+      'Tirupati',
+      'Kakinada',
+      'Nellore',
+      'Kurnool',
+      'Kochi',
+      'Thiruvananthapuram',
+      'Kozhikode',
+      'Thrissur',
+      'Palakkad',
+    ],
+  },
+  {
+    label: 'Central India (MP · Chhattisgarh)',
+    cities: [
+      'Indore',
+      'Pithampur',
+      'Bhopal',
+      'Jabalpur',
+      'Gwalior',
+      'Ujjain',
+      'Dewas',
+      'Satna',
+      'Singrauli',
+      'Raipur',
+      'Bhilai',
+      'Bilaspur',
+      'Korba',
+      'Raigarh',
+    ],
+  },
+  {
+    label: 'East & North-East (WB · JH · OD · BR · AS)',
+    cities: [
+      'Haldia',
+      'Howrah',
+      'Durgapur',
+      'Asansol',
+      'Maldah',
+      'Bardhaman',
+      'Murshidabad',
+      'Rampurhat',
+      'Kharagpur',
+      'Siliguri',
+      'Jamshedpur',
+      'Ranchi',
+      'Dhanbad',
+      'Bokaro',
+      'Hazaribagh',
+      'Bhubaneswar',
+      'Cuttack',
+      'Rourkela',
+      'Paradip',
+      'Angul',
+      'Jharsuguda',
+      'Sambalpur',
+      'Kalinganagar',
+      'Patna',
+      'Muzaffarpur',
+      'Gaya',
+      'Guwahati',
+      'Silchar',
+      'Dibrugarh',
+    ],
+  },
+];
+
+export const INDIAN_CITIES: string[] = Array.from(
+  new Set(INDIAN_CITY_GROUPS.flatMap((g) => g.cities))
+);
+
+export interface VehicleCategoryOption {
+  label: string;
+  passingMt: number;
+}
+
+export interface VehicleCategoryGroup {
+  label: string;
+  options: VehicleCategoryOption[];
+}
+
+export const VEHICLE_TYPE_GROUPS: VehicleCategoryGroup[] = [
+  {
+    label: 'Open Body & Dala Body (Tire & Passing Weight)',
+    options: [
+      { label: '6-Wheeler Open / Dala Body (9 Ton Passing)', passingMt: 9 },
+      { label: '6-Wheeler Taurus Open / Dala Body (12 Ton Passing)', passingMt: 12 },
+      { label: '10-Wheeler Open / Dala Body (19 Ton Passing)', passingMt: 19 },
+      { label: '12-Wheeler Open / Dala Body (25 Ton Passing)', passingMt: 25 },
+      { label: '14-Wheeler Open / Dala Body (30 Ton Passing)', passingMt: 30 },
+      { label: '16-Wheeler Open / Dala Body (35 Ton Passing)', passingMt: 35 },
+      { label: '18-Wheeler Multi-Axle Open / Dala Body (40 Ton Passing)', passingMt: 40 },
+    ],
+  },
+  {
+    label: 'Closed Body & Container Trucks',
+    options: [
+      { label: '14ft–17ft Closed Body Van (5 Ton Passing)', passingMt: 5 },
+      { label: '19ft–22ft Closed Body Truck (10 Ton Passing)', passingMt: 10 },
+      { label: '20ft SXL Closed Container (9 Ton Passing)', passingMt: 9 },
+      { label: '22ft Closed Container (16 Ton Passing)', passingMt: 16 },
+      { label: '32ft SXL Single-Axle Container (9 Ton Passing)', passingMt: 9 },
+      { label: '32ft MXL Multi-Axle Closed Container (18 Ton Passing)', passingMt: 18 },
+      { label: '32ft High-Cube Closed Body (21 Ton Passing)', passingMt: 21 },
+    ],
+  },
+  {
+    label: 'Dumper / Tipper / Hyva (Tire-Based Passing)',
+    options: [
+      { label: '6-Wheeler Dumper / Tipper (12 Ton Passing)', passingMt: 12 },
+      { label: '10-Wheeler Dumper / Hyva (19 Ton Passing)', passingMt: 19 },
+      { label: '12-Wheeler Dumper / Hyva (25 Ton Passing)', passingMt: 25 },
+      { label: '14-Wheeler Dumper / Hyva (30 Ton Passing)', passingMt: 30 },
+      { label: '16-Wheeler Dumper / Hyva (35 Ton Passing)', passingMt: 35 },
+    ],
+  },
+  {
+    label: 'Trailers, Flatbeds & Bulk Tankers',
+    options: [
+      { label: '32ft Flatbed Trailer (28 Ton Passing)', passingMt: 28 },
+      { label: '40ft High-Bed / Semi-Low-Bed Trailer (35 Ton Passing)', passingMt: 35 },
+      { label: '40ft Flatbed Trailer (40 Ton Passing)', passingMt: 40 },
+      { label: '18-Wheeler Puller / Horse Trailer (45 Ton Passing)', passingMt: 45 },
+      { label: '22-Wheeler Heavy Low-Bed Trailer (50 Ton Passing)', passingMt: 50 },
+      { label: 'Bulker / Cement Tanker (12-Wheeler · 25 Ton Passing)', passingMt: 25 },
+      { label: 'Bulker / Cement Tanker (14–16 Wheeler · 32 Ton Passing)', passingMt: 32 },
+    ],
+  },
+  {
+    label: 'Standard Corridor Fleet Presets',
+    options: [
+      { label: '32ft Multi-Axle Open', passingMt: 25 },
+      { label: '32ft Closed Container', passingMt: 18 },
+      { label: '32ft Flatbed Trailer', passingMt: 28 },
+      { label: '22ft Container Close', passingMt: 16 },
+      { label: '20ft Taurus Open', passingMt: 18 },
+      { label: '19ft Eicher Open', passingMt: 9 },
+    ],
+  },
+];
+
+export const VEHICLE_DEFAULT_PASSING_MT: Record<string, number> = Object.fromEntries(
+  VEHICLE_TYPE_GROUPS.flatMap((g) => g.options.map((o) => [o.label, o.passingMt]))
+);
+
+export const VEHICLE_TYPES: string[] = Array.from(
+  new Set(VEHICLE_TYPE_GROUPS.flatMap((g) => g.options.map((o) => o.label)))
+);

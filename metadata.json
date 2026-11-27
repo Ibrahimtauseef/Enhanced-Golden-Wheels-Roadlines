@@ -1,0 +1,6 @@
+{
+  "name": "Golden Wheels Roadlines",
+  "description": "Pan-India B2B freight marketplace connecting consignors, verified transporters, and escrow-protected trips.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

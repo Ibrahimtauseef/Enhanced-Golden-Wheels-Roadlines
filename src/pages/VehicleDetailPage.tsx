@@ -1,0 +1,1102 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  CalendarClock,
+  Camera,
+  CheckCircle2,
+  Crosshair,
+  Eye,
+  FileCheck,
+  Phone,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { DashboardShell } from '../components/AppShell';
+import { ChassisRubViewer } from '../components/ChassisRubViewer';
+import { CitySelect } from '../components/CitySelect';
+import { ConsentVerificationModal } from '../components/ConsentVerificationModal';
+import { PaginationBar } from '../components/PaginationBar';
+import { SplitDetailSkeleton } from '../components/Skeleton';
+import { StatusBadge, VerifiedStamp } from '../components/StatusBadge';
+import { useToast } from '../components/ToastContext';
+import { processComplianceFile } from '../components/VehicleDocumentsIntake';
+import { useI18n } from '../context/I18nContext';
+import { api } from '../lib/api';
+import { Link } from '../lib/router';
+import {
+  daysUntil,
+  evaluateVehicleEligibility,
+  formatDateIN,
+  formatDateTimeIN,
+  formatINR,
+  type DocType,
+  type DocumentRecord,
+  type ParivahanVehicleVerifyResult,
+  type Vehicle,
+} from '../types';
+
+export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
+  const { pushToast } = useToast();
+  const { t } = useI18n();
+
+  const [vehicle, setVehicle] = useState<Vehicle | null>(null);
+  const [documents, setDocuments] = useState<DocumentRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [docType, setDocType] = useState<DocType>('RC');
+  const [fileKey, setFileKey] = useState('');
+  const [selectedFilePayload, setSelectedFilePayload] = useState<{
+    fileName: string;
+    mimeType: string;
+    previewDataUrl: string;
+    sizeLabel: string;
+  } | null>(null);
+  const [processingUploadFile, setProcessingUploadFile] = useState(false);
+  const [docExpiresAt, setDocExpiresAt] = useState('');
+  const [uploading, setUploading] = useState(false);
+  const [previewDoc, setPreviewDoc] = useState<DocumentRecord | null>(null);
+  const detailFileInputRef = useRef<HTMLInputElement | null>(null);
+  const detailCameraInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Vahan RC Consent stepped workflow state
+  const [vahanModalOpen, setVahanModalOpen] = useState(false);
+
+  // Owner / Driver Contacts + Parivahan & MoRTH Sync state
+  const [ownerContactName, setOwnerContactName] = useState('');
+  const [ownerPhone, setOwnerPhone] = useState('');
+  const [driverName, setDriverName] = useState('');
+  const [driverPhone, setDriverPhone] = useState('');
+  const [syncingTarget, setSyncingTarget] = useState<string | null>(null);
+  const [verifyingParivahanApi, setVerifyingParivahanApi] = useState(false);
+
+  // GPS tracking update state
+  const [gpsLocationLabel, setGpsLocationLabel] = useState('');
+  const [updatingGps, setUpdatingGps] = useState(false);
+
+  // Availability scheduling state
+  const [isAvailable, setIsAvailable] = useState(false);
+  const [availableCity, setAvailableCity] = useState('Mumbai');
+  const [preferredDest, setPreferredDest] = useState('Pune');
+  const [availableFrom, setAvailableFrom] = useState(() => new Date().toISOString().slice(0, 10));
+  const [indicativeRateRupees, setIndicativeRateRupees] = useState(50000);
+  const [savingAvail, setSavingAvail] = useState(false);
+  const [docPage, setDocPage] = useState(1);
+  const [docPageSize, setDocPageSize] = useState(5);
+
+  const fetchDetail = useCallback(async () => {
+    try {
+      const res = await api<{ vehicle: Vehicle; documents: DocumentRecord[] }>(
+        `/vehicles/${vehicleId}`
+      );
+      setVehicle(res.vehicle);
+      setDocuments(res.documents);
+      setFileKey(`${res.vehicle.regNo.toLowerCase().replace(/\s+/g, '')}-rerub-v2.jpg`);
+      setOwnerContactName(res.vehicle.ownerContactName || res.vehicle.ownerName || '');
+      setOwnerPhone(res.vehicle.ownerPhone || '');
+      setDriverName(res.vehicle.driverName || '');
+      setDriverPhone(res.vehicle.driverPhone || '');
+      setGpsLocationLabel(res.vehicle.currentLocationLabel || '');
+      setIsAvailable(Boolean(res.vehicle.isAvailable));
+      setAvailableCity(res.vehicle.availableCity || 'Mumbai');
+      setPreferredDest(res.vehicle.preferredDest || 'Pune');
+      setAvailableFrom(
+        res.vehicle.availableFrom
+          ? res.vehicle.availableFrom.slice(0, 10)
+          : new Date().toISOString().slice(0, 10)
+      );
+      setIndicativeRateRupees(
+        res.vehicle.indicativeRatePaise ? Math.round(res.vehicle.indicativeRatePaise / 100) : 50000
+      );
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [vehicleId, pushToast]);
+
+  useEffect(() => {
+    void fetchDetail();
+  }, [fetchDetail]);
+
+  const handlePickDetailFile = async (file: File | undefined) => {
+    if (!file) return;
+    const imageOnly = docType === 'DRIVER_PHOTO' || docType === 'TRUCK_PHOTO';
+    setProcessingUploadFile(true);
+    try {
+      const processed = await processComplianceFile(file, { imageOnly });
+      setSelectedFilePayload(processed);
+      setFileKey(processed.fileName);
+      pushToast(`${processed.fileName} ready (${processed.sizeLabel}).`, 'success');
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setProcessingUploadFile(false);
+    }
+  };
+
+  const handleUpload = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vehicle) return;
+    if ((docType === 'DRIVER_PHOTO' || docType === 'TRUCK_PHOTO') && !selectedFilePayload) {
+      pushToast('Please upload or capture a photo before submitting.', 'error');
+      return;
+    }
+    setUploading(true);
+    try {
+      const defaultTitleMap: Partial<Record<DocType, string>> = {
+        CHASSIS_RUB: 'Chassis Pencil-Rub Impression (Updated)',
+        RC: 'Vahan Registration Certificate (RC)',
+        INSURANCE: 'Commercial Motor Insurance',
+        DL: 'Driver Driving Licence (DL)',
+        DRIVER_PHOTO: 'Driver Live Photo / Portrait',
+        TRUCK_PHOTO: 'Truck Photo (Number Plate & Body)',
+        PERMIT: 'National Permit Renewal',
+        PUC: 'PUC Certificate',
+      };
+      await api(`/vehicles/${vehicle.id}/documents`, {
+        method: 'POST',
+        body: JSON.stringify({
+          type: docType,
+          title: defaultTitleMap[docType] || `${docType} Compliance Certificate`,
+          fileKey: selectedFilePayload ? selectedFilePayload.fileName : fileKey,
+          fileName: selectedFilePayload?.fileName,
+          mimeType: selectedFilePayload?.mimeType,
+          previewDataUrl: selectedFilePayload?.previewDataUrl,
+          expiresAt: docExpiresAt || undefined,
+        }),
+      });
+      pushToast(`${docType} uploaded and queued for Admin KYC review.`, 'success');
+      setSelectedFilePayload(null);
+      setDocExpiresAt('');
+      void fetchDetail();
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleVerifyParivahanApi = async () => {
+    if (!vehicle) return;
+    setVerifyingParivahanApi(true);
+    try {
+      const res = await api<ParivahanVehicleVerifyResult>('/parivahan/verify-vehicle', {
+        method: 'POST',
+        body: JSON.stringify({
+          vehicleId: vehicle.id,
+          regNo: vehicle.regNo,
+          chassisNo: vehicle.chassisNo,
+          ownerName: vehicle.ownerName,
+        }),
+      });
+      if (res.vehicle) setVehicle(res.vehicle);
+      pushToast(res.message, res.verified ? 'success' : 'error');
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setVerifyingParivahanApi(false);
+    }
+  };
+
+  const handleSyncRegistries = async (syncTarget: 'PARIVAHAN' | 'MORTH' | 'BOTH') => {
+    if (!vehicle) return;
+    setSyncingTarget(syncTarget);
+    try {
+      const updated = await api<Vehicle>(`/vehicles/${vehicle.id}/sync-registries`, {
+        method: 'POST',
+        body: JSON.stringify({
+          ownerContactName,
+          ownerPhone,
+          driverName,
+          driverPhone,
+          syncTarget,
+        }),
+      });
+      setVehicle(updated);
+      pushToast(
+        syncTarget === 'PARIVAHAN'
+          ? 'Synced truck RC records with Parivahan (parivahan.gov.in).'
+          : syncTarget === 'MORTH'
+          ? 'Synced driver details with MoRTH Sarathi (sarathi.parivahan.gov.in).'
+          : 'Synced truck & driver records with Parivahan & MoRTH websites.',
+        'success'
+      );
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setSyncingTarget(null);
+    }
+  };
+
+  const handleUpdateLiveGps = () => {
+    if (!vehicle) return;
+    const sendCoords = async (lat: number, lng: number, label: string) => {
+      setUpdatingGps(true);
+      try {
+        const updated = await api<Vehicle>(`/vehicles/${vehicle.id}/gps`, {
+          method: 'POST',
+          body: JSON.stringify({ lat, lng, locationLabel: label, availableCity }),
+        });
+        setVehicle(updated);
+        setGpsLocationLabel(updated.currentLocationLabel || label);
+        pushToast(`Live GPS updated (${lat}, ${lng}) for 10 km matching.`, 'success');
+      } catch (err) {
+        pushToast((err as Error).message, 'error');
+      } finally {
+        setUpdatingGps(false);
+      }
+    };
+
+    if (navigator.geolocation) {
+      setUpdatingGps(true);
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const lat = Number(pos.coords.latitude.toFixed(5));
+          const lng = Number(pos.coords.longitude.toFixed(5));
+          void sendCoords(lat, lng, gpsLocationLabel || `${availableCity} Live GPS`);
+        },
+        () => {
+          void sendCoords(
+            vehicle.currentLat ?? 19.076,
+            vehicle.currentLng ?? 72.8777,
+            gpsLocationLabel || `${availableCity} Freight Hub`
+          );
+        },
+        { enableHighAccuracy: true, timeout: 5000 }
+      );
+    } else {
+      void sendCoords(
+        vehicle.currentLat ?? 19.076,
+        vehicle.currentLng ?? 72.8777,
+        gpsLocationLabel || `${availableCity} Freight Hub`
+      );
+    }
+  };
+
+  const handleSaveAvailability = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vehicle) return;
+    setSavingAvail(true);
+    try {
+      const ratePaise = Math.max(100000, Math.round(indicativeRateRupees * 100));
+      const updated = await api<Vehicle>(`/vehicles/${vehicle.id}/availability`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          isAvailable,
+          availableCity,
+          preferredDest,
+          availableFrom: new Date(`${availableFrom}T06:00:00.000Z`).toISOString(),
+          indicativeRatePaise: ratePaise,
+        }),
+      });
+      setVehicle(updated);
+      pushToast(
+        updated.isAvailable
+          ? 'Truck published to Consignor Find Trucks directory.'
+          : 'Truck availability schedule saved (unlisted).',
+        'success'
+      );
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setSavingAvail(false);
+    }
+  };
+
+  const permitDays = vehicle ? daysUntil(vehicle.permitUntil) : 99;
+  const vehicleEligibility = vehicle ? evaluateVehicleEligibility(vehicle) : null;
+  const pagedDocs = useMemo(
+    () => documents.slice((docPage - 1) * docPageSize, docPage * docPageSize),
+    [documents, docPage, docPageSize]
+  );
+
+  return (
+    <DashboardShell
+      title={vehicle ? `Vehicle Compliance · ${vehicle.regNo}` : 'Vehicle Compliance'}
+      subtitle={
+        vehicle
+          ? `${vehicle.category} · ${vehicle.capacityMt} MT · Chassis ${vehicle.chassisMasked || vehicle.chassisNo}`
+          : 'Vahan RC, chassis verification & directory availability'
+      }
+      actions={
+        <Link
+          to="/transporter/vehicles"
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#c4c6cf] bg-white text-xs font-semibold text-[#191c1e]"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          <span>All Vehicles</span>
+        </Link>
+      }
+    >
+      {loading ? (
+        <SplitDetailSkeleton />
+      ) : vehicle ? (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-7 space-y-6">
+            {/* Permit Renewal Card (Amber warning when < 30 days) */}
+            {permitDays <= 30 && (
+              <div className="bg-[#fff3e6] border border-[#ffb77d] rounded-lg p-5 flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-[#da7912] shrink-0 mt-0.5" />
+                <div className="text-sm">
+                  <div className="font-bold text-[#001633]">
+                    Permit Expiring in {permitDays} Day(s) — Renewal Required
+                  </div>
+                  <p className="text-[#44474e] mt-1">
+                    National Permit expires on {formatDateIN(vehicle.permitUntil)}. Upload renewed
+                    Form 47 below so Governance can extend clearance without interrupting dispatch.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Chassis Pencil-Rub & Parivahan Verification */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-display text-base font-bold text-[#001633]">
+                  Chassis & Parivahan RC Verification
+                </h2>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={verifyingParivahanApi}
+                    onClick={() => void handleVerifyParivahanApi()}
+                    className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded border border-[#001633] bg-white hover:bg-[#f2f4f7] text-[#001633] text-xs font-semibold cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${verifyingParivahanApi ? 'animate-spin' : ''}`} />
+                    <span>{verifyingParivahanApi ? 'Verifying...' : 'Verify Reg & Chassis (Parivahan API)'}</span>
+                  </button>
+                  <StatusBadge status={vehicle.chassisStatus} />
+                </div>
+              </div>
+              {vehicle.chassisNote && (
+                <div className="p-3 rounded bg-[#ffdad6]/50 border border-[#ba1a1a] text-xs text-[#ba1a1a]">
+                  Admin Audit Note: {vehicle.chassisNote}
+                </div>
+              )}
+              <ChassisRubViewer
+                chassisNo={vehicle.chassisNo}
+                regNo={vehicle.regNo}
+                status={vehicle.chassisStatus}
+              />
+            </div>
+
+            {/* Uploaded Documents Checklist */}
+            <div className="bg-white border border-[#e0e3e6] rounded-lg overflow-hidden">
+              <div className="px-5 py-3.5 bg-[#f2f4f7] border-b border-[#e0e3e6] text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+                Document &amp; Photo Checklist (RC, Insurance, DL, Driver &amp; Truck Photos)
+              </div>
+              <div className="divide-y divide-[#e0e3e6]">
+                {documents.length === 0 ? (
+                  <div className="p-6 text-sm text-[#44474e]">
+                    No individual documents logged yet for this vehicle. Use the upload form to
+                    submit RC, Insurance, DL, Driver Photo, or Truck Photo.
+                  </div>
+                ) : (
+                  pagedDocs.map((doc) => (
+                    <div key={doc.id} className="p-4 flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-3 min-w-0">
+                        {doc.previewDataUrl && doc.mimeType?.startsWith('image/') ? (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewDoc(doc)}
+                            className="shrink-0 cursor-pointer rounded overflow-hidden border border-[#c4c6cf]"
+                            aria-label={`Preview ${doc.title}`}
+                          >
+                            <img
+                              src={doc.previewDataUrl}
+                              alt={doc.title}
+                              className="w-11 h-11 object-cover bg-[#f7f9fc]"
+                            />
+                          </button>
+                        ) : (
+                          <FileCheck className="w-4 h-4 text-[#3e608b] mt-1 shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-[#001633]">{doc.title}</div>
+                          <div className="text-xs text-[#74777f] font-mono truncate">
+                            {doc.type} · {doc.fileKey}
+                          </div>
+                          {doc.expiresAt && (() => {
+                            const expDays = daysUntil(doc.expiresAt);
+                            return (
+                              <div
+                                className={`mt-1 text-[11px] font-semibold tabular-nums ${
+                                  expDays < 0
+                                    ? 'text-[#ba1a1a]'
+                                    : expDays <= 30
+                                    ? 'text-[#b55f06]'
+                                    : 'text-[#44474e]'
+                                }`}
+                              >
+                                Valid until {formatDateIN(doc.expiresAt)}{' '}
+                                {expDays < 0
+                                  ? `(Expired ${Math.abs(expDays)}d ago)`
+                                  : expDays <= 30
+                                  ? `(${expDays}d left)`
+                                  : ''}
+                              </div>
+                            );
+                          })()}
+                          {doc.reviewNote && (
+                            <div className="mt-1 text-xs text-[#ba1a1a]">{doc.reviewNote}</div>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {doc.previewDataUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewDoc(doc)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#c4c6cf] bg-white hover:bg-[#f2f4f7] text-[11px] font-semibold text-[#001633] cursor-pointer"
+                          >
+                            <Eye className="w-3 h-3 text-[#3e608b]" />
+                            <span>View</span>
+                          </button>
+                        )}
+                        <StatusBadge status={doc.status} />
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+              {documents.length > 0 && (
+                <PaginationBar
+                  compact
+                  totalItems={documents.length}
+                  page={docPage}
+                  pageSize={docPageSize}
+                  onPageChange={setDocPage}
+                  onPageSizeChange={(next) => {
+                    setDocPageSize(next);
+                    setDocPage(1);
+                  }}
+                  pageSizeOptions={[5, 10, 20]}
+                  itemLabel="documents"
+                />
+              )}
+            </div>
+          </div>
+
+          {/* Right: Registry, Vahan Consent, Availability & Document Upload */}
+          <aside className="lg:col-span-5 space-y-6">
+            {/* Registry & Vahan RC Consent Card */}
+            <div className="bg-white border border-[#e0e3e6] rounded-lg p-5 space-y-4">
+              <div className="flex items-center justify-between pb-2.5 border-b border-[#e0e3e6]">
+                <span className="font-display text-base font-bold text-[#001633]">
+                  Registry & Vahan RC Check
+                </span>
+                <StatusBadge status={vehicle.kyc} />
+              </div>
+
+              <dl className="space-y-2 text-sm">
+                <div className="flex justify-between items-center">
+                  <dt className="text-[#44474e]">Vahan Check</dt>
+                  <dd>
+                    <StatusBadge status={vehicle.vahanStatus} />
+                  </dd>
+                </div>
+                <div className="flex justify-between">
+                  <dt className="text-[#44474e]">Vahan Registered Name</dt>
+                  <dd className="font-medium text-right">{vehicle.vahanOwnerName}</dd>
+                </div>
+                <div className="flex justify-between">
+                  <dt className="text-[#44474e]">Permit Valid Until</dt>
+                  <dd className="font-semibold tabular-nums">{formatDateIN(vehicle.permitUntil)}</dd>
+                </div>
+                {vehicle.parivahanRto && (
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#44474e]">Parivahan RTO</dt>
+                    <dd className="font-medium text-right">{vehicle.parivahanRto}</dd>
+                  </div>
+                )}
+                {vehicle.parivahanRef && (
+                  <div className="flex justify-between gap-2">
+                    <dt className="text-[#44474e]">Parivahan Ref</dt>
+                    <dd className="font-mono text-xs text-[#001633] text-right">{vehicle.parivahanRef}</dd>
+                  </div>
+                )}
+                {vehicle.requiredDriverClass && (
+                  <div className="flex justify-between items-center">
+                    <dt className="text-[#44474e]">Required Driver Class</dt>
+                    <dd>
+                      <StatusBadge status={vehicle.requiredDriverClass} />
+                    </dd>
+                  </div>
+                )}
+              </dl>
+
+              {vehicle.vahanCheckedAt && (
+                <div className="p-3 rounded bg-[#e6f4ec]/60 border border-[#a7dec0] space-y-1">
+                  <VerifiedStamp
+                    label={vehicle.vahanSource || 'Parivahan Vahan 4.0 API Gateway'}
+                  />
+                  <div className="text-[11px] text-[#44474e] tabular-nums">
+                    Checked {formatDateTimeIN(vehicle.vahanCheckedAt)}
+                    {vehicle.vahanConsentAt
+                      ? ` · Consent logged ${formatDateTimeIN(vehicle.vahanConsentAt)}`
+                      : ''}
+                  </div>
+                  {vehicle.vahanConsentVersion && (
+                    <div className="text-[11px] font-mono text-[#3e608b]">
+                      {vehicle.vahanConsentVersion}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 3-Step Vahan RC Consent & Dispatch Gate Strip */}
+              {vehicleEligibility && (
+                <div className="pt-3 border-t border-[#e0e3e6] space-y-3">
+                  <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+                    Consent-Based Vahan RC Workflow
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5 text-[11px]">
+                    {[
+                      {
+                        step: 1,
+                        label: 'Owner Consent',
+                        done: vehicleEligibility.vahanConsentRecorded,
+                      },
+                      {
+                        step: 2,
+                        label: 'RC Matched',
+                        done: vehicleEligibility.vahanMatched,
+                      },
+                      {
+                        step: 3,
+                        label: 'Dispatch Ready',
+                        done: vehicleEligibility.eligible,
+                      },
+                    ].map((s) => (
+                      <div
+                        key={s.step}
+                        className={`p-2 rounded border flex items-center gap-1.5 font-semibold ${
+                          s.done
+                            ? 'bg-[#e6f4ec]/70 border-[#a7dec0] text-[#218653]'
+                            : 'bg-[#f7f9fc] border-[#e0e3e6] text-[#44474e]'
+                        }`}
+                      >
+                        <CheckCircle2
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            s.done ? 'text-[#218653]' : 'text-[#c4c6cf]'
+                          }`}
+                        />
+                        <span className="truncate">{s.label}</span>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div
+                    className={`p-3 rounded-lg border text-xs ${
+                      vehicleEligibility.eligible
+                        ? 'bg-[#e6f4ec]/50 border-[#a7dec0] text-[#218653]'
+                        : 'bg-[#fff3e6]/70 border-[#ffb77d] text-[#b55f06]'
+                    }`}
+                  >
+                    <strong>
+                      {vehicleEligibility.eligible
+                        ? 'Dispatch Eligibility Granted:'
+                        : 'Dispatch Eligibility Blocked:'}
+                    </strong>{' '}
+                    {vehicleEligibility.reason}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setVahanModalOpen(true)}
+                    className="w-full h-11 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <ShieldCheck className="w-4 h-4 text-[#a7dec0]" />
+                    <span>
+                      {vehicle.vahanConsentAt
+                        ? 'Re-verify RC via Vahan (3-Step Consent)'
+                        : 'Start Vahan RC Consent Workflow'}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Owner & Driver Contacts + Parivahan & MoRTH Live Sync */}
+            <div className="bg-white border border-[#e0e3e6] rounded-lg p-5 space-y-4">
+              <div className="flex items-center justify-between pb-2.5 border-b border-[#e0e3e6]">
+                <div className="flex items-center gap-2">
+                  <Phone className="w-4 h-4 text-[#3e608b]" />
+                  <span className="font-display text-base font-bold text-[#001633]">
+                    Owner & Driver Contacts · Parivahan / MoRTH Sync
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.06em] text-[#44474e] mb-1">
+                    Truck Owner Name
+                  </label>
+                  <input
+                    type="text"
+                    value={ownerContactName}
+                    onChange={(e) => setOwnerContactName(e.target.value)}
+                    className="w-full h-10 px-3 rounded border border-[#c4c6cf] text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.06em] text-[#44474e] mb-1">
+                    Truck Owner Mobile (+91)
+                  </label>
+                  <input
+                    type="tel"
+                    value={ownerPhone}
+                    onChange={(e) => setOwnerPhone(e.target.value)}
+                    className="w-full h-10 px-3 rounded border border-[#c4c6cf] text-sm font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.06em] text-[#44474e] mb-1">
+                    Assigned Driver Name
+                  </label>
+                  <input
+                    type="text"
+                    value={driverName}
+                    onChange={(e) => setDriverName(e.target.value)}
+                    className="w-full h-10 px-3 rounded border border-[#c4c6cf] text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.06em] text-[#44474e] mb-1">
+                    Driver Mobile (+91)
+                  </label>
+                  <input
+                    type="tel"
+                    value={driverPhone}
+                    onChange={(e) => setDriverPhone(e.target.value)}
+                    className="w-full h-10 px-3 rounded border border-[#c4c6cf] text-sm font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-[11px]">
+                <div className="p-2.5 rounded bg-[#f7f9fc] border border-[#e0e3e6]">
+                  <div className="text-[#44474e]">Parivahan Website Status</div>
+                  <div className="font-bold text-[#001633] mt-0.5">
+                    {vehicle.parivahanSyncStatus || 'PENDING'}
+                  </div>
+                  {vehicle.parivahanLastSyncedAt && (
+                    <div className="text-[10px] text-[#74777f] tabular-nums">
+                      {formatDateTimeIN(vehicle.parivahanLastSyncedAt)}
+                    </div>
+                  )}
+                </div>
+                <div className="p-2.5 rounded bg-[#f7f9fc] border border-[#e0e3e6]">
+                  <div className="text-[#44474e]">MoRTH Sarathi DL Status</div>
+                  <div className="font-bold text-[#001633] mt-0.5">
+                    {vehicle.morthDriverSyncStatus || 'PENDING'}
+                  </div>
+                  {vehicle.morthLastSyncedAt && (
+                    <div className="text-[10px] text-[#74777f] tabular-nums">
+                      {formatDateTimeIN(vehicle.morthLastSyncedAt)}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={syncingTarget !== null}
+                  onClick={() => void handleSyncRegistries('PARIVAHAN')}
+                  className="h-10 px-3 rounded-lg border border-[#001633] text-[#001633] hover:bg-[#f2f4f7] text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{t('common.syncParivahan')}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={syncingTarget !== null}
+                  onClick={() => void handleSyncRegistries('MORTH')}
+                  className="h-10 px-3 rounded-lg border border-[#218653] text-[#218653] hover:bg-[#e6f4ec]/50 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{t('common.syncMorth')}</span>
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={syncingTarget !== null}
+                onClick={() => void handleSyncRegistries('BOTH')}
+                className="w-full h-10 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer"
+              >
+                {syncingTarget ? 'Syncing with Govt Portals...' : 'Save Contacts & Sync Both (Parivahan + MoRTH)'}
+              </button>
+
+              {/* Live GPS Pin Card */}
+              <div className="pt-3 border-t border-[#e0e3e6] space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-[#001633]">Live Truck GPS Coordinates</span>
+                  <span className="font-mono text-[#3e608b]">
+                    {vehicle.currentLat && vehicle.currentLng
+                      ? `${vehicle.currentLat}, ${vehicle.currentLng}`
+                      : 'Not captured'}
+                  </span>
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={gpsLocationLabel}
+                    onChange={(e) => setGpsLocationLabel(e.target.value)}
+                    placeholder="Yard / Highway checkpoint label"
+                    className="flex-1 h-9 px-3 rounded border border-[#c4c6cf] text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={updatingGps}
+                    onClick={handleUpdateLiveGps}
+                    className="inline-flex items-center gap-1 px-3 h-9 rounded bg-[#3e608b] hover:bg-[#001633] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    <Crosshair className="w-3.5 h-3.5" />
+                    <span>{updatingGps ? 'Locating...' : t('common.detectGps')}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Truck Availability Scheduling Card */}
+            <form
+              onSubmit={handleSaveAvailability}
+              className="bg-white border border-[#e0e3e6] rounded-lg p-5 space-y-4"
+            >
+              <div className="flex items-center justify-between pb-2.5 border-b border-[#e0e3e6]">
+                <div className="flex items-center gap-2">
+                  <CalendarClock className="w-4 h-4 text-[#3e608b]" />
+                  <h3 className="font-display text-base font-bold text-[#001633]">
+                    Directory Availability
+                  </h3>
+                </div>
+                <StatusBadge
+                  status={vehicle.isAvailable ? 'VERIFIED' : 'NOT_STARTED'}
+                  labelOverride={vehicle.isAvailable ? 'Listed' : 'Unlisted'}
+                />
+              </div>
+
+              {vehicle.kyc !== 'APPROVED' && (
+                <div className="p-3 rounded bg-[#fff3e6] border border-[#ffb77d] text-xs text-[#b55f06]">
+                  Only KYC APPROVED vehicles can be listed in the Consignor Find Trucks directory.
+                </div>
+              )}
+
+              <label className="flex items-center justify-between gap-3 p-3 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6] cursor-pointer">
+                <div>
+                  <div className="text-sm font-semibold text-[#001633]">
+                    List Truck as Available
+                  </div>
+                  <div className="text-xs text-[#44474e]">
+                    Visible to verified consignors searching corridors
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={isAvailable}
+                  disabled={vehicle.kyc !== 'APPROVED'}
+                  onChange={(e) => setIsAvailable(e.target.checked)}
+                  className="w-4 h-4"
+                />
+              </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <CitySelect
+                  id="veh-available-city"
+                  label="Current City"
+                  value={availableCity}
+                  onChange={setAvailableCity}
+                  allowCustom
+                  compact
+                  customPlaceholder="Enter current city"
+                />
+                <CitySelect
+                  id="veh-preferred-dest"
+                  label="Preferred Return / Dest"
+                  value={preferredDest}
+                  onChange={setPreferredDest}
+                  allowCustom
+                  compact
+                  customPlaceholder="Enter preferred return city"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+                    Available From
+                  </label>
+                  <input
+                    type="date"
+                    value={availableFrom}
+                    onChange={(e) => setAvailableFrom(e.target.value)}
+                    className="w-full h-10 px-3 rounded border border-[#c4c6cf] text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+                    Indicative Rate (INR)
+                  </label>
+                  <div className="flex">
+                    <span className="inline-flex items-center px-2.5 h-10 rounded-l border border-r-0 border-[#c4c6cf] bg-[#f2f4f7] text-xs font-bold">
+                      ₹
+                    </span>
+                    <input
+                      type="number"
+                      min={1000}
+                      step={500}
+                      value={indicativeRateRupees}
+                      onChange={(e) => setIndicativeRateRupees(Number(e.target.value) || 0)}
+                      className="w-full h-10 px-2.5 rounded-r border border-[#c4c6cf] text-sm font-semibold tabular-nums"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingAvail}
+                className="w-full h-11 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {savingAvail
+                  ? 'Saving Availability...'
+                  : `Save Availability (${formatINR(indicativeRateRupees * 100)})`}
+              </button>
+            </form>
+
+            {/* Document & Photo Intake Upload */}
+            <form
+              onSubmit={handleUpload}
+              className="bg-white border border-[#e0e3e6] rounded-lg p-5 space-y-4"
+            >
+              <h3 className="font-display text-base font-bold text-[#001633]">
+                Upload Documents &amp; Photo Intake
+              </h3>
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+                  Document / Photo Category
+                </label>
+                <select
+                  value={docType}
+                  onChange={(e) => {
+                    setDocType(e.target.value as DocType);
+                    setSelectedFilePayload(null);
+                  }}
+                  className="w-full h-10 px-3 rounded border border-[#c4c6cf] text-sm bg-white"
+                >
+                  <option value="RC">Registration Certificate (RC)</option>
+                  <option value="INSURANCE">Commercial Insurance</option>
+                  <option value="DL">Driver Driving Licence (DL)</option>
+                  <option value="DRIVER_PHOTO">Driver Photo Intake</option>
+                  <option value="TRUCK_PHOTO">Truck Photo Intake</option>
+                  <option value="PERMIT">National Permit Renewal</option>
+                  <option value="PUC">PUC Certificate</option>
+                  <option value="CHASSIS_RUB">Chassis Pencil-Rub</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+                  {docType === 'DRIVER_PHOTO' || docType === 'TRUCK_PHOTO'
+                    ? 'Capture or Upload Photo (PNG / JPEG / WebP)'
+                    : 'Upload File or Take Photo (PDF / PNG / JPEG / WebP)'}
+                </label>
+                <input
+                  ref={detailFileInputRef}
+                  type="file"
+                  accept={
+                    docType === 'DRIVER_PHOTO' || docType === 'TRUCK_PHOTO'
+                      ? 'image/png,image/jpeg,image/webp'
+                      : 'application/pdf,image/png,image/jpeg,image/webp'
+                  }
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    void handlePickDetailFile(file);
+                    e.target.value = '';
+                  }}
+                />
+                <input
+                  ref={detailCameraInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture={docType === 'DRIVER_PHOTO' ? 'user' : 'environment'}
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    void handlePickDetailFile(file);
+                    e.target.value = '';
+                  }}
+                />
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={processingUploadFile}
+                    onClick={() => detailFileInputRef.current?.click()}
+                    className="flex-1 min-w-[120px] inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-lg border border-[#c4c6cf] bg-[#f7f9fc] hover:bg-[#eceef1] text-xs font-semibold text-[#001633] cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-[#3e608b]" />
+                    <span>{processingUploadFile ? 'Processing...' : 'Choose File'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={processingUploadFile}
+                    onClick={() => detailCameraInputRef.current?.click()}
+                    className="flex-1 min-w-[120px] inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-lg bg-[#3e608b] hover:bg-[#001633] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>{docType === 'DRIVER_PHOTO' ? 'Driver Camera' : 'Take Photo'}</span>
+                  </button>
+                </div>
+
+                {selectedFilePayload && (
+                  <div className="mt-2.5 p-2.5 rounded-lg bg-[#e6f4ec]/50 border border-[#a7dec0] flex items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {selectedFilePayload.mimeType.startsWith('image/') ? (
+                        <img
+                          src={selectedFilePayload.previewDataUrl}
+                          alt={selectedFilePayload.fileName}
+                          className="w-10 h-10 rounded object-cover border border-[#a7dec0] shrink-0"
+                        />
+                      ) : (
+                        <FileCheck className="w-5 h-5 text-[#218653] shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[#001633] truncate">
+                          {selectedFilePayload.fileName}
+                        </div>
+                        <div className="text-[11px] text-[#218653] font-mono">
+                          {selectedFilePayload.sizeLabel} · Ready to submit
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedFilePayload(null)}
+                      aria-label="Clear selected file"
+                      className="p-1.5 rounded text-[#74777f] hover:text-[#ba1a1a] cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {['RC', 'INSURANCE', 'DL', 'PERMIT', 'PUC'].includes(docType) && (
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+                    Document Expiry Date (For Renewal Alerts)
+                  </label>
+                  <input
+                    type="date"
+                    value={docExpiresAt}
+                    onChange={(e) => setDocExpiresAt(e.target.value)}
+                    className="w-full h-10 px-3 rounded border border-[#c4c6cf] text-sm tabular-nums"
+                  />
+                </div>
+              )}
+
+              {!selectedFilePayload && docType !== 'DRIVER_PHOTO' && docType !== 'TRUCK_PHOTO' && (
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+                    Or File Reference Key
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={fileKey}
+                    onChange={(e) => setFileKey(e.target.value)}
+                    className="w-full h-10 px-3 rounded border border-[#c4c6cf] text-sm font-mono"
+                  />
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={uploading || processingUploadFile}
+                className="w-full h-11 rounded-lg bg-[#001633] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+              >
+                <Upload className="w-4 h-4" />
+                <span>{uploading ? 'Uploading...' : 'Submit for Verification'}</span>
+              </button>
+            </form>
+          </aside>
+        </div>
+      ) : (
+        <div className="bg-white border border-[#e0e3e6] rounded-lg p-8 text-sm text-[#44474e]">
+          Vehicle compliance record not found.
+        </div>
+      )}
+      {vahanModalOpen && vehicle && (
+        <ConsentVerificationModal
+          mode="VAHAN_RC"
+          vehicle={vehicle}
+          onClose={() => setVahanModalOpen(false)}
+          onCompleted={(updated) => {
+            setVehicle(updated);
+            void fetchDetail();
+          }}
+        />
+      )}
+      {previewDoc && (
+        <div
+          className="fixed inset-0 z-50 bg-[#001633]/65 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Preview ${previewDoc.title}`}
+        >
+          <div className="bg-white border border-[#e0e3e6] rounded-xl max-w-xl w-full overflow-hidden shadow-2xl">
+            <div className="px-4 py-3 border-b border-[#e0e3e6] bg-[#f7f9fc] flex items-center justify-between gap-2">
+              <div className="min-w-0 flex items-center gap-2">
+                <span className="font-display text-sm font-bold text-[#001633] truncate">
+                  {previewDoc.title}
+                </span>
+                <StatusBadge status={previewDoc.status} />
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewDoc(null)}
+                aria-label="Close document preview"
+                className="p-1.5 rounded hover:bg-[#eceef1] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3">
+              <div className="text-xs font-mono text-[#44474e] break-all">
+                {previewDoc.type} · {previewDoc.fileKey}
+              </div>
+              {previewDoc.previewDataUrl ? (
+                previewDoc.mimeType === 'application/pdf' ? (
+                  <iframe
+                    src={previewDoc.previewDataUrl}
+                    title={previewDoc.title}
+                    className="w-full h-[360px] border border-[#e0e3e6] rounded-lg"
+                  />
+                ) : (
+                  <img
+                    src={previewDoc.previewDataUrl}
+                    alt={previewDoc.title}
+                    className="w-full max-h-[380px] object-contain border border-[#e0e3e6] rounded-lg bg-[#f7f9fc]"
+                  />
+                )
+              ) : (
+                <div className="p-4 rounded bg-[#f7f9fc] border border-[#e0e3e6] text-xs text-[#44474e]">
+                  Preview unavailable for legacy seeded key.
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </DashboardShell>
+  );
+}
+

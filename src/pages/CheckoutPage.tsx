@@ -1,0 +1,300 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Building2, CheckCircle2, CreditCard, Printer, ShieldCheck, Smartphone } from 'lucide-react';
+import { DashboardShell } from '../components/AppShell';
+import { BrandMark } from '../components/BrandMark';
+import { EscrowSummaryPanel } from '../components/EscrowSummaryPanel';
+import { SplitDetailSkeleton } from '../components/Skeleton';
+import { StatusBadge } from '../components/StatusBadge';
+import { useToast } from '../components/ToastContext';
+import { UnlockedContactsCard } from '../components/UnlockedContactsCard';
+import { api } from '../lib/api';
+import { Link, useRouter } from '../lib/router';
+import {
+  formatDateIN,
+  formatDateTimeIN,
+  formatINR,
+  getAdvancePercent,
+  type Booking,
+  type Load,
+  type Trip,
+  type Vehicle,
+} from '../types';
+
+export function CheckoutPage({ bookingId }: { bookingId: string }) {
+  const { navigate } = useRouter();
+  const { pushToast } = useToast();
+
+  const [booking, setBooking] = useState<Booking | null>(null);
+  const [load, setLoad] = useState<Load | null>(null);
+  const [vehicle, setVehicle] = useState<Vehicle | undefined>(undefined);
+  const [trip, setTrip] = useState<Trip | undefined>(undefined);
+  const [loading, setLoading] = useState(true);
+  const [method, setMethod] = useState<'upi' | 'card' | 'netbanking'>('upi');
+  const [paying, setPaying] = useState(false);
+
+  const fetchBooking = useCallback(async () => {
+    try {
+      const res = await api<{
+        booking: Booking;
+        load: Load;
+        vehicle?: Vehicle;
+        trip?: Trip;
+      }>(`/bookings/${bookingId}`);
+      setBooking(res.booking);
+      setLoad(res.load);
+      setVehicle(res.vehicle);
+      setTrip(res.trip);
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [bookingId, pushToast]);
+
+  useEffect(() => {
+    void fetchBooking();
+  }, [fetchBooking]);
+
+  const advPct = booking ? getAdvancePercent(booking) : 15;
+
+  const handlePayAdvance = async () => {
+    if (!booking) return;
+    setPaying(true);
+    try {
+      await api(`/bookings/${booking.id}/pay`, { method: 'POST' });
+      await api(`/bookings/${booking.id}/test-capture`, {
+        method: 'POST',
+        body: JSON.stringify({ method }),
+      });
+      pushToast(`${advPct}% advance captured via verified Razorpay webhook.`, 'success');
+      void fetchBooking();
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setPaying(false);
+    }
+  };
+
+  return (
+    <DashboardShell
+      title={booking ? `Escrow Checkout · ${booking.code}` : 'Escrow Checkout'}
+      subtitle={`Deposit ${advPct}% advance (agreed during bidding) to unlock vehicle dispatch and live trip tracking.`}
+      hideMobileBottomNav={Boolean(booking && !booking.advancePaid)}
+      actions={
+        booking && load ? (
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#c4c6cf] bg-white hover:bg-[#f2f4f7] text-[#001633] text-xs font-semibold cursor-pointer whitespace-nowrap"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            <span>Print Receipt</span>
+          </button>
+        ) : undefined
+      }
+    >
+      {loading ? (
+        <SplitDetailSkeleton />
+      ) : booking && load ? (
+        <div className="print-sheet space-y-6">
+          {/* Print-Only Locked Quote & Escrow Receipt Header */}
+          <div className="print-only pb-4 border-b-2 border-[#001633] flex items-start justify-between gap-4">
+            <div className="space-y-1">
+              <BrandMark />
+              <div className="text-[10px] font-bold uppercase tracking-[0.12em] text-[#3e608b]">
+                Locked Freight Quote & Escrow Deposit Summary
+              </div>
+              <h2 className="font-display text-xl font-extrabold text-[#001633]">
+                {booking.code} · {load.code}
+              </h2>
+            </div>
+            <div className="text-right text-xs text-[#44474e] tabular-nums space-y-0.5">
+              <div className="font-semibold text-[#001633]">
+                Escrow Status:{' '}
+                {booking.advancePaid ? `${advPct}% Advance Paid` : `Awaiting ${advPct}% Deposit`}
+              </div>
+              {booking.razorpayOrderId && (
+                <div className="font-mono">Order Ref: {booking.razorpayOrderId}</div>
+              )}
+              <div>Printed: {formatDateTimeIN(new Date().toISOString())}</div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <div className="lg:col-span-7 space-y-6">
+              {/* Locked Quote Card */}
+              <div className="bg-white border border-[#e0e3e6] rounded-lg p-6 space-y-4 print-avoid-break">
+              <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#e0e3e6]">
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+                    Locked Quote · {load.code}
+                  </div>
+                  <h2 className="font-display text-lg font-bold text-[#001633] mt-0.5">
+                    {load.originCity} → {load.destCity} ({load.distanceKm} km)
+                  </h2>
+                </div>
+                <StatusBadge status={booking.advancePaid ? 'DEPOSIT' : 'BOOKED'} />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+                <div>
+                  <div className="text-xs text-[#74777f]">Cargo & Weight</div>
+                  <div className="font-semibold text-[#191c1e]">
+                    {load.material} · {load.weightMt} MT
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-[#74777f]">Loading Date</div>
+                  <div className="font-semibold text-[#191c1e]">{formatDateIN(load.loadingAt)}</div>
+                </div>
+                <div>
+                  <div className="text-xs text-[#74777f]">Assigned Vehicle</div>
+                  <div className="font-semibold text-[#191c1e] font-mono">
+                    {vehicle ? `${vehicle.regNo} (${vehicle.category})` : 'Pending Transporter Assignment'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-[#74777f]">Assigned Driver</div>
+                  <div className="font-semibold text-[#191c1e]">
+                    {booking.driverName || 'Assigned upon dispatch'}
+                  </div>
+                  {booking.advancePaid && booking.driverPhone && (
+                    <div className="font-mono text-xs font-semibold text-[#218653] tabular-nums mt-0.5">
+                      {booking.driverPhone}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Payment Selector or Confirmation */}
+            {booking.advancePaid ? (
+              <div className="bg-white border border-[#a7dec0] rounded-lg p-6 space-y-4">
+                <div className="flex items-start gap-3">
+                  <CheckCircle2 className="w-6 h-6 text-[#218653] shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="font-display text-lg font-bold text-[#001633]">
+                      {advPct}% Escrow Deposit Confirmed
+                    </h3>
+                    <p className="text-sm text-[#44474e] mt-1">
+                      Payment reference <span className="font-mono">{booking.razorpayOrderId}</span>{' '}
+                      has been verified by the server webhook. Dispatch and direct Fleet Owner
+                      &amp; Driver contacts are now unlocked.
+                    </p>
+                  </div>
+                </div>
+
+                <UnlockedContactsCard booking={booking} vehicle={vehicle} />
+
+                <div className="flex flex-wrap gap-3 pt-2 no-print">
+                  {trip ? (
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/trips/${trip.id}`)}
+                      className="px-4 py-2.5 rounded-lg bg-[#001633] text-white text-sm font-semibold cursor-pointer"
+                    >
+                      Open Live Trip Tracking
+                    </button>
+                  ) : (
+                    <Link
+                      to="/consignor/dashboard"
+                      className="px-4 py-2.5 rounded-lg bg-[#001633] text-white text-sm font-semibold"
+                    >
+                      Return to Consignor Dashboard
+                    </Link>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="bg-white border border-[#e0e3e6] rounded-lg p-6 space-y-5 no-print">
+                <h3 className="font-display text-base font-bold text-[#001633]">
+                  Select Payment Method (Razorpay Test Mode)
+                </h3>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {[
+                    { id: 'upi', label: 'Corporate UPI', icon: <Smartphone className="w-4 h-4" /> },
+                    { id: 'card', label: 'Credit / Debit Card', icon: <CreditCard className="w-4 h-4" /> },
+                    { id: 'netbanking', label: 'NEFT / Net Banking', icon: <Building2 className="w-4 h-4" /> },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setMethod(opt.id as 'upi' | 'card' | 'netbanking')}
+                      className={`p-3.5 rounded-lg border text-left flex items-center gap-2.5 cursor-pointer ${
+                        method === opt.id
+                          ? 'border-[#001633] bg-[#d5e3ff]/40 text-[#001633] font-semibold'
+                          : 'border-[#c4c6cf] bg-white text-[#44474e]'
+                      }`}
+                    >
+                      {opt.icon}
+                      <span className="text-sm">{opt.label}</span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="p-3.5 rounded bg-[#f7f9fc] border border-[#e0e3e6] text-xs text-[#44474e] flex items-start gap-2.5">
+                  <ShieldCheck className="w-4 h-4 text-[#218653] shrink-0 mt-0.5" />
+                  <span>
+                    Cancellation & Refund Terms: Full refund of {advPct}% advance if cancelled prior to
+                    vehicle loading gate-in. Payment status updates only via signed HMAC webhook.
+                  </span>
+                </div>
+
+                <UnlockedContactsCard booking={booking} vehicle={vehicle} compact />
+
+                <button
+                  type="button"
+                  disabled={paying}
+                  onClick={() => void handlePayAdvance()}
+                  className="w-full h-12 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-sm font-semibold tabular-nums cursor-pointer disabled:opacity-60"
+                >
+                  {paying
+                    ? 'Processing Razorpay Test Capture...'
+                    : `Pay ${formatINR(booking.advancePaise)} Escrow Advance (${advPct}%)`}
+                </button>
+              </div>
+            )}
+          </div>
+
+          <aside className="lg:col-span-5 print-avoid-break">
+            <EscrowSummaryPanel
+              agreedPaise={booking.agreedPaise}
+              advancePaise={booking.advancePaise}
+              balancePaise={booking.balancePaise}
+              advancePaid={booking.advancePaid}
+              balanceReleased={booking.balanceReleased}
+              advancePercent={advPct}
+            />
+          </aside>
+        </div>
+        </div>
+      ) : (
+        <div className="p-10 bg-white border border-[#e0e3e6] rounded-lg text-sm text-[#44474e]">
+          Booking checkout record not found.
+        </div>
+      )}
+
+      {booking && !booking.advancePaid && (
+        <div className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 px-4 bg-white border-t border-[#e0e3e6] flex items-center justify-between gap-3 no-print">
+          <div className="min-w-0">
+            <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#74777f]">
+              {advPct}% Escrow Advance
+            </div>
+            <div className="font-display font-bold text-base text-[#001633] tabular-nums">
+              {formatINR(booking.advancePaise)}
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={paying}
+            onClick={() => void handlePayAdvance()}
+            className="px-4 h-11 rounded-lg bg-[#001633] text-white text-xs font-semibold shrink-0 disabled:opacity-60"
+          >
+            {paying ? 'Processing...' : 'Pay Advance'}
+          </button>
+        </div>
+      )}
+    </DashboardShell>
+  );
+}
