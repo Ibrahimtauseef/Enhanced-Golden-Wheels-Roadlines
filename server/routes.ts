@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import type { Express, Request, Response } from 'express';
 import {
   createOtpForPhone,
@@ -23,6 +23,8 @@ import { INDIA_STATES_DIRECTORY } from '../src/data/indiaLocations';
 import type {
   Bid,
   Booking,
+  ClientLiveEtaPayload,
+  ConsignorSearchIntent,
   DatabaseState,
   DocType,
   DocumentRecord,
@@ -34,11 +36,17 @@ import type {
   ExpirySeverity,
   GpsRouteHistoryEntry,
   Load,
+  NegotiationMessage,
   NotificationItem,
   Review,
   Role,
   RoutePreference,
+  SavedFrequentRoute,
+  SegmentCongestionLevel,
+  Trip,
+  TripAiEtaPrediction,
   TripMilestone,
+  TripRouteSegmentEta,
   Vehicle,
   VehicleClassCode,
 } from './types';
@@ -1250,6 +1258,112 @@ function matchesBodyFilter(targetLabel: string, filterQuery: string): boolean {
   return targetFamily === inferTruckBodyFamily(q);
 }
 
+interface ActiveVehicleEngagement {
+  bookingId: string;
+  bookingCode: string;
+  loadId: string;
+  loadCode?: string;
+  route: string;
+  engagedAt: string;
+}
+
+function getEngagedVehicleMap(state: DatabaseState): Map<string, ActiveVehicleEngagement> {
+  const map = new Map<string, ActiveVehicleEngagement>();
+  for (const bk of state.bookings) {
+    if (!bk.advancePaid || !bk.vehicleId) continue;
+    const ld = state.loads.find((l) => l.id === bk.loadId);
+    const tr = state.trips.find((t) => t.bookingId === bk.id);
+    if (ld && (ld.status === 'DELIVERED' || ld.status === 'CANCELLED')) continue;
+    if (tr?.deliveredAt) continue;
+    map.set(bk.vehicleId, {
+      bookingId: bk.id,
+      bookingCode: bk.code,
+      loadId: bk.loadId,
+      loadCode: ld?.code,
+      route: ld ? `${ld.originCity} → ${ld.destCity}` : 'Active Booking',
+      engagedAt: bk.createdAt,
+    });
+  }
+  for (const v of state.vehicles) {
+    if (v.engagedBookingId && !map.has(v.id)) {
+      map.set(v.id, {
+        bookingId: v.engagedBookingId,
+        bookingCode: v.engagedBookingCode || v.engagedBookingId,
+        loadId: v.engagedLoadId || '',
+        loadCode: v.engagedLoadCode,
+        route: v.engagedRoute || 'Engaged Load',
+        engagedAt: v.engagedAt || v.createdAt,
+      });
+    }
+  }
+  return map;
+}
+
+function clearVehicleEngagement(vehicle: Vehicle) {
+  vehicle.engagedBookingId = undefined;
+  vehicle.engagedBookingCode = undefined;
+  vehicle.engagedLoadId = undefined;
+  vehicle.engagedLoadCode = undefined;
+  vehicle.engagedRoute = undefined;
+  vehicle.engagedAt = undefined;
+}
+
+function markVehicleEngaged(vehicle: Vehicle, booking: Booking, load?: Load) {
+  vehicle.isAvailable = false;
+  vehicle.engagedBookingId = booking.id;
+  vehicle.engagedBookingCode = booking.code;
+  vehicle.engagedLoadId = booking.loadId;
+  vehicle.engagedLoadCode = load?.code;
+  vehicle.engagedRoute = load ? `${load.originCity} → ${load.destCity}` : vehicle.engagedRoute;
+  vehicle.engagedAt = vehicle.engagedAt ?? new Date().toISOString();
+}
+
+function recordConsignorSearchIntent(
+  consignorId: string,
+  originCityRaw: string,
+  destCityRaw?: string,
+  vehicleTypeRaw?: string,
+  minCapacityMt?: number
+) {
+  const originCity = originCityRaw.trim();
+  if (!originCity) return;
+  const destCity = destCityRaw?.trim() || undefined;
+  const vehicleType =
+    vehicleTypeRaw && vehicleTypeRaw !== 'all' ? vehicleTypeRaw.trim() : undefined;
+  const cap = minCapacityMt && minCapacityMt > 0 ? minCapacityMt : undefined;
+
+  const snap = db.read();
+  const threeMinsAgo = Date.now() - 3 * 60 * 1000;
+  const recentDup = (snap.searchIntents ?? []).some(
+    (s) =>
+      s.consignorId === consignorId &&
+      s.originCity.toLowerCase() === originCity.toLowerCase() &&
+      (s.destCity || '').toLowerCase() === (destCity || '').toLowerCase() &&
+      (s.vehicleType || '').toLowerCase() === (vehicleType || '').toLowerCase() &&
+      new Date(s.createdAt).getTime() >= threeMinsAgo
+  );
+  if (recentDup) return;
+
+  db.transaction((state) => {
+    const comp = state.companies.find((c) => c.id === consignorId);
+    const intent: ConsignorSearchIntent = {
+      id: `si-${crypto.randomUUID().slice(0, 8)}`,
+      consignorId,
+      consignorName: comp?.name || 'Verified Consignor',
+      originCity,
+      destCity,
+      vehicleType,
+      minCapacityMt: cap,
+      createdAt: new Date().toISOString(),
+    };
+    if (!Array.isArray(state.searchIntents)) state.searchIntents = [];
+    state.searchIntents.unshift(intent);
+    if (state.searchIntents.length > 120) {
+      state.searchIntents.length = 120;
+    }
+  });
+}
+
 function recommendTrucksForLoad(
   state: DatabaseState,
   load: Load,
@@ -1261,8 +1375,11 @@ function recommendTrucksForLoad(
   const destCoords = resolveHubCoords(load.destCity);
   const requiredFamily = inferTruckBodyFamily(load.vehicleType);
   const materialFamilies = inferMaterialPreferredFamilies(load.material);
+  const engagedMap = getEngagedVehicleMap(state);
 
-  const approvedVehicles = state.vehicles.filter((v) => v.kyc === 'APPROVED');
+  const approvedVehicles = state.vehicles.filter(
+    (v) => v.kyc === 'APPROVED' && v.isAvailable !== false && !engagedMap.has(v.id)
+  );
 
   const scored = approvedVehicles.map((v) => {
     const vFamily = inferTruckBodyFamily(v.category);
@@ -1372,14 +1489,107 @@ function recommendTrucksForLoad(
 }
 
 
+function citiesMatchForAlert(cityA: string, cityB: string): boolean {
+  const a = cityA.trim().toLowerCase();
+  const b = cityB.trim().toLowerCase();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const coordsA = resolveHubCoords(a);
+  const coordsB = resolveHubCoords(b);
+  if (coordsA && coordsB) {
+    return haversineKm(coordsA[0], coordsA[1], coordsB[0], coordsB[1]) <= 35;
+  }
+  return false;
+}
+
+function buildDefaultRoutePref(state: DatabaseState, companyId: string): RoutePreference {
+  const comp = state.companies.find((c) => c.id === companyId);
+  const defaultOrigin = comp?.primaryOriginCity || comp?.city || '';
+  const defaultDest = comp?.primaryDestCity || '';
+  const savedRoutes: SavedFrequentRoute[] =
+    defaultOrigin && defaultDest
+      ? [
+          {
+            id: `sroute-${companyId}-primary`,
+            originCity: defaultOrigin,
+            destCity: defaultDest,
+            alertsEnabled: true,
+            pushEnabled: false,
+            includeReturnRoute: true,
+            vehicleTypes: [],
+            createdAt: new Date().toISOString(),
+          },
+        ]
+      : [];
+  return {
+    companyId,
+    primaryOriginCity: defaultOrigin || undefined,
+    primaryDestCity: defaultDest || undefined,
+    originCities: defaultOrigin ? [defaultOrigin] : [],
+    destCities: defaultDest ? [defaultDest] : [],
+    vehicleTypes: [],
+    browserPushEnabled: false,
+    inAppAlertsEnabled: true,
+    savedRoutes,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function ensureRoutePrefForCompany(state: DatabaseState, companyId: string): RoutePreference {
+  let pref = state.routePreferences.find((p) => p.companyId === companyId);
+  if (!pref) {
+    pref = buildDefaultRoutePref(state, companyId);
+    state.routePreferences.push(pref);
+    return pref;
+  }
+  if (!Array.isArray(pref.savedRoutes)) {
+    const comp = state.companies.find((c) => c.id === companyId);
+    const fallbackO = pref.primaryOriginCity || comp?.primaryOriginCity || pref.originCities[0];
+    const fallbackD = pref.primaryDestCity || comp?.primaryDestCity || pref.destCities[0];
+    pref.savedRoutes =
+      fallbackO && fallbackD
+        ? [
+            {
+              id: `sroute-${companyId}-primary`,
+              originCity: fallbackO,
+              destCity: fallbackD,
+              alertsEnabled: true,
+              pushEnabled: Boolean(pref.browserPushEnabled),
+              includeReturnRoute: true,
+              vehicleTypes: [],
+              createdAt: pref.updatedAt || new Date().toISOString(),
+            },
+          ]
+        : [];
+  }
+  if (typeof pref.inAppAlertsEnabled !== 'boolean') {
+    pref.inAppAlertsEnabled = true;
+  }
+  return pref;
+}
+
 function notifyMatchingTransporters(
   state: DatabaseState,
   load: Load
-): Array<{ notification: NotificationItem; companyId: string; reasons: string[] }> {
+): Array<{
+  notification: NotificationItem;
+  companyId: string;
+  reasons: string[];
+  matchedRouteId?: string;
+  matchedRouteLabel?: string;
+  pushEnabled: boolean;
+}> {
   const transporterCompanyIds = Array.from(
     new Set(state.users.filter((u) => u.role === 'TRANSPORTER').map((u) => u.companyId))
   );
-  const matches: Array<{ notification: NotificationItem; companyId: string; reasons: string[] }> = [];
+  const matches: Array<{
+    notification: NotificationItem;
+    companyId: string;
+    reasons: string[];
+    matchedRouteId?: string;
+    matchedRouteLabel?: string;
+    pushEnabled: boolean;
+  }> = [];
   const loadOriginCoords = resolveHubCoords(load.originCity);
   const loadDestCoords = resolveHubCoords(load.destCity);
 
@@ -1388,26 +1598,67 @@ function notifyMatchingTransporters(
     const pref = state.routePreferences.find((p) => p.companyId === companyId);
     const fleet = state.vehicles.filter((v) => v.ownerId === companyId && v.kyc === 'APPROVED');
     const reasons: string[] = [];
+    let matchedRouteId: string | undefined;
+    let matchedRouteLabel: string | undefined;
+    let routePushEnabled = Boolean(pref?.browserPushEnabled);
+    let corridorHandledBySavedRoute = false;
+
+    const savedRoutes = pref?.savedRoutes ?? [];
+    for (const sr of savedRoutes) {
+      const forwardMatch =
+        citiesMatchForAlert(load.originCity, sr.originCity) &&
+        citiesMatchForAlert(load.destCity, sr.destCity);
+      const returnMatch =
+        Boolean(sr.includeReturnRoute) &&
+        citiesMatchForAlert(load.originCity, sr.destCity) &&
+        citiesMatchForAlert(load.destCity, sr.originCity);
+
+      if (!forwardMatch && !returnMatch) continue;
+
+      corridorHandledBySavedRoute = true;
+
+      if (!sr.alertsEnabled) {
+        continue;
+      }
+
+      if (sr.vehicleTypes && sr.vehicleTypes.length > 0) {
+        const bodyOk = sr.vehicleTypes.some((vt) => matchesBodyFilter(load.vehicleType, vt));
+        if (!bodyOk) continue;
+      }
+      if (typeof sr.minWeightMt === 'number' && sr.minWeightMt > 0 && load.weightMt < sr.minWeightMt) {
+        continue;
+      }
+
+      matchedRouteId = sr.id;
+      matchedRouteLabel = sr.label || `${sr.originCity} → ${sr.destCity}`;
+      routePushEnabled = Boolean(sr.pushEnabled);
+      reasons.push(
+        forwardMatch
+          ? `Saved frequent route alert (${sr.originCity} → ${sr.destCity})`
+          : `Return load on saved frequent route (${sr.originCity} → ${sr.destCity})`
+      );
+      break;
+    }
 
     const primaryOrigin = (pref?.primaryOriginCity || comp?.primaryOriginCity || pref?.originCities[0] || '').trim();
     const primaryDest = (pref?.primaryDestCity || comp?.primaryDestCity || pref?.destCities[0] || '').trim();
 
-    if (primaryOrigin && primaryDest) {
+    if (reasons.length === 0 && !corridorHandledBySavedRoute && primaryOrigin && primaryDest) {
       if (
-        load.originCity.toLowerCase() === primaryOrigin.toLowerCase() &&
-        load.destCity.toLowerCase() === primaryDest.toLowerCase()
+        citiesMatchForAlert(load.originCity, primaryOrigin) &&
+        citiesMatchForAlert(load.destCity, primaryDest)
       ) {
         reasons.push(`Exact main route match (${primaryOrigin} → ${primaryDest})`);
       } else if (
-        load.originCity.toLowerCase() === primaryDest.toLowerCase() &&
-        load.destCity.toLowerCase() === primaryOrigin.toLowerCase()
+        citiesMatchForAlert(load.originCity, primaryDest) &&
+        citiesMatchForAlert(load.destCity, primaryOrigin)
       ) {
         reasons.push(`Return load for main route (${primaryOrigin} → ${primaryDest})`);
       }
     }
 
     // Check vehicle-level GPS route history & proximity (<= 50 km from loading point)
-    if (fleet.length > 0) {
+    if (reasons.length === 0 && !corridorHandledBySavedRoute && fleet.length > 0) {
       for (const v of fleet) {
         const corridorMatch = matchVehicleToCorridor(
           state,
@@ -1433,9 +1684,9 @@ function notifyMatchingTransporters(
       }
     }
 
-    if (reasons.length === 0 && pref) {
-      const originHit = pref.originCities.some((c) => c.toLowerCase() === load.originCity.toLowerCase());
-      const destHit = pref.destCities.some((c) => c.toLowerCase() === load.destCity.toLowerCase());
+    if (reasons.length === 0 && !corridorHandledBySavedRoute && pref) {
+      const originHit = pref.originCities.some((c) => citiesMatchForAlert(c, load.originCity));
+      const destHit = pref.destCities.some((c) => citiesMatchForAlert(c, load.destCity));
       if (originHit && destHit) {
         reasons.push(`Matches saved route preference (${load.originCity} → ${load.destCity})`);
       }
@@ -1450,7 +1701,14 @@ function notifyMatchingTransporters(
         category: 'MATCH',
         targetUrl: `/loads/${load.id}/negotiate`,
       });
-      matches.push({ notification, companyId, reasons });
+      matches.push({
+        notification,
+        companyId,
+        reasons,
+        matchedRouteId,
+        matchedRouteLabel,
+        pushEnabled: routePushEnabled,
+      });
     }
   }
 
@@ -1646,7 +1904,18 @@ function buildSimpleZip(files: Array<{ name: string; content: string }>): Buffer
   return Buffer.concat([...localParts, ...centralParts, eocd]);
 }
 
-function processRazorpayCapture(rawBody: Buffer, signature: string): { ok: boolean; duplicate?: boolean; bookingId?: string; message?: string; notif?: NotificationItem } {
+function processRazorpayCapture(
+  rawBody: Buffer,
+  signature: string
+): {
+  ok: boolean;
+  duplicate?: boolean;
+  bookingId?: string;
+  loadId?: string;
+  vehicleId?: string;
+  message?: string;
+  notif?: NotificationItem;
+} {
   const expected = crypto.createHmac('sha256', getWebhookSecret()).update(rawBody).digest('hex');
   const a = Buffer.from(expected, 'utf8');
   const b = Buffer.from(signature, 'utf8');
@@ -1689,6 +1958,17 @@ function processRazorpayCapture(rawBody: Buffer, signature: string): { ok: boole
       });
 
       const load = state.loads.find((l) => l.id === booking.loadId);
+      if (load && (load.status === 'OPEN' || load.status === 'NEGOTIATING')) {
+        load.status = 'BOOKED';
+      }
+
+      const vehicle = booking.vehicleId
+        ? state.vehicles.find((v) => v.id === booking.vehicleId)
+        : undefined;
+      if (vehicle) {
+        markVehicleEngaged(vehicle, booking, load);
+      }
+
       const hasTrip = state.trips.some((t) => t.bookingId === booking.id);
       if (!hasTrip && booking.vehicleId) {
         state.trips.unshift({
@@ -1707,17 +1987,35 @@ function processRazorpayCapture(rawBody: Buffer, signature: string): { ok: boole
         });
       }
 
-      const vehicle = booking.vehicleId
-        ? state.vehicles.find((v) => v.id === booking.vehicleId)
-        : undefined;
       const transporterCompId = booking.transporterCompanyId ?? vehicle?.ownerId;
+      if (load && transporterCompId) {
+        const compObj = state.companies.find((c) => c.id === transporterCompId);
+        if (!Array.isArray(state.negotiationMessages)) state.negotiationMessages = [];
+        state.negotiationMessages.push({
+          id: `nmsg-${crypto.randomUUID().slice(0, 8)}`,
+          loadId: load.id,
+          transporterCompanyId: transporterCompId,
+          transporterName: compObj?.name || 'Transporter',
+          senderId: 'system',
+          senderName: 'Golden Wheels Escrow',
+          senderRole: 'ADMIN',
+          kind: 'SYSTEM',
+          text: `${advPct}% Escrow advance paid (${booking.code}). Load ${load.code}${
+            vehicle ? ` & Truck ${vehicle.regNo}` : ''
+          } are now ENGAGED and removed from active marketplace searches.`,
+          amountPaise: booking.agreedPaise,
+          advancePercent: advPct,
+          vehicleRegNo: vehicle?.regNo,
+          createdAt: new Date().toISOString(),
+        });
+      }
 
       const notif = pushNotification(state, {
         role: 'TRANSPORTER',
         companyId: transporterCompId,
         title: `${advPct}% Escrow funded for ${booking.code}`,
         body: booking.ownerAccepted
-          ? `Advance of ₹${Math.round(booking.advancePaise / 100).toLocaleString('en-IN')} captured. Driver & Fleet Owner contacts unlocked for Consignor; start dispatch.`
+          ? `Advance of ₹${Math.round(booking.advancePaise / 100).toLocaleString('en-IN')} captured. Load & assigned truck are now engaged; start dispatch.`
           : `Advance of ₹${Math.round(booking.advancePaise / 100).toLocaleString('en-IN')} captured. Driver & Fleet Owner contacts unlocked for Consignor; confirm conditions & assign truck in Dispatch.`,
         category: 'ESCROW',
         targetUrl: '/transporter/dispatch',
@@ -1727,14 +2025,21 @@ function processRazorpayCapture(rawBody: Buffer, signature: string): { ok: boole
         pushNotification(state, {
           role: 'CONSIGNOR',
           companyId: load.consignorId,
-          title: `Payment verified & Driver/Owner numbers unlocked (${booking.code})`,
-          body: `${advPct}% Escrow advance captured. Fleet Owner & Driver mobile numbers are now unlocked on Checkout, Load Details & Live Tracking.`,
+          title: `Payment verified & Load/Truck Engaged (${booking.code})`,
+          body: `${advPct}% Escrow advance captured. Fleet Owner & Driver mobile numbers are now unlocked and both load & truck are removed from open search.`,
           category: 'ESCROW',
           targetUrl: `/bookings/${booking.id}/checkout`,
         });
       }
 
-      return { ok: true, duplicate: false, bookingId: booking.id, notif };
+      return {
+        ok: true,
+        duplicate: false,
+        bookingId: booking.id,
+        loadId: booking.loadId,
+        vehicleId: booking.vehicleId,
+        notif,
+      };
     });
     return out;
   }
@@ -2213,13 +2518,30 @@ export function registerRoutes(app: Express) {
     const enriched = items.map((l) => {
       const consignor = state.companies.find((c) => c.id === l.consignorId);
       const reqFamily = inferTruckBodyFamily(l.vehicleType);
+      const loadBids = state.bids.filter((b) => b.loadId === l.id);
+      const myBids = loadBids
+        .filter((b) => {
+          const bComp =
+            b.transporterCompanyId ??
+            state.users.find((u) => u.id === b.transporterId)?.companyId;
+          return b.transporterId === req.auth!.sub || bComp === req.auth!.companyId;
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const competingCompanies = new Set(
+        loadBids
+          .map(
+            (b) =>
+              b.transporterCompanyId ??
+              state.users.find((u) => u.id === b.transporterId)?.companyId
+          )
+          .filter((cid) => cid && cid !== req.auth!.companyId)
+      );
       return {
         ...l,
         consignorRating: consignor?.rating ?? 4.8,
-        bidCount: state.bids.filter((b) => b.loadId === l.id).length,
-        myLatestBid: state.bids.find(
-          (b) => b.loadId === l.id && b.transporterId === req.auth!.sub
-        ),
+        bidCount: loadBids.length,
+        myLatestBid: myBids[0],
+        competingOfferCount: competingCompanies.size,
         recommendedBodySummary: `${bodyFamilyLabel(reqFamily)} (${l.weightMt} MT min)`,
         recommendedTrucks: recommendTrucksForLoad(
           state,
@@ -2233,7 +2555,7 @@ export function registerRoutes(app: Express) {
     res.json(enriched);
   });
 
-  // INTELLIGENT TRANSPORTER LOAD SEARCH (Source -> Destination + Material + Truck Body + Recommended Trucks)
+  // INTELLIGENT TRANSPORTER LOAD SEARCH (Source -> Destination + Truck Type + Net Weight + Functionality + Optional Truck Length)
   app.get('/api/transporter/find-loads', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
     const state = db.read();
     const originCity = String(req.query.originCity || req.query.origin || '').trim();
@@ -2241,6 +2563,10 @@ export function registerRoutes(app: Express) {
     const vehicleType = String(req.query.vehicleType || 'all').trim();
     const material = String(req.query.material || '').trim();
     const minWeight = Number(req.query.minWeight || 0);
+    const netWeightMt = Number(req.query.netWeightMt || req.query.netWeight || 0);
+    const functionality = String(req.query.functionality || 'any').trim().toUpperCase();
+    const truckLength = String(req.query.truckLength || '').trim().toLowerCase();
+    const includeReturn = String(req.query.includeReturn ?? 'true').toLowerCase() !== 'false';
     const dateFromRaw = String(req.query.dateFrom || '').trim();
     const dateToRaw = String(req.query.dateTo || '').trim();
     const sort = String(req.query.sort || 'best_match');
@@ -2264,6 +2590,68 @@ export function registerRoutes(app: Express) {
       toMs = parsedTo.getTime();
     }
 
+    const extractLengthFt = (label: string): number | null => {
+      const match = label.match(/(\d{2})\s*ft/i);
+      if (match) return Number(match[1]);
+      const low = label.toLowerCase();
+      if (low.includes('18-wheeler') || low.includes('22-wheeler') || low.includes('trailer')) return 40;
+      if (low.includes('14-wheeler') || low.includes('16-wheeler')) return 28;
+      if (low.includes('12-wheeler')) return 24;
+      if (low.includes('10-wheeler')) return 22;
+      if (low.includes('6-wheeler')) return 19;
+      if (low.includes('lcv') || low.includes('mini')) return 14;
+      return null;
+    };
+
+    const FUNCTIONALITY_SPECS: Record<
+      string,
+      { label: string; families: TruckBodyFamily[]; keywords: string[] }
+    > = {
+      WEATHERPROOF_FMCG: {
+        label: 'Weatherproof / Sealed Box (FMCG, Pharma, Electronics)',
+        families: ['CLOSED_CONTAINER', 'REEFER', 'LCV'],
+        keywords: ['fmcg', 'pharma', 'carton', 'electronics', 'food', 'parcel', 'textile', 'garment', 'appliance'],
+      },
+      HEAVY_STEEL_INDUSTRIAL: {
+        label: 'Heavy Industrial / Steel, Coils & Cement',
+        families: ['OPEN', 'TRAILER'],
+        keywords: ['steel', 'coil', 'pipe', 'cement', 'iron', 'bar', 'sheet', 'industrial', 'machinery'],
+      },
+      BULK_TIPPER_MINING: {
+        label: 'Bulk Tipper / Mining, Sand & Aggregates',
+        families: ['DUMPER', 'OPEN'],
+        keywords: ['sand', 'coal', 'ore', 'aggregate', 'stone', 'gravel', 'flyash', 'boulder', 'mineral'],
+      },
+      ODC_PROJECT_FLATBED: {
+        label: 'ODC / Heavy Machinery & Flatbed Project Cargo',
+        families: ['TRAILER', 'OPEN'],
+        keywords: ['machinery', 'turbine', 'transformer', 'girder', 'marble', 'granite', 'pipe', 'odc'],
+      },
+      LIQUID_CHEMICAL_BULK: {
+        label: 'Liquid / Chemical / Bulk Tanker',
+        families: ['TANKER'],
+        keywords: ['liquid', 'oil', 'chemical', 'bitumen', 'milk', 'bulk cement', 'fuel'],
+      },
+      COLD_CHAIN_REEFER: {
+        label: 'Cold Chain / Temperature-Controlled Perishables',
+        families: ['REEFER', 'CLOSED_CONTAINER'],
+        keywords: ['cold', 'frozen', 'dairy', 'fruit', 'mango', 'vaccine', 'ice', 'perishable'],
+      },
+      EXIM_CONTAINER_PORT: {
+        label: 'Port / EXIM Container Movement',
+        families: ['CLOSED_CONTAINER', 'TRAILER'],
+        keywords: ['container', 'port', 'export', 'import', 'exim', 'crate', 'pallet'],
+      },
+      PARCEL_EXPRESS_LCL: {
+        label: 'Express Parcel / LCV City Distribution',
+        families: ['LCV', 'CLOSED_CONTAINER'],
+        keywords: ['parcel', 'express', 'courier', 'box', 'crate', 'retail'],
+      },
+    };
+
+    const requestedLengthFt = truckLength ? extractLengthFt(truckLength) : null;
+    const funcSpec = functionality && functionality !== 'ANY' ? FUNCTIONALITY_SPECS[functionality] : undefined;
+
     const originQueryCoords = originCity ? resolveHubCoords(originCity) : null;
     const destQueryCoords = destCity ? resolveHubCoords(destCity) : null;
     const oLower = originCity.toLowerCase();
@@ -2285,6 +2673,38 @@ export function registerRoutes(app: Express) {
     if (minWeight > 0) {
       baseLoads = baseLoads.filter((l) => l.weightMt >= minWeight);
     }
+
+    let overweightExcludedCount = 0;
+    if (netWeightMt > 0 && Number.isFinite(netWeightMt)) {
+      const withinCap: Load[] = [];
+      for (const l of baseLoads) {
+        if (l.weightMt <= netWeightMt) {
+          withinCap.push(l);
+        } else {
+          overweightExcludedCount += 1;
+        }
+      }
+      baseLoads = withinCap;
+    }
+
+    if (requestedLengthFt !== null) {
+      baseLoads = baseLoads.filter((l) => {
+        const loadFt = extractLengthFt(l.vehicleType);
+        if (loadFt === null) return true;
+        return loadFt <= requestedLengthFt;
+      });
+    }
+
+    if (funcSpec) {
+      baseLoads = baseLoads.filter((l) => {
+        const lFam = inferTruckBodyFamily(l.vehicleType);
+        const famOk = funcSpec.families.includes(lFam);
+        const text = `${l.material} ${l.handlingNotes || ''} ${l.vehicleType}`.toLowerCase();
+        const kwOk = funcSpec.keywords.some((kw) => text.includes(kw));
+        return famOk || kwOk;
+      });
+    }
+
     if (fromMs !== null) {
       baseLoads = baseLoads.filter((l) => new Date(l.loadingAt).getTime() >= fromMs!);
     }
@@ -2316,6 +2736,7 @@ export function registerRoutes(app: Express) {
           : false);
 
       const reverseMatches =
+        includeReturn &&
         Boolean(oLower && dLower) &&
         (loLower === dLower ||
           (destQueryCoords && lOriginCoords
@@ -2332,45 +2753,76 @@ export function registerRoutes(app: Express) {
         | 'ORIGIN_NEARBY'
         | 'DEST_MATCH'
         | 'CORRIDOR_OPEN' = 'CORRIDOR_OPEN';
-      let score = 30;
+      let score = 28;
       const matchReasons: string[] = [];
 
       if (oLower && dLower) {
         if (originMatches && destMatches) {
           routeMatchType = 'EXACT_ROUTE';
-          score += 52;
+          score += 46;
           matchReasons.push(`Direct route match: ${load.originCity} → ${load.destCity}`);
         } else if (reverseMatches) {
           routeMatchType = 'RETURN_CORRIDOR';
-          score += 34;
+          score += 30;
           matchReasons.push(`Return-trip load: ${load.originCity} → ${load.destCity}`);
         } else if (originMatches) {
           routeMatchType = 'ORIGIN_NEARBY';
-          score += 18;
+          score += 16;
           matchReasons.push(`Origin match near ${originCity} (dest: ${load.destCity})`);
         } else if (destMatches) {
           routeMatchType = 'DEST_MATCH';
-          score += 14;
+          score += 12;
           matchReasons.push(`Drops at ${load.destCity}`);
         }
       } else if (oLower && originMatches) {
         routeMatchType = 'ORIGIN_NEARBY';
-        score += 38;
+        score += 36;
         matchReasons.push(`Pickup from ${load.originCity}`);
       } else if (dLower && destMatches) {
         routeMatchType = 'DEST_MATCH';
-        score += 35;
+        score += 32;
         matchReasons.push(`Unloading at ${load.destCity}`);
       } else {
         matchReasons.push(`Active corridor: ${load.originCity} → ${load.destCity}`);
       }
 
+      let payloadUtilizationPct: number | undefined;
+      if (netWeightMt > 0 && Number.isFinite(netWeightMt)) {
+        payloadUtilizationPct = Math.min(100, Math.round((load.weightMt / netWeightMt) * 100));
+        if (payloadUtilizationPct >= 75) {
+          score += 14;
+          matchReasons.push(`Optimal payload fit: ${load.weightMt}/${netWeightMt} MT (${payloadUtilizationPct}%)`);
+        } else if (payloadUtilizationPct >= 45) {
+          score += 9;
+          matchReasons.push(`Good payload fit: ${load.weightMt}/${netWeightMt} MT (${payloadUtilizationPct}%)`);
+        } else {
+          score += 4;
+          matchReasons.push(`Part-load fit: ${load.weightMt}/${netWeightMt} MT (${payloadUtilizationPct}%)`);
+        }
+      }
+
+      if (funcSpec) {
+        score += 10;
+        matchReasons.push(`Matches ${funcSpec.label.split('(')[0].trim()} requirement`);
+      }
+
+      if (requestedLengthFt !== null) {
+        const loadFt = extractLengthFt(load.vehicleType);
+        if (loadFt === requestedLengthFt) {
+          score += 8;
+          matchReasons.push(`Exact ${requestedLengthFt} ft truck length match`);
+        } else if (loadFt !== null && loadFt < requestedLengthFt) {
+          score += 4;
+          matchReasons.push(`Fits within ${requestedLengthFt} ft body (${loadFt} ft req)`);
+        }
+      }
+
       if (mLower && load.material.toLowerCase().includes(mLower)) {
-        score += 12;
+        score += 10;
         matchReasons.push(`Cargo match: ${load.material}`);
       }
       if (vehicleType && vehicleType.toLowerCase() !== 'all') {
-        score += 10;
+        score += 8;
         matchReasons.push(`Body requirement: ${load.vehicleType}`);
       }
 
@@ -2387,20 +2839,38 @@ export function registerRoutes(app: Express) {
       }
 
       const reqFamily = inferTruckBodyFamily(load.vehicleType);
+      const loadBids = state.bids.filter((b) => b.loadId === load.id);
+      const myBids = loadBids
+        .filter((b) => {
+          const bComp =
+            b.transporterCompanyId ??
+            state.users.find((u) => u.id === b.transporterId)?.companyId;
+          return b.transporterId === req.auth!.sub || bComp === req.auth!.companyId;
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const competingCompanies = new Set(
+        loadBids
+          .map(
+            (b) =>
+              b.transporterCompanyId ??
+              state.users.find((u) => u.id === b.transporterId)?.companyId
+          )
+          .filter((cid) => cid && cid !== req.auth!.companyId)
+      );
       return {
         load: {
           ...load,
           consignorRating: consignor?.rating ?? 4.8,
-          bidCount: state.bids.filter((b) => b.loadId === load.id).length,
-          myLatestBid: state.bids.find(
-            (b) => b.loadId === load.id && b.transporterId === req.auth!.sub
-          ),
+          bidCount: loadBids.length,
+          myLatestBid: myBids[0],
+          competingOfferCount: competingCompanies.size,
         },
         matchScore: Math.min(99, score),
         routeMatchType,
         matchReasons,
         recommendedBodySummary: `${bodyFamilyLabel(reqFamily)} · ${load.weightMt} MT min`,
         recommendedTrucks,
+        payloadUtilizationPct,
       };
     });
 
@@ -2443,6 +2913,10 @@ export function registerRoutes(app: Express) {
       destCity,
       vehicleType,
       material,
+      netWeightMt: netWeightMt > 0 ? netWeightMt : undefined,
+      functionality: functionality !== 'ANY' ? functionality : undefined,
+      truckLength: truckLength || undefined,
+      overweightExcludedCount,
       exactRouteCount,
       totalCount: finalItems.length,
       fallbackUsed,
@@ -2494,13 +2968,28 @@ export function registerRoutes(app: Express) {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       .map((b) => {
         const u = state.users.find((usr) => usr.id === b.transporterId);
-        const comp = u ? state.companies.find((c) => c.id === u.companyId) : undefined;
+        const compId = b.transporterCompanyId ?? u?.companyId;
+        const comp = compId ? state.companies.find((c) => c.id === compId) : undefined;
         return {
           ...b,
+          transporterCompanyId: compId,
           transporterRating: comp?.rating ?? b.transporterRating,
           transporterReviewCount: comp?.reviewCount ?? 0,
         };
       });
+    const negotiationMessages = (state.negotiationMessages ?? [])
+      .filter((m) => {
+        if (m.loadId !== load.id) return false;
+        if (req.auth!.role === 'TRANSPORTER') {
+          return m.transporterCompanyId === req.auth!.companyId;
+        }
+        return true;
+      })
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const competingOfferCount = new Set(
+      bids.map((b) => b.transporterCompanyId).filter((cid) => cid && cid !== req.auth!.companyId)
+    ).size;
+
     const rawBooking = state.bookings.find((bk) => bk.loadId === load.id);
     const rawVehicle = rawBooking?.vehicleId
       ? state.vehicles.find((v) => v.id === rawBooking.vehicleId)
@@ -2574,7 +3063,137 @@ export function registerRoutes(app: Express) {
       ...baseBenchmark,
       recentFixtures: [...liveFixtures, ...historicalBaselineFixtures].slice(0, 4),
     };
-    res.json({ load, bids, booking, tripId: trip?.id, marketBenchmark });
+    const visibleBids =
+      req.auth!.role === 'TRANSPORTER'
+        ? bids.filter(
+            (b) =>
+              b.transporterId === req.auth!.sub ||
+              (req.auth!.companyId && b.transporterCompanyId === req.auth!.companyId)
+          )
+        : bids;
+
+    res.json({
+      load: { ...load, competingOfferCount, bidCount: bids.length },
+      bids: visibleBids,
+      booking,
+      tripId: trip?.id,
+      marketBenchmark,
+      negotiationMessages,
+    });
+  });
+
+  // 2-WAY LIVE NEGOTIATION CHAT ROOM MESSAGES
+  app.get('/api/loads/:id/messages', requireAuth, (req: AuthedRequest, res: Response) => {
+    const state = db.read();
+    const load = state.loads.find((l) => l.id === req.params.id);
+    if (!load) {
+      res.status(404).json({ message: 'Load not found.' });
+      return;
+    }
+    if (req.auth!.role === 'CONSIGNOR' && load.consignorId !== req.auth!.companyId) {
+      res.status(403).json({ message: 'Forbidden.' });
+      return;
+    }
+    const filterComp = String(req.query.transporterCompanyId || '').trim();
+    const messages = (state.negotiationMessages ?? [])
+      .filter((m) => {
+        if (m.loadId !== load.id) return false;
+        if (req.auth!.role === 'TRANSPORTER') {
+          return m.transporterCompanyId === req.auth!.companyId;
+        }
+        if (filterComp) return m.transporterCompanyId === filterComp;
+        return true;
+      })
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    res.json(messages);
+  });
+
+  app.post('/api/loads/:id/messages', requireAuth, requireRole('CONSIGNOR', 'TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
+    const text = String(req.body?.text || '').trim().slice(0, 1000);
+    const requestedCompId = req.body?.transporterCompanyId
+      ? String(req.body.transporterCompanyId).trim()
+      : undefined;
+    const termsChecklist = Array.isArray(req.body?.termsChecklist)
+      ? req.body.termsChecklist.map((t: unknown) => String(t).trim()).filter(Boolean).slice(0, 12)
+      : undefined;
+    const vehicleRegNo = req.body?.vehicleRegNo
+      ? String(req.body.vehicleRegNo).trim().slice(0, 32)
+      : undefined;
+
+    if (!text) {
+      res.status(400).json({ message: 'Message text is required.' });
+      return;
+    }
+
+    const out = db.transaction((state) => {
+      const load = state.loads.find((l) => l.id === req.params.id);
+      if (!load) return { status: 404, message: 'Load not found.' };
+      if (req.auth!.role === 'CONSIGNOR' && load.consignorId !== req.auth!.companyId) {
+        return { status: 403, message: 'Forbidden.' };
+      }
+
+      const actor = state.users.find((u) => u.id === req.auth!.sub);
+      const actorCompany = state.companies.find((c) => c.id === req.auth!.companyId);
+
+      let targetTransporterCompanyId = req.auth!.companyId;
+      if (req.auth!.role !== 'TRANSPORTER') {
+        if (requestedCompId) {
+          targetTransporterCompanyId = requestedCompId;
+        } else {
+          const latestBid = [...state.bids]
+            .reverse()
+            .find((b) => b.loadId === load.id);
+          const u = latestBid
+            ? state.users.find((usr) => usr.id === latestBid.transporterId)
+            : undefined;
+          targetTransporterCompanyId =
+            latestBid?.transporterCompanyId ?? u?.companyId ?? '';
+        }
+        if (!targetTransporterCompanyId) {
+          return {
+            status: 400,
+            message: 'Select a transporter bid thread before sending a negotiation chat message.',
+          };
+        }
+      }
+
+      const targetCompany = state.companies.find((c) => c.id === targetTransporterCompanyId);
+      const msg: NegotiationMessage = {
+        id: `nmsg-${crypto.randomUUID().slice(0, 8)}`,
+        loadId: load.id,
+        transporterCompanyId: targetTransporterCompanyId,
+        transporterName: targetCompany?.name || actorCompany?.name || 'Transporter',
+        senderId: req.auth!.sub,
+        senderName: actor?.name || actorCompany?.name || 'Member',
+        senderRole: req.auth!.role,
+        kind: 'CHAT',
+        text,
+        termsChecklist,
+        vehicleRegNo,
+        createdAt: new Date().toISOString(),
+      };
+      if (!Array.isArray(state.negotiationMessages)) state.negotiationMessages = [];
+      state.negotiationMessages.push(msg);
+
+      const notif = pushNotification(state, {
+        role: req.auth!.role === 'CONSIGNOR' ? 'TRANSPORTER' : 'CONSIGNOR',
+        companyId:
+          req.auth!.role === 'CONSIGNOR' ? targetTransporterCompanyId : load.consignorId,
+        title: `Live negotiation message on ${load.code}`,
+        body: `${actor?.name || actorCompany?.name}: "${text.slice(0, 120)}"`,
+        category: 'BID',
+        targetUrl: `/loads/${load.id}/negotiate`,
+      });
+      return { status: 201, msg, notif };
+    });
+
+    if ('message' in out) {
+      res.status(out.status).json({ message: out.message });
+      return;
+    }
+    broadcastEvent('negotiation:message', out.msg);
+    broadcastEvent('notification:new', out.notif);
+    res.status(201).json(out.msg);
   });
 
   app.post('/api/loads', requireAuth, requireRole('CONSIGNOR', 'ADMIN'), (req: AuthedRequest, res: Response) => {
@@ -2737,6 +3356,9 @@ export function registerRoutes(app: Express) {
           load: result.load,
           companyId: m.companyId,
           reasons: m.reasons,
+          matchedRouteId: m.matchedRouteId,
+          matchedRouteLabel: m.matchedRouteLabel,
+          pushEnabled: m.pushEnabled,
         });
       }
     }
@@ -2766,6 +3388,9 @@ export function registerRoutes(app: Express) {
         load: out.load,
         companyId: m.companyId,
         reasons: m.reasons,
+        matchedRouteId: m.matchedRouteId,
+        matchedRouteLabel: m.matchedRouteLabel,
+        pushEnabled: m.pushEnabled,
       });
     }
     res.json(out.load);
@@ -2917,6 +3542,11 @@ export function registerRoutes(app: Express) {
     const amountPaise = Math.round(Number(req.body?.amountPaise));
     const advParsed = parseAdvancePercent(req.body?.advancePercent, 15);
     const note = req.body?.note ? String(req.body.note).trim() : undefined;
+    const requestedVehicleId = req.body?.vehicleId ? String(req.body.vehicleId).trim() : undefined;
+    const termsChecklist = Array.isArray(req.body?.termsChecklist)
+      ? req.body.termsChecklist.map((t: unknown) => String(t).trim()).filter(Boolean).slice(0, 12)
+      : undefined;
+
     if (!Number.isInteger(amountPaise) || amountPaise <= 0) {
       res.status(400).json({ message: 'Positive integer paise bid amount required.' });
       return;
@@ -2936,21 +3566,68 @@ export function registerRoutes(app: Express) {
       if (load.status !== 'OPEN' && load.status !== 'NEGOTIATING') {
         return { status: 409, message: 'Load is no longer accepting bids.' };
       }
+
+      let proposedVehicleId: string | undefined;
+      let proposedVehicleRegNo: string | undefined;
+      if (requestedVehicleId) {
+        const veh = state.vehicles.find((v) => v.id === requestedVehicleId);
+        if (!veh) return { status: 404, message: 'Selected vehicle not found.' };
+        if (veh.ownerId !== req.auth!.companyId) {
+          return { status: 403, message: 'Selected vehicle belongs to another company.' };
+        }
+        const engagedMap = getEngagedVehicleMap(state);
+        const engaged = engagedMap.get(veh.id);
+        if (engaged) {
+          return {
+            status: 409,
+            message: `Vehicle ${veh.regNo} is currently engaged on ${engaged.bookingCode} (${engaged.route}).`,
+          };
+        }
+        proposedVehicleId = veh.id;
+        proposedVehicleRegNo = veh.regNo;
+      }
+
       load.status = 'NEGOTIATING';
+      const now = new Date().toISOString();
       const bid: Bid = {
         id: `bid-${crypto.randomUUID().slice(0, 8)}`,
         loadId: load.id,
         transporterId: req.auth!.sub,
+        transporterCompanyId: req.auth!.companyId,
         transporterName: company.name,
         transporterRating: company.rating,
         proposedByRole: 'TRANSPORTER',
         amountPaise,
         advancePercent: advParsed.value,
+        proposedVehicleId,
+        proposedVehicleRegNo,
+        termsChecklist,
         status: 'PENDING',
         note,
-        createdAt: new Date().toISOString(),
+        createdAt: now,
       };
       state.bids.push(bid);
+
+      const actor = state.users.find((u) => u.id === req.auth!.sub);
+      if (!Array.isArray(state.negotiationMessages)) state.negotiationMessages = [];
+      const offerMsg: NegotiationMessage = {
+        id: `nmsg-${crypto.randomUUID().slice(0, 8)}`,
+        loadId: load.id,
+        transporterCompanyId: req.auth!.companyId,
+        transporterName: company.name,
+        senderId: req.auth!.sub,
+        senderName: actor?.name || company.name,
+        senderRole: 'TRANSPORTER',
+        kind: 'OFFER_EVENT',
+        text: note || `Quoted ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${advParsed.value}% escrow advance)`,
+        amountPaise,
+        advancePercent: advParsed.value,
+        termsChecklist,
+        vehicleRegNo: proposedVehicleRegNo,
+        createdAt: now,
+      };
+      state.negotiationMessages.push(offerMsg);
+
       const notif = pushNotification(state, {
         role: 'CONSIGNOR',
         companyId: load.consignorId,
@@ -2959,7 +3636,7 @@ export function registerRoutes(app: Express) {
         category: 'BID',
         targetUrl: `/loads/${load.id}/negotiate`,
       });
-      return { status: 201, bid, notif };
+      return { status: 201, bid, offerMsg, notif };
     });
 
     if ('message' in out) {
@@ -2967,6 +3644,7 @@ export function registerRoutes(app: Express) {
       return;
     }
     broadcastEvent('bid:new', out.bid);
+    broadcastEvent('negotiation:message', out.offerMsg);
     broadcastEvent('notification:new', out.notif);
     res.status(201).json(out.bid);
   });
@@ -2979,6 +3657,11 @@ export function registerRoutes(app: Express) {
       req.body?.advancePercent !== '';
     const advParsed = hasCustomAdv ? parseAdvancePercent(req.body?.advancePercent, 15) : null;
     const note = req.body?.note ? String(req.body.note).trim() : undefined;
+    const requestedVehicleId = req.body?.vehicleId ? String(req.body.vehicleId).trim() : undefined;
+    const termsChecklist = Array.isArray(req.body?.termsChecklist)
+      ? req.body.termsChecklist.map((t: unknown) => String(t).trim()).filter(Boolean).slice(0, 12)
+      : undefined;
+
     if (!Number.isInteger(amountPaise) || amountPaise <= 0) {
       res.status(400).json({ message: 'Valid counteroffer amount required.' });
       return;
@@ -2996,42 +3679,93 @@ export function registerRoutes(app: Express) {
       if (load.status !== 'OPEN' && load.status !== 'NEGOTIATING') {
         return { status: 409, message: 'Load negotiation is closed.' };
       }
+
+      const parentUser = state.users.find((u) => u.id === parent.transporterId);
+      const parentCompanyId = parent.transporterCompanyId ?? parentUser?.companyId ?? '';
+
       if (req.auth!.role === 'CONSIGNOR' && load.consignorId !== req.auth!.companyId) {
         return { status: 403, message: 'Forbidden.' };
       }
-      if (req.auth!.role === 'TRANSPORTER' && parent.transporterId !== req.auth!.sub) {
-        return { status: 403, message: 'Forbidden.' };
+      if (
+        req.auth!.role === 'TRANSPORTER' &&
+        parent.transporterId !== req.auth!.sub &&
+        parentCompanyId !== req.auth!.companyId
+      ) {
+        return { status: 403, message: 'Forbidden: you can only counter within your own negotiation thread.' };
+      }
+
+      let proposedVehicleId = parent.proposedVehicleId;
+      let proposedVehicleRegNo = parent.proposedVehicleRegNo;
+      if (requestedVehicleId && req.auth!.role === 'TRANSPORTER') {
+        const veh = state.vehicles.find((v) => v.id === requestedVehicleId);
+        if (!veh) return { status: 404, message: 'Selected vehicle not found.' };
+        if (veh.ownerId !== req.auth!.companyId) {
+          return { status: 403, message: 'Selected vehicle belongs to another company.' };
+        }
+        const engagedMap = getEngagedVehicleMap(state);
+        if (engagedMap.has(veh.id)) {
+          return { status: 409, message: `Vehicle ${veh.regNo} is currently engaged on another active booking.` };
+        }
+        proposedVehicleId = veh.id;
+        proposedVehicleRegNo = veh.regNo;
       }
 
       const counterAdvancePercent = advParsed ? advParsed.value : (parent.advancePercent ?? 15);
+      const mergedTerms = termsChecklist ?? parent.termsChecklist;
       parent.status = 'COUNTERED';
       load.status = 'NEGOTIATING';
+      const now = new Date().toISOString();
       const counter: Bid = {
         id: `bid-${crypto.randomUUID().slice(0, 8)}`,
         loadId: load.id,
         transporterId: parent.transporterId,
+        transporterCompanyId: parentCompanyId || undefined,
         transporterName: parent.transporterName,
         transporterRating: parent.transporterRating,
         proposedByRole: req.auth!.role === 'CONSIGNOR' ? 'CONSIGNOR' : 'TRANSPORTER',
         amountPaise,
         advancePercent: counterAdvancePercent,
+        proposedVehicleId,
+        proposedVehicleRegNo,
+        termsChecklist: mergedTerms,
         status: 'PENDING',
         parentBidId: parent.id,
         note,
-        createdAt: new Date().toISOString(),
+        createdAt: now,
       };
       state.bids.push(counter);
 
-      const transporterUser = state.users.find((u) => u.id === parent.transporterId);
+      const actor = state.users.find((u) => u.id === req.auth!.sub);
+      if (!Array.isArray(state.negotiationMessages)) state.negotiationMessages = [];
+      const offerMsg: NegotiationMessage = {
+        id: `nmsg-${crypto.randomUUID().slice(0, 8)}`,
+        loadId: load.id,
+        transporterCompanyId: parentCompanyId,
+        transporterName: parent.transporterName,
+        senderId: req.auth!.sub,
+        senderName: actor?.name || (req.auth!.role === 'CONSIGNOR' ? load.consignorName : parent.transporterName),
+        senderRole: req.auth!.role,
+        kind: 'OFFER_EVENT',
+        text:
+          note ||
+          `Counteroffer ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${counterAdvancePercent}% advance)`,
+        amountPaise,
+        advancePercent: counterAdvancePercent,
+        termsChecklist: mergedTerms,
+        vehicleRegNo: proposedVehicleRegNo,
+        createdAt: now,
+      };
+      state.negotiationMessages.push(offerMsg);
+
       const notif = pushNotification(state, {
         role: req.auth!.role === 'CONSIGNOR' ? 'TRANSPORTER' : 'CONSIGNOR',
-        companyId: req.auth!.role === 'CONSIGNOR' ? transporterUser?.companyId : load.consignorId,
+        companyId: req.auth!.role === 'CONSIGNOR' ? parentCompanyId : load.consignorId,
         title: `Counteroffer on ${load.code}`,
         body: `New counter of ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${counterAdvancePercent}% advance) on ${load.originCity} → ${load.destCity}.`,
         category: 'BID',
         targetUrl: `/loads/${load.id}/negotiate`,
       });
-      return { status: 201, bid: counter, notif };
+      return { status: 201, bid: counter, offerMsg, notif };
     });
 
     if ('message' in out) {
@@ -3039,6 +3773,7 @@ export function registerRoutes(app: Express) {
       return;
     }
     broadcastEvent('bid:new', out.bid);
+    broadcastEvent('negotiation:message', out.offerMsg);
     broadcastEvent('notification:new', out.notif);
     res.status(201).json(out.bid);
   });
@@ -3061,7 +3796,7 @@ export function registerRoutes(app: Express) {
       }
 
       const transporterUser = state.users.find((u) => u.id === bid.transporterId);
-      const transporterCompanyId = transporterUser?.companyId;
+      const transporterCompanyId = bid.transporterCompanyId ?? transporterUser?.companyId;
 
       if (req.auth!.role === 'CONSIGNOR') {
         if (load.consignorId !== req.auth!.companyId) {
@@ -3106,12 +3841,31 @@ export function registerRoutes(app: Express) {
       const advancePaise = Math.round((agreedPaise * advancePercent) / 100);
       const balancePaise = agreedPaise - advancePaise;
       const seq = String(193 + state.bookings.length).padStart(4, '0');
+
+      const engagedMap = getEngagedVehicleMap(state);
+      const proposedVehicle =
+        bid.proposedVehicleId && !engagedMap.has(bid.proposedVehicleId)
+          ? state.vehicles.find(
+              (v) => v.id === bid.proposedVehicleId && v.kyc === 'APPROVED'
+            )
+          : undefined;
+      const proposedDriver = proposedVehicle?.driverId
+        ? state.drivers.find((d) => d.id === proposedVehicle.driverId && d.status === 'VERIFIED')
+        : undefined;
+
+      const checklistNote = bid.termsChecklist?.length
+        ? `Agreed terms: ${bid.termsChecklist.join(', ')}.`
+        : '';
       const booking: Booking = {
         id: `bk-${crypto.randomUUID().slice(0, 8)}`,
         code: `BK-2026-${seq}`,
         loadId: load.id,
         transporterCompanyId,
         transporterUserId: bid.transporterId,
+        vehicleId: proposedVehicle?.id,
+        driverId: proposedDriver?.id,
+        driverName: proposedDriver?.name,
+        driverPhone: proposedDriver?.phone,
         agreedPaise,
         advancePercent,
         advancePaise,
@@ -3122,11 +3876,34 @@ export function registerRoutes(app: Express) {
         ownerAcceptedAt: ownerAcceptedImmediately ? now : undefined,
         ownerAcceptedBy: ownerAcceptedImmediately ? req.auth!.sub : undefined,
         ownerConditionsNote: ownerAcceptedImmediately
-          ? conditionsNote || 'Accepted Consignor bidding price & corridor booking conditions.'
-          : undefined,
+          ? conditionsNote ||
+            checklistNote ||
+            'Accepted Consignor bidding price & corridor booking conditions.'
+          : checklistNote || undefined,
         createdAt: now,
       };
       state.bookings.unshift(booking);
+
+      if (transporterCompanyId) {
+        const actor = state.users.find((u) => u.id === req.auth!.sub);
+        if (!Array.isArray(state.negotiationMessages)) state.negotiationMessages = [];
+        state.negotiationMessages.push({
+          id: `nmsg-${crypto.randomUUID().slice(0, 8)}`,
+          loadId: load.id,
+          transporterCompanyId,
+          transporterName: bid.transporterName,
+          senderId: req.auth!.sub,
+          senderName: actor?.name || (req.auth!.role === 'CONSIGNOR' ? load.consignorName : bid.transporterName),
+          senderRole: req.auth!.role,
+          kind: 'OFFER_EVENT',
+          text: `Offer accepted at ₹${Math.round(agreedPaise / 100).toLocaleString('en-IN')} (${advancePercent}% advance). Booking ${booking.code} created — awaiting escrow payment.`,
+          amountPaise: agreedPaise,
+          advancePercent,
+          termsChecklist: bid.termsChecklist,
+          vehicleRegNo: proposedVehicle?.regNo ?? bid.proposedVehicleRegNo,
+          createdAt: now,
+        });
+      }
 
       const notif = ownerAcceptedImmediately
         ? pushNotification(state, {
@@ -3149,7 +3926,7 @@ export function registerRoutes(app: Express) {
       const safeBooking = sanitizeBookingForViewer(
         state,
         booking,
-        undefined,
+        proposedVehicle,
         req.auth!.role,
         req.auth!.companyId
       );
@@ -3395,9 +4172,24 @@ export function registerRoutes(app: Express) {
       if (req.auth!.role === 'TRANSPORTER' && driver.companyId !== req.auth!.companyId) {
         return { status: 403, message: 'Forbidden: driver belongs to another company.' };
       }
+      const engagedMap = getEngagedVehicleMap(state);
+      const engagedElsewhere = engagedMap.get(vehicle.id);
+      if (engagedElsewhere && engagedElsewhere.bookingId !== booking.id) {
+        return {
+          status: 409,
+          message: `Truck ${vehicle.regNo} is currently engaged on ${engagedElsewhere.bookingCode} (${engagedElsewhere.route}). Complete delivery before re-assigning.`,
+        };
+      }
+
       const drvCheck = evaluateServerDriverEligibility(driver, vehicle);
       if (!drvCheck.ok) {
         return { status: 400, message: drvCheck.message! };
+      }
+
+      const prevVehicleId = booking.vehicleId;
+      if (booking.advancePaid && prevVehicleId && prevVehicleId !== vehicle.id) {
+        const prevVeh = state.vehicles.find((v) => v.id === prevVehicleId);
+        if (prevVeh) clearVehicleEngagement(prevVeh);
       }
 
       booking.transporterCompanyId = vehicle.ownerId;
@@ -3407,6 +4199,11 @@ export function registerRoutes(app: Express) {
       booking.vehicleId = vehicle.id;
       booking.driverName = driver.name;
       booking.driverPhone = driver.phone;
+
+      const load = state.loads.find((l) => l.id === booking.loadId);
+      if (booking.advancePaid) {
+        markVehicleEngaged(vehicle, booking, load);
+      }
 
       if (acceptConditions && !booking.ownerAccepted) {
         const now = new Date().toISOString();
@@ -3422,7 +4219,6 @@ export function registerRoutes(app: Express) {
       if (existingTrip) {
         existingTrip.vehicleId = vehicle.id;
       } else {
-        const load = state.loads.find((l) => l.id === booking.loadId);
         state.trips.unshift({
           id: `trip-${crypto.randomUUID().slice(0, 8)}`,
           bookingId: booking.id,
@@ -3447,6 +4243,9 @@ export function registerRoutes(app: Express) {
           req.auth!.role,
           req.auth!.companyId
         ),
+        advancePaid: booking.advancePaid,
+        loadId: booking.loadId,
+        vehicleId: vehicle.id,
       };
     });
 
@@ -3455,6 +4254,13 @@ export function registerRoutes(app: Express) {
       return;
     }
     broadcastEvent('booking:updated', { bookingId: out.booking.id });
+    if (out.advancePaid) {
+      broadcastEvent('load:engaged', {
+        bookingId: out.booking.id,
+        loadId: out.loadId,
+        vehicleId: out.vehicleId,
+      });
+    }
     res.json(out.booking);
   });
 
@@ -3495,6 +4301,13 @@ export function registerRoutes(app: Express) {
       return;
     }
     broadcastEvent('booking:updated', { bookingId: result.bookingId });
+    if (result.loadId || result.vehicleId) {
+      broadcastEvent('load:engaged', {
+        bookingId: result.bookingId,
+        loadId: result.loadId,
+        vehicleId: result.vehicleId,
+      });
+    }
     if (result.notif) broadcastEvent('notification:new', result.notif);
     res.json({ received: true, duplicate: result.duplicate ?? false });
   });
@@ -3540,6 +4353,13 @@ export function registerRoutes(app: Express) {
       return;
     }
     broadcastEvent('booking:updated', { bookingId: booking.id });
+    if (result.loadId || result.vehicleId) {
+      broadcastEvent('load:engaged', {
+        bookingId: booking.id,
+        loadId: result.loadId,
+        vehicleId: result.vehicleId,
+      });
+    }
     if (result.notif) broadcastEvent('notification:new', result.notif);
     res.json({ captured: true, duplicate: result.duplicate ?? false, paymentId });
   });
@@ -3574,7 +4394,24 @@ export function registerRoutes(app: Express) {
       toMs = d.getTime();
     }
 
-    let items = state.vehicles.filter((v) => v.kyc === 'APPROVED' && v.isAvailable === true);
+    if (req.auth!.role === 'CONSIGNOR' && city) {
+      recordConsignorSearchIntent(
+        req.auth!.companyId,
+        String(req.query.city || ''),
+        String(req.query.dest || ''),
+        String(req.query.vehicleType || ''),
+        minCapacity
+      );
+    }
+
+    const engagedMap = getEngagedVehicleMap(state);
+    let items = state.vehicles.filter(
+      (v) =>
+        v.kyc === 'APPROVED' &&
+        v.isAvailable === true &&
+        !v.engagedBookingId &&
+        !engagedMap.has(v.id)
+    );
     const cityCoords = city ? resolveHubCoords(city) : null;
     const destCoords = dest ? resolveHubCoords(dest) : null;
 
@@ -3706,8 +4543,27 @@ export function registerRoutes(app: Express) {
     }
     const destCoords = destCity ? resolveHubCoords(destCity) : null;
 
+    if (req.auth!.role === 'CONSIGNOR' && originCity) {
+      recordConsignorSearchIntent(
+        req.auth!.companyId,
+        originCity,
+        destCity,
+        String(req.query.vehicleType || ''),
+        minCapacity
+      );
+    }
+
+    const engagedMap = getEngagedVehicleMap(state);
     const candidates = state.vehicles
-      .filter((v) => v.kyc === 'APPROVED' && typeof v.currentLat === 'number' && typeof v.currentLng === 'number')
+      .filter(
+        (v) =>
+          v.kyc === 'APPROVED' &&
+          v.isAvailable !== false &&
+          !v.engagedBookingId &&
+          !engagedMap.has(v.id) &&
+          typeof v.currentLat === 'number' &&
+          typeof v.currentLng === 'number'
+      )
       .filter((v) => (minCapacity > 0 ? v.capacityMt >= minCapacity : true))
       .map((v) => {
         const company = state.companies.find((c) => c.id === v.ownerId);
@@ -3855,29 +4711,54 @@ export function registerRoutes(app: Express) {
       }
       const vehicle = state.vehicles.find((v) => v.id === vehicleId);
       if (!vehicle) return { status: 404, message: 'Vehicle not found.' };
+      const engagedMap = getEngagedVehicleMap(state);
+      if (engagedMap.has(vehicle.id)) {
+        return { status: 409, message: `Truck ${vehicle.regNo} is currently engaged on another active load.` };
+      }
 
       const ownerUser = state.users.find((u) => u.companyId === vehicle.ownerId && u.role === 'TRANSPORTER');
       const ownerCompany = state.companies.find((c) => c.id === vehicle.ownerId);
       load.status = 'NEGOTIATING';
+      const now = new Date().toISOString();
 
       const bid: Bid = {
         id: `bid-${crypto.randomUUID().slice(0, 8)}`,
         loadId: load.id,
         transporterId: ownerUser?.id ?? 'user-transporter-1',
+        transporterCompanyId: vehicle.ownerId,
         transporterName: ownerCompany?.name ?? vehicle.ownerName,
         transporterRating: ownerCompany?.rating ?? 4.8,
         proposedByRole: 'CONSIGNOR',
         amountPaise,
         advancePercent: advParsed.value,
+        proposedVehicleId: vehicle.id,
+        proposedVehicleRegNo: vehicle.regNo,
         status: 'PENDING',
         note:
           note ||
           `Direct consignor quotation to nearby truck ${vehicle.regNo} (Owner: ${
             vehicle.ownerContactName || vehicle.ownerName
           }, ${vehicle.ownerPhone || ''})`,
-        createdAt: new Date().toISOString(),
+        createdAt: now,
       };
       state.bids.push(bid);
+
+      if (!Array.isArray(state.negotiationMessages)) state.negotiationMessages = [];
+      state.negotiationMessages.push({
+        id: `nmsg-${crypto.randomUUID().slice(0, 8)}`,
+        loadId: load.id,
+        transporterCompanyId: vehicle.ownerId,
+        transporterName: ownerCompany?.name ?? vehicle.ownerName,
+        senderId: req.auth!.sub,
+        senderName: load.consignorName,
+        senderRole: 'CONSIGNOR',
+        kind: 'OFFER_EVENT',
+        text: bid.note || `Direct quote ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} for ${vehicle.regNo}`,
+        amountPaise,
+        advancePercent: advParsed.value,
+        vehicleRegNo: vehicle.regNo,
+        createdAt: now,
+      });
 
       const notif = pushNotification(state, {
         role: 'TRANSPORTER',
@@ -3897,7 +4778,7 @@ export function registerRoutes(app: Express) {
         entity: 'Load',
         entityId: load.id,
         meta: { vehicleId: vehicle.id, regNo: vehicle.regNo, amountPaise },
-        createdAt: new Date().toISOString(),
+        createdAt: now,
       });
 
       return { status: 201, bid, notif, vehicle };
@@ -3915,16 +4796,27 @@ export function registerRoutes(app: Express) {
   // VEHICLES & DOCUMENTS (Transporter)
   app.get('/api/vehicles', requireAuth, (req: AuthedRequest, res: Response) => {
     const state = db.read();
+    const engagedMap = getEngagedVehicleMap(state);
     const items =
       req.auth!.role === 'ADMIN'
         ? state.vehicles
         : state.vehicles.filter((v) => v.ownerId === req.auth!.companyId);
 
-    const enriched = items.map((v) => ({
-      ...v,
-      chassisMasked: maskId(v.chassisNo, 4, 4),
-      documents: state.documents.filter((d) => d.vehicleId === v.id),
-    }));
+    const enriched = items.map((v) => {
+      const engaged = engagedMap.get(v.id);
+      return {
+        ...v,
+        isAvailable: engaged ? false : v.isAvailable,
+        engagedBookingId: engaged?.bookingId ?? v.engagedBookingId,
+        engagedBookingCode: engaged?.bookingCode ?? v.engagedBookingCode,
+        engagedLoadId: engaged?.loadId ?? v.engagedLoadId,
+        engagedLoadCode: engaged?.loadCode ?? v.engagedLoadCode,
+        engagedRoute: engaged?.route ?? v.engagedRoute,
+        engagedAt: engaged?.engagedAt ?? v.engagedAt,
+        chassisMasked: maskId(v.chassisNo, 4, 4),
+        documents: state.documents.filter((d) => d.vehicleId === v.id),
+      };
+    });
     res.json(enriched);
   });
 
@@ -3939,9 +4831,21 @@ export function registerRoutes(app: Express) {
       res.status(403).json({ message: 'Forbidden.' });
       return;
     }
+    const engagedMap = getEngagedVehicleMap(state);
+    const engaged = engagedMap.get(vehicle.id);
     const documents = state.documents.filter((d) => d.vehicleId === vehicle.id);
     res.json({
-      vehicle: { ...vehicle, chassisMasked: maskId(vehicle.chassisNo, 4, 4) },
+      vehicle: {
+        ...vehicle,
+        isAvailable: engaged ? false : vehicle.isAvailable,
+        engagedBookingId: engaged?.bookingId ?? vehicle.engagedBookingId,
+        engagedBookingCode: engaged?.bookingCode ?? vehicle.engagedBookingCode,
+        engagedLoadId: engaged?.loadId ?? vehicle.engagedLoadId,
+        engagedLoadCode: engaged?.loadCode ?? vehicle.engagedLoadCode,
+        engagedRoute: engaged?.route ?? vehicle.engagedRoute,
+        engagedAt: engaged?.engagedAt ?? vehicle.engagedAt,
+        chassisMasked: maskId(vehicle.chassisNo, 4, 4),
+      },
       documents,
     });
   });
@@ -4576,6 +5480,14 @@ export function registerRoutes(app: Express) {
       const isAvailable = Boolean(req.body?.isAvailable);
       if (isAvailable && vehicle.kyc !== 'APPROVED') {
         return { status: 400, message: 'Only KYC APPROVED vehicles can be listed in the Find Trucks directory.' };
+      }
+      const engagedMap = getEngagedVehicleMap(state);
+      const engaged = engagedMap.get(vehicle.id);
+      if (isAvailable && engaged) {
+        return {
+          status: 409,
+          message: `Vehicle ${vehicle.regNo} is engaged on active booking ${engaged.bookingCode} (${engaged.route}). Complete delivery before re-listing.`,
+        };
       }
 
       vehicle.isAvailable = isAvailable;
@@ -5267,6 +6179,875 @@ export function registerRoutes(app: Express) {
     });
   });
 
+  function parseGoogleDurationSec(raw?: string): number | null {
+    if (!raw) return null;
+    const match = /^([0-9]+(?:\.[0-9]+)?)s$/.exec(String(raw).trim());
+    if (!match) return null;
+    const sec = Number(match[1]);
+    return Number.isFinite(sec) ? sec : null;
+  }
+
+  function formatDurationMinutesLabel(totalMinutes: number): string {
+    const safe = Math.max(1, Math.round(totalMinutes));
+    const hrs = Math.floor(safe / 60);
+    const mins = safe % 60;
+    if (hrs === 0) return `${mins}m`;
+    if (mins === 0) return `${hrs}h`;
+    return `${hrs}h ${mins}m`;
+  }
+
+  function formatArrivalClockIST(targetDate: Date): string {
+    return `${targetDate.toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+    })} IST`;
+  }
+
+  interface ServerRoutesTrafficResult {
+    ok: boolean;
+    distanceKm: number;
+    trafficDurationMinutes: number;
+    staticDurationMinutes: number;
+    trafficDelayMinutes: number;
+    stepCorridors: string[];
+    rateLimited?: boolean;
+  }
+
+  async function fetchServerGoogleRoutesTraffic(params: {
+    originLatLng?: [number, number] | null;
+    originAddress: string;
+    destLatLng?: [number, number] | null;
+    destAddress: string;
+  }): Promise<ServerRoutesTrafficResult | null> {
+    const apiKey =
+      process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '';
+    if (!apiKey || apiKey.includes('MY_')) return null;
+
+    const toWaypoint = (coords: [number, number] | null | undefined, addr: string) =>
+      coords
+        ? { location: { latLng: { latitude: coords[0], longitude: coords[1] } } }
+        : { address: addr };
+
+    try {
+      const resp = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': apiKey,
+          'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+          'X-Goog-FieldMask':
+            'routes.duration,routes.staticDuration,routes.distanceMeters,routes.legs.duration,routes.legs.staticDuration,routes.legs.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.distanceMeters,routes.legs.steps.navigationInstruction',
+        },
+        body: JSON.stringify({
+          origin: toWaypoint(params.originLatLng, params.originAddress),
+          destination: toWaypoint(params.destLatLng, params.destAddress),
+          travelMode: 'DRIVE',
+          routingPreference: 'TRAFFIC_AWARE',
+        }),
+        signal: AbortSignal.timeout(7000),
+      });
+
+      if (resp.status === 429) {
+        return {
+          ok: false,
+          distanceKm: 0,
+          trafficDurationMinutes: 0,
+          staticDurationMinutes: 0,
+          trafficDelayMinutes: 0,
+          stepCorridors: [],
+          rateLimited: true,
+        };
+      }
+      if (!resp.ok) return null;
+
+      const json = (await resp.json()) as {
+        routes?: Array<{
+          distanceMeters?: number;
+          duration?: string;
+          staticDuration?: string;
+          legs?: Array<{
+            steps?: Array<{
+              distanceMeters?: number;
+              navigationInstruction?: { instructions?: string };
+            }>;
+          }>;
+        }>;
+      };
+      const primary = json.routes?.[0];
+      if (!primary) return null;
+
+      const trafficSec = parseGoogleDurationSec(primary.duration);
+      const staticSec = parseGoogleDurationSec(primary.staticDuration) ?? trafficSec;
+      if (trafficSec == null || primary.distanceMeters == null) return null;
+
+      const trafficMin = Math.max(1, Math.round(trafficSec / 60));
+      const staticMin = Math.max(1, Math.round((staticSec ?? trafficSec) / 60));
+      const stepCorridors: string[] = [];
+      const steps = primary.legs?.[0]?.steps ?? [];
+      for (const st of steps) {
+        const inst = st.navigationInstruction?.instructions?.trim();
+        if (inst && (st.distanceMeters ?? 0) >= 12000) {
+          stepCorridors.push(inst.replace(/\s+/g, ' ').slice(0, 72));
+        }
+        if (stepCorridors.length >= 4) break;
+      }
+
+      return {
+        ok: true,
+        distanceKm: Math.max(1, Math.round(primary.distanceMeters / 1000)),
+        trafficDurationMinutes: trafficMin,
+        staticDurationMinutes: staticMin,
+        trafficDelayMinutes: trafficMin - staticMin,
+        stepCorridors,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function baseFreightSpeedKmph(vehicleType: string, weightMt: number): number {
+    const t = vehicleType.toLowerCase();
+    let speed = 47;
+    if (t.includes('trailer') || t.includes('low-bed') || t.includes('puller')) {
+      speed = 40;
+    } else if (t.includes('bulker') || t.includes('dumper') || t.includes('hyva')) {
+      speed = 43;
+    } else if (t.includes('16-wheeler') || t.includes('18-wheeler') || t.includes('14-wheeler')) {
+      speed = 44;
+    } else if (t.includes('multi-axle') || t.includes('12-wheeler') || t.includes('10-wheeler')) {
+      speed = 47;
+    } else if (t.includes('container') || t.includes('closed')) {
+      speed = 50;
+    } else if (t.includes('6-wheeler') || t.includes('eicher') || t.includes('19ft')) {
+      speed = 53;
+    }
+    if (weightMt >= 30) speed -= 2;
+    else if (weightMt <= 10) speed += 2;
+    return Math.max(34, Math.min(58, speed));
+  }
+
+  function buildTripSegmentTelemetry(params: {
+    state: DatabaseState;
+    trip: Trip;
+    booking?: Booking;
+    load: Load;
+    vehicle?: Vehicle;
+    serverTraffic: ServerRoutesTrafficResult | null;
+    clientLiveEta?: ClientLiveEtaPayload | null;
+  }) {
+    const { state, trip, load, vehicle, serverTraffic, clientLiveEta } = params;
+    const originCoords = resolveHubCoords(load.originCity);
+    const destCoords = resolveHubCoords(load.destCity);
+    const latestPing = trip.pings.length > 0 ? trip.pings[trip.pings.length - 1] : null;
+    const currentCoords: [number, number] | null = latestPing
+      ? [latestPing.lat, latestPing.lng]
+      : originCoords;
+
+    // 1. Gather historical trip speeds on this corridor or nearby corridors
+    const defaultSpeed = baseFreightSpeedKmph(vehicle?.category || load.vehicleType, load.weightMt);
+    const exactCorridorSpeeds: number[] = [];
+    const regionalSpeeds: number[] = [];
+
+    for (const histTrip of state.trips) {
+      if (histTrip.id === trip.id) continue;
+      if (!histTrip.startedAt || !histTrip.deliveredAt) continue;
+      const histBooking = state.bookings.find((b) => b.id === histTrip.bookingId);
+      const histLoad = histBooking ? state.loads.find((l) => l.id === histBooking.loadId) : undefined;
+      if (!histLoad) continue;
+
+      const elapsedHours =
+        (new Date(histTrip.deliveredAt).getTime() - new Date(histTrip.startedAt).getTime()) /
+        3_600_000;
+      if (!Number.isFinite(elapsedHours) || elapsedHours <= 0.5) continue;
+      const observedSpeed = Math.max(24, Math.min(64, histLoad.distanceKm / elapsedHours));
+
+      const ho = resolveHubCoords(histLoad.originCity);
+      const hd = resolveHubCoords(histLoad.destCity);
+      const matchesForward =
+        originCoords &&
+        destCoords &&
+        ho &&
+        hd &&
+        haversineKm(originCoords[0], originCoords[1], ho[0], ho[1]) <= 65 &&
+        haversineKm(destCoords[0], destCoords[1], hd[0], hd[1]) <= 65;
+      const matchesReverse =
+        originCoords &&
+        destCoords &&
+        ho &&
+        hd &&
+        haversineKm(originCoords[0], originCoords[1], hd[0], hd[1]) <= 65 &&
+        haversineKm(destCoords[0], destCoords[1], ho[0], ho[1]) <= 65;
+
+      if (matchesForward || matchesReverse) {
+        exactCorridorSpeeds.push(observedSpeed);
+      } else {
+        regionalSpeeds.push(observedSpeed);
+      }
+    }
+
+    // Factor GPS route history frequencies on vehicles operating this corridor
+    let gpsHistoryTrips = 0;
+    for (const v of state.vehicles) {
+      for (const h of v.gpsRouteHistory ?? []) {
+        if (!originCoords || !destCoords) continue;
+        const nearForward =
+          haversineKm(originCoords[0], originCoords[1], h.originLat, h.originLng) <= 55 &&
+          haversineKm(destCoords[0], destCoords[1], h.destLat, h.destLng) <= 55;
+        const nearReverse =
+          haversineKm(originCoords[0], originCoords[1], h.destLat, h.destLng) <= 55 &&
+          haversineKm(destCoords[0], destCoords[1], h.originLat, h.originLng) <= 55;
+        if (nearForward || nearReverse) {
+          gpsHistoryTrips += h.tripsCount || 1;
+        }
+      }
+    }
+
+    const avg = (arr: number[]) =>
+      arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
+    const corridorObservedSpeed = avg(exactCorridorSpeeds);
+    const regionalObservedSpeed = avg(regionalSpeeds);
+
+    const historicalHighwaySpeed = corridorObservedSpeed
+      ? Math.round((corridorObservedSpeed * 0.65 + defaultSpeed * 0.35) * 10) / 10
+      : regionalObservedSpeed
+      ? Math.round((regionalObservedSpeed * 0.3 + defaultSpeed * 0.7) * 10) / 10
+      : defaultSpeed;
+
+    const historicalSamplesCount =
+      exactCorridorSpeeds.length + gpsHistoryTrips + regionalSpeeds.length;
+
+    // 2. Compute traveled vs remaining distance
+    let completedDistanceKm = 0;
+    if (latestPing && originCoords) {
+      const straightDone = haversineKm(originCoords[0], originCoords[1], latestPing.lat, latestPing.lng);
+      completedDistanceKm = Math.min(
+        Math.max(0, Math.round(straightDone * 1.18)),
+        Math.max(0, load.distanceKm - 15)
+      );
+    }
+
+    let fallbackRemainingKm = Math.max(12, load.distanceKm - completedDistanceKm);
+    if (currentCoords && destCoords) {
+      const roadRemaining = Math.max(8, Math.round(haversineKm(currentCoords[0], currentCoords[1], destCoords[0], destCoords[1]) * 1.22));
+      if (!latestPing) {
+        fallbackRemainingKm = Math.max(load.distanceKm, roadRemaining);
+      } else {
+        fallbackRemainingKm = roadRemaining;
+      }
+    }
+
+    const hasServerTraffic = Boolean(serverTraffic && serverTraffic.ok);
+    const hasClientTraffic = Boolean(
+      clientLiveEta &&
+        Number.isFinite(clientLiveEta.durationMillis) &&
+        clientLiveEta.durationMillis > 0
+    );
+
+    const trafficSource: TripAiEtaPrediction['trafficSource'] = hasServerTraffic
+      ? 'GOOGLE_ROUTES_SERVER'
+      : hasClientTraffic
+      ? 'GOOGLE_ROUTES_CLIENT'
+      : 'TELEMETRY_ONLY';
+
+    const remainingDistanceKm = hasServerTraffic
+      ? serverTraffic!.distanceKm
+      : hasClientTraffic && clientLiveEta!.distanceKm > 0
+      ? Math.round(clientLiveEta!.distanceKm)
+      : fallbackRemainingKm;
+
+    const googleTrafficRemainingMinutes = hasServerTraffic
+      ? serverTraffic!.trafficDurationMinutes
+      : hasClientTraffic
+      ? Math.max(1, Math.round(clientLiveEta!.durationMillis / 60000))
+      : null;
+
+    const googleStaticRemainingMinutes = hasServerTraffic
+      ? serverTraffic!.staticDurationMinutes
+      : hasClientTraffic && clientLiveEta!.staticDurationMillis
+      ? Math.max(1, Math.round(clientLiveEta!.staticDurationMillis / 60000))
+      : null;
+
+    const totalTrafficDelayMinutes =
+      googleTrafficRemainingMinutes != null && googleStaticRemainingMinutes != null
+        ? googleTrafficRemainingMinutes - googleStaticRemainingMinutes
+        : hasClientTraffic && typeof clientLiveEta!.trafficDelayMinutes === 'number'
+        ? Math.round(clientLiveEta!.trafficDelayMinutes)
+        : 0;
+
+    // 3. Build segments (Completed leg if moved + Active & Upcoming remaining corridor legs)
+    const segments: TripRouteSegmentEta[] = [];
+    let segIdx = 1;
+
+    if (latestPing && completedDistanceKm >= 8) {
+      const elapsedMinutes = trip.startedAt
+        ? Math.max(10, Math.round((Date.now() - new Date(trip.startedAt).getTime()) / 60000))
+        : Math.round((completedDistanceKm / historicalHighwaySpeed) * 60);
+      const histLegMinutes = Math.max(
+        10,
+        Math.round((completedDistanceKm / historicalHighwaySpeed) * 60)
+      );
+      segments.push({
+        segmentIndex: segIdx++,
+        label: 'Completed Corridor Leg',
+        fromLabel: `${load.originCity} Origin Gate`,
+        toLabel: latestPing.locationLabel,
+        distanceKm: completedDistanceKm,
+        status: 'COMPLETED',
+        historicalAvgMinutes: histLegMinutes,
+        historicalSpeedKmph: historicalHighwaySpeed,
+        googleTrafficMinutes: null,
+        googleBaselineMinutes: null,
+        trafficDelayMinutes: null,
+        aiPredictedMinutes: elapsedMinutes,
+        sampleTripsCount: Math.max(1, exactCorridorSpeeds.length + gpsHistoryTrips),
+        congestionLevel: 'LOW',
+        notes: `Logged at ${latestPing.speedKmph} km/h avg ping telemetry.`,
+      });
+    }
+
+    const startPointLabel = latestPing ? latestPing.locationLabel : `${load.originCity} Origin Gate`;
+    const endPointLabel = `${load.destCity} Unloading Gate`;
+
+    // Partition remaining corridor into logical freight segments
+    const remainingSpecs: Array<{
+      label: string;
+      fromLabel: string;
+      toLabel: string;
+      distanceKm: number;
+      status: 'ACTIVE' | 'UPCOMING';
+      speedFactor: number;
+      checkpostDwellMinutes: number;
+      delayWeight: number;
+      stepHint?: string;
+    }> = [];
+
+    if (remainingDistanceKm <= 75) {
+      remainingSpecs.push({
+        label: 'Final Corridor & Destination Gate Approach',
+        fromLabel: startPointLabel,
+        toLabel: endPointLabel,
+        distanceKm: remainingDistanceKm,
+        status: 'ACTIVE',
+        speedFactor: 0.78, // last-mile urban industrial gate speeds are slower
+        checkpostDwellMinutes: 12,
+        delayWeight: 1,
+        stepHint: serverTraffic?.stepCorridors?.[0],
+      });
+    } else if (remainingDistanceKm <= 260) {
+      const approachKm = Math.max(22, Math.min(45, Math.round(remainingDistanceKm * 0.22)));
+      const highwayKm = Math.max(15, remainingDistanceKm - approachKm);
+      remainingSpecs.push({
+        label: 'Active Highway Corridor Stretch',
+        fromLabel: startPointLabel,
+        toLabel: `${load.destCity} Outer Ring Bypass`,
+        distanceKm: highwayKm,
+        status: 'ACTIVE',
+        speedFactor: 1.0,
+        checkpostDwellMinutes: 10,
+        delayWeight: 0.52,
+        stepHint: serverTraffic?.stepCorridors?.[0],
+      });
+      remainingSpecs.push({
+        label: 'Destination Industrial Zone & Gate Approach',
+        fromLabel: `${load.destCity} Outer Ring Bypass`,
+        toLabel: endPointLabel,
+        distanceKm: approachKm,
+        status: 'UPCOMING',
+        speedFactor: 0.72,
+        checkpostDwellMinutes: 15,
+        delayWeight: 0.48,
+        stepHint: serverTraffic?.stepCorridors?.[1],
+      });
+    } else {
+      const approachKm = Math.max(28, Math.min(50, Math.round(remainingDistanceKm * 0.14)));
+      const activeKm = Math.round((remainingDistanceKm - approachKm) * 0.48);
+      const midKm = Math.max(20, remainingDistanceKm - approachKm - activeKm);
+      const borderCrossed = Boolean(
+        trip.milestones.find((m) => m.key === 'BORDER_CROSSED')?.completedAt
+      );
+      remainingSpecs.push({
+        label: 'Active Highway Segment (Next Toll Sector)',
+        fromLabel: startPointLabel,
+        toLabel: 'Mid-Corridor Highway Junction',
+        distanceKm: activeKm,
+        status: 'ACTIVE',
+        speedFactor: 1.02,
+        checkpostDwellMinutes: 8,
+        delayWeight: 0.34,
+        stepHint: serverTraffic?.stepCorridors?.[0],
+      });
+      remainingSpecs.push({
+        label: borderCrossed
+          ? 'Main Express Corridor & Weighbridge Sector'
+          : 'Inter-State Border & Express Toll Sector',
+        fromLabel: 'Mid-Corridor Highway Junction',
+        toLabel: `${load.destCity} Outer Ring Bypass`,
+        distanceKm: midKm,
+        status: 'UPCOMING',
+        speedFactor: 0.96,
+        checkpostDwellMinutes: borderCrossed ? 12 : 24,
+        delayWeight: 0.36,
+        stepHint: serverTraffic?.stepCorridors?.[1],
+      });
+      remainingSpecs.push({
+        label: 'Destination Metro Approach & Unloading Gate',
+        fromLabel: `${load.destCity} Outer Ring Bypass`,
+        toLabel: endPointLabel,
+        distanceKm: approachKm,
+        status: 'UPCOMING',
+        speedFactor: 0.7,
+        checkpostDwellMinutes: 15,
+        delayWeight: 0.3,
+        stepHint: serverTraffic?.stepCorridors?.[2],
+      });
+    }
+
+    const totalWeight = remainingSpecs.reduce((acc, s) => acc + s.delayWeight, 0) || 1;
+    let allocatedTrafficMins = 0;
+    let allocatedStaticMins = 0;
+
+    remainingSpecs.forEach((spec, i) => {
+      const segHistSpeed = Math.round(historicalHighwaySpeed * spec.speedFactor * 10) / 10;
+      const segHistMin = Math.max(
+        10,
+        Math.round((spec.distanceKm / segHistSpeed) * 60 + spec.checkpostDwellMinutes)
+      );
+
+      let segTrafficMin: number | null = null;
+      let segStaticMin: number | null = null;
+      let segDelayMin: number | null = null;
+
+      if (googleTrafficRemainingMinutes != null) {
+        const isLast = i === remainingSpecs.length - 1;
+        const share = spec.delayWeight / totalWeight;
+        segTrafficMin = isLast
+          ? Math.max(5, googleTrafficRemainingMinutes - allocatedTrafficMins)
+          : Math.max(5, Math.round(googleTrafficRemainingMinutes * share));
+        allocatedTrafficMins += segTrafficMin;
+
+        if (googleStaticRemainingMinutes != null) {
+          segStaticMin = isLast
+            ? Math.max(5, googleStaticRemainingMinutes - allocatedStaticMins)
+            : Math.max(5, Math.round(googleStaticRemainingMinutes * share));
+          allocatedStaticMins += segStaticMin;
+          segDelayMin = segTrafficMin - segStaticMin;
+        } else {
+          segDelayMin = Math.round(totalTrafficDelayMinutes * share);
+        }
+      }
+
+      const ratioVsStatic =
+        segTrafficMin && segStaticMin && segStaticMin > 0 ? segTrafficMin / segStaticMin : 1;
+      const congestionLevel: SegmentCongestionLevel =
+        segTrafficMin == null
+          ? 'UNKNOWN'
+          : ratioVsStatic >= 1.22 || (segDelayMin ?? 0) >= 25
+          ? 'HEAVY'
+          : ratioVsStatic >= 1.08 || (segDelayMin ?? 0) >= 8
+          ? 'MODERATE'
+          : 'LOW';
+
+      segments.push({
+        segmentIndex: segIdx++,
+        label: spec.label,
+        fromLabel: spec.fromLabel,
+        toLabel: spec.toLabel,
+        distanceKm: spec.distanceKm,
+        status: spec.status,
+        historicalAvgMinutes: segHistMin,
+        historicalSpeedKmph: segHistSpeed,
+        googleTrafficMinutes: segTrafficMin,
+        googleBaselineMinutes: segStaticMin,
+        trafficDelayMinutes: segDelayMin,
+        aiPredictedMinutes: segHistMin,
+        sampleTripsCount: Math.max(1, historicalSamplesCount),
+        congestionLevel,
+        notes: spec.stepHint,
+      });
+    });
+
+    const historicalBaselineRemainingMinutes = segments
+      .filter((s) => s.status !== 'COMPLETED')
+      .reduce((acc, s) => acc + s.historicalAvgMinutes, 0);
+
+    return {
+      trafficSource,
+      remainingDistanceKm,
+      historicalHighwaySpeed,
+      historicalSamplesCount,
+      historicalBaselineRemainingMinutes,
+      googleTrafficRemainingMinutes,
+      googleStaticRemainingMinutes,
+      totalTrafficDelayMinutes,
+      latestPing,
+      segments,
+    };
+  }
+
+  app.get('/api/trips/:id/eta-telemetry', requireAuth, (req: AuthedRequest, res: Response) => {
+    const state = db.read();
+    const trip = state.trips.find((t) => t.id === req.params.id);
+    if (!trip) {
+      res.status(404).json({ message: 'Trip not found.' });
+      return;
+    }
+    const rawBooking = state.bookings.find((bk) => bk.id === trip.bookingId);
+    const load = rawBooking ? state.loads.find((l) => l.id === rawBooking.loadId) : undefined;
+    const rawVehicle = state.vehicles.find((v) => v.id === trip.vehicleId);
+    if (!load) {
+      res.status(404).json({ message: 'Load linked to trip not found.' });
+      return;
+    }
+
+    if (req.auth!.role === 'CONSIGNOR' && load.consignorId !== req.auth!.companyId) {
+      res.status(403).json({ message: 'Forbidden: trip belongs to another consignor.' });
+      return;
+    }
+    if (
+      req.auth!.role === 'TRANSPORTER' &&
+      rawBooking?.transporterCompanyId !== req.auth!.companyId &&
+      rawVehicle?.ownerId !== req.auth!.companyId
+    ) {
+      res.status(403).json({ message: 'Forbidden: trip belongs to another transporter.' });
+      return;
+    }
+
+    const telemetry = buildTripSegmentTelemetry({
+      state,
+      trip,
+      booking: rawBooking,
+      load,
+      vehicle: rawVehicle,
+      serverTraffic: null,
+      clientLiveEta: null,
+    });
+
+    res.json({
+      tripId: trip.id,
+      loadCode: load.code,
+      originCity: load.originCity,
+      destCity: load.destCity,
+      delivered: Boolean(trip.deliveredAt || load.status === 'DELIVERED'),
+      ...telemetry,
+    });
+  });
+
+  app.post('/api/trips/:id/ai-eta', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const state = db.read();
+    const trip = state.trips.find((t) => t.id === req.params.id);
+    if (!trip) {
+      res.status(404).json({ message: 'Trip not found.' });
+      return;
+    }
+    const rawBooking = state.bookings.find((bk) => bk.id === trip.bookingId);
+    const load = rawBooking ? state.loads.find((l) => l.id === rawBooking.loadId) : undefined;
+    const rawVehicle = state.vehicles.find((v) => v.id === trip.vehicleId);
+    if (!load) {
+      res.status(404).json({ message: 'Load linked to trip not found.' });
+      return;
+    }
+
+    if (req.auth!.role === 'CONSIGNOR' && load.consignorId !== req.auth!.companyId) {
+      res.status(403).json({ message: 'Forbidden: trip belongs to another consignor.' });
+      return;
+    }
+    if (
+      req.auth!.role === 'TRANSPORTER' &&
+      rawBooking?.transporterCompanyId !== req.auth!.companyId &&
+      rawVehicle?.ownerId !== req.auth!.companyId
+    ) {
+      res.status(403).json({ message: 'Forbidden: trip belongs to another transporter.' });
+      return;
+    }
+
+    if (trip.deliveredAt || load.status === 'DELIVERED') {
+      res.status(400).json({
+        message: 'Trip is already delivered; live AI ETA prediction only runs on active or scheduled trips.',
+      });
+      return;
+    }
+
+    const geminiKey = process.env.GEMINI_API_KEY;
+    if (!geminiKey || geminiKey === 'MY_GEMINI_API_KEY') {
+      res.status(503).json({
+        message:
+          'GEMINI_API_KEY is not configured in server secrets. Configure GEMINI_API_KEY in Settings > Secrets to generate AI ETA predictions.',
+      });
+      return;
+    }
+
+    const clientLiveEta =
+      req.body?.clientLiveEta && typeof req.body.clientLiveEta === 'object'
+        ? (req.body.clientLiveEta as ClientLiveEtaPayload)
+        : null;
+
+    const originCoords = resolveHubCoords(load.originCity);
+    const destCoords = resolveHubCoords(load.destCity);
+    const latestPing = trip.pings.length > 0 ? trip.pings[trip.pings.length - 1] : null;
+    const activeOriginCoords: [number, number] | null = latestPing
+      ? [latestPing.lat, latestPing.lng]
+      : originCoords;
+
+    const serverTraffic = await fetchServerGoogleRoutesTraffic({
+      originLatLng: activeOriginCoords,
+      originAddress: load.originAddress
+        ? `${load.originAddress}, ${load.originCity}, India`
+        : `${load.originCity}, India`,
+      destLatLng: destCoords,
+      destAddress: load.destAddress
+        ? `${load.destAddress}, ${load.destCity}, India`
+        : `${load.destCity}, India`,
+    });
+
+    const telemetry = buildTripSegmentTelemetry({
+      state,
+      trip,
+      booking: rawBooking,
+      load,
+      vehicle: rawVehicle,
+      serverTraffic,
+      clientLiveEta,
+    });
+
+    const remainingSegments = telemetry.segments.filter((s) => s.status !== 'COMPLETED');
+    const nowIst = new Date().toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    });
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey: geminiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+
+      const promptPayload = {
+        currentTimeIst: nowIst,
+        corridor: `${load.originCity} -> ${load.destCity}`,
+        vehicleType: rawVehicle?.category || load.vehicleType,
+        cargoMaterial: load.material,
+        grossWeightMt: load.weightMt,
+        remainingDistanceKm: telemetry.remainingDistanceKm,
+        currentGpsPing: latestPing
+          ? {
+              locationLabel: latestPing.locationLabel,
+              speedKmph: latestPing.speedKmph,
+              recordedAt: latestPing.at,
+            }
+          : null,
+        googleMapsTraffic: {
+          source: telemetry.trafficSource,
+          liveTrafficRemainingMinutes: telemetry.googleTrafficRemainingMinutes,
+          staticUncongestedMinutes: telemetry.googleStaticRemainingMinutes,
+          trafficDelayMinutes: telemetry.totalTrafficDelayMinutes,
+        },
+        historicalSegmentTelemetry: {
+          historicalSamplesCount: telemetry.historicalSamplesCount,
+          historicalCorridorAvgSpeedKmph: telemetry.historicalHighwaySpeed,
+          historicalBaselineRemainingMinutes: telemetry.historicalBaselineRemainingMinutes,
+        },
+        segments: telemetry.segments.map((s) => ({
+          segmentIndex: s.segmentIndex,
+          label: s.label,
+          status: s.status,
+          distanceKm: s.distanceKm,
+          historicalAvgMinutes: s.historicalAvgMinutes,
+          historicalSpeedKmph: s.historicalSpeedKmph,
+          googleTrafficMinutes: s.googleTrafficMinutes,
+          trafficDelayMinutes: s.trafficDelayMinutes,
+          congestionLevel: s.congestionLevel,
+          highwayHint: s.notes || null,
+        })),
+      };
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Predict the remaining transit ETA for this active Indian commercial freight shipment by synthesizing Google Maps traffic telemetry with historical route-segment transit times:\n${JSON.stringify(promptPayload, null, 2)}`,
+        config: {
+          systemInstruction: `You are a commercial freight logistics ETA specialist for Golden Wheels Roadlines in India.
+Combine the supplied Google Maps live traffic duration (which models passenger vehicle traffic) with historical heavy commercial truck route-segment transit times, weighbridge/checkpost dwell, vehicle weight class, current GPS speed, and IST time of day.
+Rules:
+1. Return strictly valid JSON matching the requested schema.
+2. Predict realistic commercial truck transit times for every remaining segment (status ACTIVE or UPCOMING). Heavy commercial trucks in India typically run 12%–25% slower than passenger car Google Maps static times on long NH corridors and face urban gate/checkpost queuing.
+3. Make sure predictedTotalRemainingMinutes equals the sum of aiPredictedMinutes across the ACTIVE and UPCOMING segments (do not add COMPLETED segment elapsed time into remaining minutes).
+4. Keep aiSummary, riskFactors, and recommendations concise, specific to this corridor and segment data, and actionable for consignors and fleet dispatchers.`,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              predictedTotalRemainingMinutes: { type: Type.INTEGER },
+              confidencePercent: { type: Type.INTEGER },
+              confidenceLabel: { type: Type.STRING },
+              aiSummary: { type: Type.STRING },
+              riskFactors: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              recommendations: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              segmentPredictions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    segmentIndex: { type: Type.INTEGER },
+                    aiPredictedMinutes: { type: Type.INTEGER },
+                    congestionLevel: { type: Type.STRING },
+                    notes: { type: Type.STRING },
+                  },
+                  required: ['segmentIndex', 'aiPredictedMinutes', 'congestionLevel'],
+                },
+              },
+            },
+            required: [
+              'predictedTotalRemainingMinutes',
+              'confidencePercent',
+              'confidenceLabel',
+              'aiSummary',
+              'riskFactors',
+              'recommendations',
+              'segmentPredictions',
+            ],
+          },
+        },
+      });
+
+      const rawText = response.text?.trim();
+      if (!rawText) {
+        res.status(502).json({ message: 'Gemini returned an empty ETA prediction response.' });
+        return;
+      }
+
+      const parsed = JSON.parse(rawText) as {
+        predictedTotalRemainingMinutes?: number;
+        confidencePercent?: number;
+        confidenceLabel?: string;
+        aiSummary?: string;
+        riskFactors?: string[];
+        recommendations?: string[];
+        segmentPredictions?: Array<{
+          segmentIndex: number;
+          aiPredictedMinutes: number;
+          congestionLevel?: string;
+          notes?: string;
+        }>;
+      };
+
+      const predMap = new Map<number, { mins: number; congestion: SegmentCongestionLevel; notes?: string }>();
+      for (const sp of parsed.segmentPredictions ?? []) {
+        const congUpper = String(sp.congestionLevel || '').toUpperCase();
+        const congestion: SegmentCongestionLevel =
+          congUpper === 'LOW' || congUpper === 'MODERATE' || congUpper === 'HEAVY'
+            ? congUpper
+            : 'UNKNOWN';
+        predMap.set(Number(sp.segmentIndex), {
+          mins: Math.max(5, Math.round(Number(sp.aiPredictedMinutes) || 15)),
+          congestion,
+          notes: sp.notes ? String(sp.notes).slice(0, 160) : undefined,
+        });
+      }
+
+      const mergedSegments: TripRouteSegmentEta[] = telemetry.segments.map((seg) => {
+        if (seg.status === 'COMPLETED') return seg;
+        const aiSeg = predMap.get(seg.segmentIndex);
+        if (!aiSeg) return seg;
+        return {
+          ...seg,
+          aiPredictedMinutes: aiSeg.mins,
+          congestionLevel:
+            aiSeg.congestion !== 'UNKNOWN' ? aiSeg.congestion : seg.congestionLevel,
+          notes: aiSeg.notes || seg.notes,
+        };
+      });
+
+      const summedRemaining = mergedSegments
+        .filter((s) => s.status !== 'COMPLETED')
+        .reduce((acc, s) => acc + s.aiPredictedMinutes, 0);
+
+      const predictedTotalRemainingMinutes = Math.max(
+        5,
+        summedRemaining > 0
+          ? summedRemaining
+          : Math.round(
+              Number(parsed.predictedTotalRemainingMinutes) ||
+                telemetry.historicalBaselineRemainingMinutes
+            )
+      );
+
+      const etaDate = new Date(Date.now() + predictedTotalRemainingMinutes * 60_000);
+      const confidencePercent = Math.max(
+        45,
+        Math.min(98, Math.round(Number(parsed.confidencePercent) || 82))
+      );
+      const rawConfLabel = String(parsed.confidenceLabel || '').toUpperCase();
+      const confidenceLabel: 'HIGH' | 'MEDIUM' | 'LOW' =
+        rawConfLabel === 'HIGH' || rawConfLabel === 'MEDIUM' || rawConfLabel === 'LOW'
+          ? rawConfLabel
+          : confidencePercent >= 80
+          ? 'HIGH'
+          : confidencePercent >= 65
+          ? 'MEDIUM'
+          : 'LOW';
+
+      const prediction: TripAiEtaPrediction = {
+        tripId: trip.id,
+        loadCode: load.code,
+        originCity: load.originCity,
+        destCity: load.destCity,
+        generatedAt: new Date().toISOString(),
+        model: 'gemini-4-hydrogen',
+        predictedTotalRemainingMinutes,
+        predictedRemainingLabel: formatDurationMinutesLabel(predictedTotalRemainingMinutes),
+        predictedArrivalIso: etaDate.toISOString(),
+        predictedArrivalIst: formatArrivalClockIST(etaDate),
+        confidencePercent,
+        confidenceLabel,
+        historicalBaselineRemainingMinutes: telemetry.historicalBaselineRemainingMinutes,
+        googleTrafficRemainingMinutes: telemetry.googleTrafficRemainingMinutes,
+        googleStaticRemainingMinutes: telemetry.googleStaticRemainingMinutes,
+        trafficDelayMinutes: telemetry.totalTrafficDelayMinutes,
+        netVarianceVsTrafficMinutes:
+          telemetry.googleTrafficRemainingMinutes != null
+            ? predictedTotalRemainingMinutes - telemetry.googleTrafficRemainingMinutes
+            : null,
+        remainingDistanceKm: telemetry.remainingDistanceKm,
+        trafficSource: telemetry.trafficSource,
+        historicalSamplesCount: telemetry.historicalSamplesCount,
+        aiSummary:
+          String(parsed.aiSummary || '').trim() ||
+          `AI combined live corridor traffic with ${telemetry.historicalSamplesCount} historical freight runs across ${remainingSegments.length} remaining segments.`,
+        riskFactors: Array.isArray(parsed.riskFactors)
+          ? parsed.riskFactors.map((r) => String(r)).slice(0, 4)
+          : [],
+        recommendations: Array.isArray(parsed.recommendations)
+          ? parsed.recommendations.map((r) => String(r)).slice(0, 4)
+          : [],
+        segments: mergedSegments,
+      };
+
+      res.json(prediction);
+    } catch (err) {
+      const msg = String((err as { message?: string })?.message || err || '');
+      const status = (err as { status?: number })?.status;
+      console.error('Trip AI ETA Gemini error:', err);
+      if (status === 429 || msg.includes('429') || msg.toUpperCase().includes('RESOURCE_EXHAUSTED')) {
+        res.status(429).json({
+          message: 'AI ETA predictor quota temporarily reached. Please retry in a few moments.',
+        });
+        return;
+      }
+      res.status(502).json({
+        message: 'Unable to generate Gemini AI ETA prediction right now. Please check GEMINI_API_KEY or retry.',
+      });
+    }
+  });
+
   app.get('/api/trips/:id/invoice', requireAuth, (req: AuthedRequest, res: Response) => {
     const state = db.read();
     const compiled = compileTripInvoice(state, req.params.id, req.auth!.role);
@@ -5343,6 +7124,7 @@ export function registerRoutes(app: Express) {
 
       const load = state.loads.find((l) => l.id === booking.loadId);
       if (load) load.status = 'IN_TRANSIT';
+      markVehicleEngaged(vehicle, booking, load);
       trip.startedAt = new Date().toISOString();
       trip.etaText = 'In Transit · On Schedule';
       const loaded = trip.milestones.find((m) => m.key === 'LOADED');
@@ -5426,6 +7208,7 @@ export function registerRoutes(app: Express) {
       }
       const vehicle = state.vehicles.find((v) => v.id === trip.vehicleId);
       if (vehicle && load) {
+        clearVehicleEngagement(vehicle);
         const firstPing = trip.pings[0];
         const lastPing = trip.pings[trip.pings.length - 1];
         recordVehicleGpsRoute(
@@ -6607,21 +8390,39 @@ export function registerRoutes(app: Express) {
     res.json({ apiKey });
   });
 
-  // AUTOMATED LOAD-MATCHING SUGGESTIONS FOR TRANSPORTERS
+  // AUTOMATED LOAD-MATCHING SUGGESTIONS FOR TRANSPORTERS ("Suggested for You")
+  // Cross-references: (1) registered fleet types & capacity, (2) historical route preferences & GPS history, (3) current vehicle GPS location
   app.get('/api/transporter/recommended-loads', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
     const state = db.read();
     const companyId = req.auth!.companyId;
     const comp = state.companies.find((c) => c.id === companyId);
     const allOwnedFleet = state.vehicles.filter((v) => v.ownerId === companyId);
-    const fleet = allOwnedFleet.filter((v) => v.kyc === 'APPROVED');
+    const approvedFleet = allOwnedFleet.filter((v) => v.kyc === 'APPROVED');
+    const fleetPool = approvedFleet.length > 0 ? approvedFleet : allOwnedFleet;
     const pref = state.routePreferences.find((p) => p.companyId === companyId);
 
-    // Build directed corridor signals from registration, preferences, fleet lanes, and trip/bid history
+    // Collect historical & preferred corridor signals
+    interface CorridorSignal {
+      origin: string;
+      dest: string;
+      weight: number;
+      source: 'SAVED_ROUTE' | 'PRIMARY_CORRIDOR' | 'GPS_HISTORY' | 'PAST_TRIPS';
+      allowReturn: boolean;
+    }
+
+    const corridorSignals: CorridorSignal[] = [];
     const routeFrequency = new Map<string, { origin: string; dest: string; weight: number }>();
-    const addCorridorSignal = (origin: string, dest: string, weight: number) => {
+    const addCorridorSignal = (
+      origin: string,
+      dest: string,
+      weight: number,
+      source: CorridorSignal['source'],
+      allowReturn = true
+    ) => {
       const o = origin.trim();
       const d = dest.trim();
       if (!o || !d || d.toLowerCase() === 'any corridor') return;
+      corridorSignals.push({ origin: o, dest: d, weight, source, allowReturn });
       const key = `${o.toLowerCase()}->${d.toLowerCase()}`;
       const existing = routeFrequency.get(key);
       if (existing) {
@@ -6631,19 +8432,42 @@ export function registerRoutes(app: Express) {
       }
     };
 
+    // 1. Saved frequent routes (highest explicit transporter preference)
+    for (const sr of pref?.savedRoutes ?? []) {
+      if (sr.alertsEnabled === false) continue;
+      addCorridorSignal(
+        sr.originCity,
+        sr.destCity,
+        6,
+        'SAVED_ROUTE',
+        sr.includeReturnRoute !== false
+      );
+    }
+
+    // 2. Primary registered corridor on preferences or company profile
     const explicitOrigin = (pref?.primaryOriginCity || comp?.primaryOriginCity || '').trim();
     const explicitDest = (pref?.primaryDestCity || comp?.primaryDestCity || '').trim();
     if (explicitOrigin && explicitDest) {
-      addCorridorSignal(explicitOrigin, explicitDest, 5);
+      addCorridorSignal(explicitOrigin, explicitDest, 5, 'PRIMARY_CORRIDOR', true);
     }
 
+    // 3. Vehicle GPS route history & assigned lanes across registered fleet
     for (const v of allOwnedFleet) {
+      for (const h of v.gpsRouteHistory ?? []) {
+        addCorridorSignal(
+          h.originCity,
+          h.destCity,
+          Math.min(6, Math.max(2, h.tripsCount || 1)),
+          'GPS_HISTORY',
+          true
+        );
+      }
       if (v.availableCity && v.preferredDest) {
-        addCorridorSignal(v.availableCity, v.preferredDest, 2);
+        addCorridorSignal(v.availableCity, v.preferredDest, 2, 'PRIMARY_CORRIDOR', true);
       }
     }
 
-    const recentRoutes = new Set<string>();
+    // 4. Completed / active trips and past bid corridors
     const recentCities = new Set<string>();
     for (const t of state.trips) {
       const veh = state.vehicles.find((v) => v.id === t.vehicleId);
@@ -6651,19 +8475,17 @@ export function registerRoutes(app: Express) {
       const bk = state.bookings.find((b) => b.id === t.bookingId);
       const ld = bk ? state.loads.find((l) => l.id === bk.loadId) : undefined;
       if (ld) {
-        recentRoutes.add(`${ld.originCity.toLowerCase()}->${ld.destCity.toLowerCase()}`);
         recentCities.add(ld.originCity.toLowerCase());
         recentCities.add(ld.destCity.toLowerCase());
-        addCorridorSignal(ld.originCity, ld.destCity, 3);
+        addCorridorSignal(ld.originCity, ld.destCity, 4, 'PAST_TRIPS', true);
       }
     }
     for (const b of state.bids) {
       if (b.transporterId !== req.auth!.sub) continue;
       const ld = state.loads.find((l) => l.id === b.loadId);
       if (ld) {
-        recentRoutes.add(`${ld.originCity.toLowerCase()}->${ld.destCity.toLowerCase()}`);
         recentCities.add(ld.originCity.toLowerCase());
-        addCorridorSignal(ld.originCity, ld.destCity, 1);
+        addCorridorSignal(ld.originCity, ld.destCity, 2, 'PAST_TRIPS', true);
       }
     }
 
@@ -6679,12 +8501,124 @@ export function registerRoutes(app: Express) {
     const primaryOriginLower = (explicitOrigin || topCorridor?.origin || '').toLowerCase();
     const primaryDestLower = (explicitDest || topCorridor?.dest || '').toLowerCase();
 
+    const citiesRoughlyMatch = (cityA: string, cityB: string): boolean => {
+      const a = cityA.trim().toLowerCase();
+      const b = cityB.trim().toLowerCase();
+      if (!a || !b) return false;
+      if (a === b || a.includes(b) || b.includes(a)) return true;
+      return citiesMatchForAlert(a, b);
+    };
+
     const openLoads = state.loads.filter((l) => l.status === 'OPEN' || l.status === 'NEGOTIATING');
+
     const suggestions = openLoads
       .map((load) => {
-        let score = 0;
+        const consignor = state.companies.find((c) => c.id === load.consignorId);
+        const myBids = state.bids
+          .filter((b) => {
+            if (b.loadId !== load.id) return false;
+            const bComp =
+              b.transporterCompanyId ??
+              state.users.find((u) => u.id === b.transporterId)?.companyId;
+            return b.transporterId === req.auth!.sub || bComp === req.auth!.companyId;
+          })
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        const myLatestBid = myBids[0];
+        const loadFamily = inferTruckBodyFamily(load.vehicleType);
+        const loadOriginCoords = resolveHubCoords(load.originCity);
+        const originLower = load.originCity.toLowerCase();
+        const destLower = load.destCity.toLowerCase();
+
+        let score = 12;
         const reasons: string[] = [];
+
+        // === PILLAR 1: REGISTERED FLEET TYPES & CAPACITY ===
+        const candidateFleet = fleetPool
+          .map((v) => {
+            const vFamily = inferTruckBodyFamily(v.category);
+            const familyMatch =
+              vFamily === loadFamily ||
+              matchesBodyFilter(load.vehicleType, v.category) ||
+              v.category.toLowerCase() === load.vehicleType.toLowerCase();
+            const capMatch = v.capacityMt >= load.weightMt;
+            const utilPct =
+              v.capacityMt > 0
+                ? Math.min(100, Math.round((load.weightMt / v.capacityMt) * 100))
+                : 0;
+            let truckRank = 0;
+            if (v.kyc === 'APPROVED') truckRank += 50;
+            if (familyMatch) truckRank += 30;
+            if (capMatch) truckRank += 20 + Math.round(utilPct / 10);
+            if (v.isAvailable !== false) truckRank += 5;
+            return { v, vFamily, familyMatch, capMatch, utilPct, truckRank };
+          })
+          .sort((a, b) => b.truckRank - a.truckRank);
+
+        const bestExactFleet = candidateFleet.find((c) => c.familyMatch && c.capMatch);
+        const bestCapFleet = candidateFleet.find((c) => c.capMatch);
+        const prefVehicleMatched = (pref?.vehicleTypes ?? []).find((vt) =>
+          matchesBodyFilter(load.vehicleType, vt)
+        );
+
+        let fleetMatch: {
+          matched: boolean;
+          regNo?: string;
+          category?: string;
+          bodyFamily?: string;
+          capacityMt?: number;
+          utilizationPct?: number;
+          summary: string;
+        };
         let matchedVehicleRegNo: string | undefined;
+        let payloadUtilizationPct: number | undefined;
+
+        if (bestExactFleet) {
+          const { v, vFamily, utilPct } = bestExactFleet;
+          matchedVehicleRegNo = v.regNo;
+          payloadUtilizationPct = utilPct;
+          score += utilPct >= 70 ? 34 : 28;
+          const statusNote = v.kyc === 'APPROVED' ? '' : ' (KYC pending)';
+          fleetMatch = {
+            matched: true,
+            regNo: v.regNo,
+            category: v.category,
+            bodyFamily: bodyFamilyLabel(vFamily),
+            capacityMt: v.capacityMt,
+            utilizationPct: utilPct,
+            summary: `${v.regNo}${statusNote} · ${bodyFamilyLabel(vFamily)} (${v.capacityMt} MT, ${utilPct}% payload fit)`,
+          };
+          reasons.push(`Fleet match: ${fleetMatch.summary}`);
+        } else if (prefVehicleMatched) {
+          score += 14;
+          fleetMatch = {
+            matched: true,
+            category: prefVehicleMatched,
+            bodyFamily: bodyFamilyLabel(loadFamily),
+            summary: `Matches saved fleet preference (${prefVehicleMatched})`,
+          };
+          reasons.push(fleetMatch.summary);
+        } else if (bestCapFleet) {
+          const { v, vFamily, utilPct } = bestCapFleet;
+          payloadUtilizationPct = utilPct;
+          score += 8;
+          fleetMatch = {
+            matched: false,
+            regNo: v.regNo,
+            category: v.category,
+            bodyFamily: bodyFamilyLabel(vFamily),
+            capacityMt: v.capacityMt,
+            utilizationPct: utilPct,
+            summary: `${v.regNo} has ${v.capacityMt} MT capacity (load requires ${bodyFamilyLabel(loadFamily)})`,
+          };
+        } else {
+          fleetMatch = {
+            matched: false,
+            bodyFamily: bodyFamilyLabel(loadFamily),
+            summary: `Requires ${load.vehicleType} (${load.weightMt} MT min)`,
+          };
+        }
+
+        // === PILLAR 2: HISTORICAL ROUTE PREFERENCES ===
         let corridorMatchType:
           | 'EXACT_PRIMARY'
           | 'RETURN_CORRIDOR'
@@ -6692,95 +8626,239 @@ export function registerRoutes(app: Express) {
           | 'PREFERENCE'
           | 'CITY_ONLY'
           | undefined;
+        let routePreferenceMatch: {
+          matched: boolean;
+          source: 'SAVED_ROUTE' | 'PRIMARY_CORRIDOR' | 'GPS_HISTORY' | 'PAST_TRIPS' | 'PREF_CITY' | 'NONE';
+          routeLabel?: string;
+          isReturnCorridor?: boolean;
+          summary: string;
+        } = {
+          matched: false,
+          source: 'NONE',
+          summary: 'Outside your saved route corridors',
+        };
 
-        const originLower = load.originCity.toLowerCase();
-        const destLower = load.destCity.toLowerCase();
-        const routeKey = `${originLower}->${destLower}`;
-        const reverseKey = `${destLower}->${originLower}`;
-
-        if (primaryOriginLower && primaryDestLower) {
-          if (originLower === primaryOriginLower && destLower === primaryDestLower) {
-            score += 45;
-            corridorMatchType = 'EXACT_PRIMARY';
-            reasons.push(`Exact main route match (${predictedPrimaryRoute})`);
-          } else if (originLower === primaryDestLower && destLower === primaryOriginLower) {
-            score += 32;
-            corridorMatchType = 'RETURN_CORRIDOR';
-            reasons.push(`Return load for main route (${predictedPrimaryRoute})`);
+        // Evaluate all corridor signals for exact forward or return corridor match
+        const forwardMatches: CorridorSignal[] = [];
+        const returnMatches: CorridorSignal[] = [];
+        for (const sig of corridorSignals) {
+          if (citiesRoughlyMatch(sig.origin, load.originCity) && citiesRoughlyMatch(sig.dest, load.destCity)) {
+            forwardMatches.push(sig);
+          } else if (
+            sig.allowReturn &&
+            citiesRoughlyMatch(sig.origin, load.destCity) &&
+            citiesRoughlyMatch(sig.dest, load.originCity)
+          ) {
+            returnMatches.push(sig);
           }
         }
 
-        const matchingTruck = fleet.find((v) => {
-          const vWord = v.category.toLowerCase().split(' ')[0];
-          const loadWord = load.vehicleType.toLowerCase();
-          return (
-            (loadWord.includes(vWord) || v.category.toLowerCase() === loadWord) &&
-            v.capacityMt >= load.weightMt
-          );
-        });
-        if (matchingTruck) {
-          score += 30;
-          matchedVehicleRegNo = matchingTruck.regNo;
-          reasons.push(`Fleet fit: ${matchingTruck.regNo} (${matchingTruck.category}, ${matchingTruck.capacityMt} MT)`);
-        }
+        const sourcePriority: Record<CorridorSignal['source'], number> = {
+          SAVED_ROUTE: 4,
+          PRIMARY_CORRIDOR: 3,
+          GPS_HISTORY: 2,
+          PAST_TRIPS: 1,
+        };
 
-        const exactLaneTruck = fleet.find(
-          (v) =>
-            (v.availableCity || '').toLowerCase() === originLower &&
-            (v.preferredDest || '').toLowerCase() === destLower
-        );
-        if (exactLaneTruck) {
-          score += 20;
-          matchedVehicleRegNo = matchedVehicleRegNo ?? exactLaneTruck.regNo;
-          corridorMatchType = corridorMatchType ?? 'EXACT_PRIMARY';
-          reasons.push(`${exactLaneTruck.regNo} assigned to ${load.originCity} → ${load.destCity}`);
-        } else {
-          const nearFleet = fleet.find(
-            (v) => (v.availableCity || '').toLowerCase() === originLower
-          );
-          if (nearFleet) {
-            score += 18;
-            matchedVehicleRegNo = matchedVehicleRegNo ?? nearFleet.regNo;
-            reasons.push(`${nearFleet.regNo} ready near ${load.originCity}`);
-          }
-        }
-
-        if (recentRoutes.has(routeKey)) {
-          score += 22;
-          corridorMatchType = corridorMatchType ?? 'HISTORY_EXACT';
-          reasons.push(`Frequent corridor history: ${load.originCity} → ${load.destCity}`);
-        } else if (recentRoutes.has(reverseKey)) {
-          score += 16;
-          corridorMatchType = corridorMatchType ?? 'RETURN_CORRIDOR';
-          reasons.push(`Return corridor for past route: ${load.destCity} → ${load.originCity}`);
-        } else if (recentCities.has(originLower)) {
-          score += 10;
-          corridorMatchType = corridorMatchType ?? 'CITY_ONLY';
-          reasons.push(`Past dispatch activity in ${load.originCity}`);
-        }
-
-        if (pref) {
-          const matchesPrefOrigin = pref.originCities.some((c) => c.toLowerCase() === originLower);
-          const matchesPrefDest = pref.destCities.some((c) => c.toLowerCase() === destLower);
-          if (matchesPrefOrigin && matchesPrefDest) {
-            score += 20;
-            corridorMatchType = corridorMatchType ?? 'PREFERENCE';
-            reasons.push(`Matches saved route (${load.originCity} → ${load.destCity})`);
-          } else if (matchesPrefOrigin || matchesPrefDest) {
+        if (forwardMatches.length > 0) {
+          const topSig = [...forwardMatches].sort(
+            (a, b) => sourcePriority[b.source] - sourcePriority[a.source] || b.weight - a.weight
+          )[0];
+          const routeLabel = `${topSig.origin} → ${topSig.dest}`;
+          const pts =
+            topSig.source === 'SAVED_ROUTE'
+              ? 36
+              : topSig.source === 'PRIMARY_CORRIDOR'
+              ? 34
+              : topSig.source === 'GPS_HISTORY'
+              ? 30
+              : 26;
+          score += pts;
+          corridorMatchType =
+            topSig.source === 'GPS_HISTORY' || topSig.source === 'PAST_TRIPS'
+              ? 'HISTORY_EXACT'
+              : topSig.source === 'SAVED_ROUTE'
+              ? 'PREFERENCE'
+              : 'EXACT_PRIMARY';
+          const sourceText =
+            topSig.source === 'SAVED_ROUTE'
+              ? `Saved frequent route: ${routeLabel}`
+              : topSig.source === 'PRIMARY_CORRIDOR'
+              ? `Primary route corridor: ${routeLabel}`
+              : topSig.source === 'GPS_HISTORY'
+              ? `GPS history corridor: ${routeLabel}`
+              : `Past trip corridor: ${routeLabel}`;
+          routePreferenceMatch = {
+            matched: true,
+            source: topSig.source,
+            routeLabel,
+            isReturnCorridor: false,
+            summary: sourceText,
+          };
+          reasons.push(sourceText);
+        } else if (returnMatches.length > 0) {
+          const topSig = [...returnMatches].sort(
+            (a, b) => sourcePriority[b.source] - sourcePriority[a.source] || b.weight - a.weight
+          )[0];
+          const routeLabel = `${topSig.origin} → ${topSig.dest}`;
+          const pts =
+            topSig.source === 'SAVED_ROUTE' || topSig.source === 'PRIMARY_CORRIDOR' ? 26 : 22;
+          score += pts;
+          corridorMatchType = 'RETURN_CORRIDOR';
+          const sourceText = `Return backhaul for ${routeLabel}`;
+          routePreferenceMatch = {
+            matched: true,
+            source: topSig.source,
+            routeLabel,
+            isReturnCorridor: true,
+            summary: sourceText,
+          };
+          reasons.push(sourceText);
+        } else if (pref) {
+          const matchesPrefOrigin = pref.originCities.some((c) => citiesRoughlyMatch(c, load.originCity));
+          const matchesPrefDest = pref.destCities.some((c) => citiesRoughlyMatch(c, load.destCity));
+          if (matchesPrefOrigin || matchesPrefDest) {
+            score += 14;
+            corridorMatchType = 'CITY_ONLY';
+            const summary = matchesPrefOrigin
+              ? `Matches preferred pickup city (${load.originCity})`
+              : `Matches preferred drop city (${load.destCity})`;
+            routePreferenceMatch = {
+              matched: true,
+              source: 'PREF_CITY',
+              routeLabel: `${load.originCity} → ${load.destCity}`,
+              summary,
+            };
+            reasons.push(summary);
+          } else if (recentCities.has(originLower) || recentCities.has(destLower)) {
             score += 10;
-            corridorMatchType = corridorMatchType ?? 'CITY_ONLY';
-            reasons.push(`Matches saved ${matchesPrefOrigin ? 'origin' : 'destination'} city`);
+            corridorMatchType = 'CITY_ONLY';
+            const summary = recentCities.has(originLower)
+              ? `Past dispatch activity in ${load.originCity}`
+              : `Past dispatch activity in ${load.destCity}`;
+            routePreferenceMatch = {
+              matched: true,
+              source: 'PAST_TRIPS',
+              routeLabel: `${load.originCity} → ${load.destCity}`,
+              summary,
+            };
+            reasons.push(summary);
           }
         }
+
+        // Backward-compatibility check for primary corridor if not already tagged
+        if (!corridorMatchType && primaryOriginLower && primaryDestLower) {
+          if (originLower === primaryOriginLower && destLower === primaryDestLower) {
+            corridorMatchType = 'EXACT_PRIMARY';
+          }
+        }
+
+        // === PILLAR 3: CURRENT VEHICLE LOCATION (LIVE GPS / AVAILABLE HUB) ===
+        interface VehicleProximity {
+          v: Vehicle;
+          distKm: number;
+          locationText: string;
+        }
+        const proximities: VehicleProximity[] = [];
+        for (const v of fleetPool) {
+          const vLat =
+            typeof v.currentLat === 'number'
+              ? v.currentLat
+              : v.availableCity
+              ? resolveHubCoords(v.availableCity)?.[0]
+              : undefined;
+          const vLng =
+            typeof v.currentLng === 'number'
+              ? v.currentLng
+              : v.availableCity
+              ? resolveHubCoords(v.availableCity)?.[1]
+              : undefined;
+          let distKm: number | undefined;
+          if (loadOriginCoords && typeof vLat === 'number' && typeof vLng === 'number') {
+            distKm = Math.round(haversineKm(loadOriginCoords[0], loadOriginCoords[1], vLat, vLng) * 10) / 10;
+          } else if (v.availableCity && citiesRoughlyMatch(v.availableCity, load.originCity)) {
+            distKm = 5;
+          }
+          if (typeof distKm === 'number') {
+            const locText =
+              v.currentLocationLabel ||
+              (v.availableCity ? `${v.availableCity} Hub` : 'GPS tracked');
+            proximities.push({ v, distKm, locationText: locText });
+          }
+        }
+
+        proximities.sort((a, b) => {
+          // Prefer available + body-compatible vehicles if similarly close
+          const aClose = a.distKm <= 150 ? 0 : 1;
+          const bClose = b.distKm <= 150 ? 0 : 1;
+          if (aClose !== bClose) return aClose - bClose;
+          return a.distKm - b.distKm;
+        });
+
+        const closestTruck = proximities[0];
+        let locationMatch: {
+          matched: boolean;
+          vehicleRegNo?: string;
+          currentLocationLabel?: string;
+          availableCity?: string;
+          distanceKm?: number;
+          gpsUpdatedAt?: string;
+          summary: string;
+        };
+
+        if (closestTruck) {
+          const dKm = closestTruck.distKm;
+          const v = closestTruck.v;
+          if (dKm <= 25) {
+            score += 30;
+          } else if (dKm <= 75) {
+            score += 22;
+          } else if (dKm <= 150) {
+            score += 14;
+          } else if (dKm <= 300) {
+            score += 6;
+          }
+          const nearEnough = dKm <= 150;
+          const summary = `${v.regNo} at ${closestTruck.locationText} (${dKm} km from ${load.originCity})`;
+          locationMatch = {
+            matched: nearEnough,
+            vehicleRegNo: v.regNo,
+            currentLocationLabel: closestTruck.locationText,
+            availableCity: v.availableCity,
+            distanceKm: dKm,
+            gpsUpdatedAt: v.gpsUpdatedAt,
+            summary,
+          };
+          if (nearEnough) {
+            matchedVehicleRegNo = matchedVehicleRegNo ?? v.regNo;
+            reasons.push(summary);
+          }
+        } else {
+          locationMatch = {
+            matched: false,
+            summary: 'No vehicle GPS coordinates posted yet',
+          };
+        }
+
+        const signalCount = [
+          fleetMatch.matched,
+          routePreferenceMatch.matched,
+          locationMatch.matched,
+        ].filter(Boolean).length;
+
+        if (signalCount === 3) score += 10;
+        else if (signalCount === 2) score += 5;
 
         const reqFamily = inferTruckBodyFamily(load.vehicleType);
         return {
           load: {
             ...load,
+            consignorRating: consignor?.rating ?? 4.8,
             bidCount: state.bids.filter((b) => b.loadId === load.id).length,
+            myLatestBid,
           },
           matchScore: Math.min(99, Math.max(20, score)),
-          matchReasons: reasons.length > 0 ? reasons : ['Corridor freight opportunity'],
+          matchReasons: reasons.length > 0 ? reasons : ['Active corridor freight opportunity'],
           matchedVehicleRegNo,
           corridorMatchType,
           predictedPrimaryRoute,
@@ -6790,18 +8868,32 @@ export function registerRoutes(app: Express) {
             load,
             req.auth!.companyId,
             req.auth!.role,
-            3
+            4
           ),
+          payloadUtilizationPct,
+          signalCount,
+          fleetMatch,
+          routePreferenceMatch,
+          locationMatch,
         };
       })
-      .sort((a, b) => b.matchScore - a.matchScore)
+      .sort((a, b) => {
+        if ((b.signalCount ?? 0) !== (a.signalCount ?? 0)) {
+          return (b.signalCount ?? 0) - (a.signalCount ?? 0);
+        }
+        if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
+        const aUnbid = a.load.myLatestBid ? 0 : 1;
+        const bUnbid = b.load.myLatestBid ? 0 : 1;
+        if (bUnbid !== aUnbid) return bUnbid - aUnbid;
+        return b.load.budgetPaise - a.load.budgetPaise;
+      })
       .slice(0, 6);
 
     res.json(suggestions);
   });
 
-  // MARKET HEAT MAP: AVAILABLE LOADS VS ACTIVE TRANSPORTERS BY REGION & HUB
-  app.get('/api/transporter/market-heatmap', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (_req: AuthedRequest, res: Response) => {
+  // MARKET HEAT MAP: ACTIVE CONSIGNOR SEARCH INTENT + OPEN LOADS VS IDLE/ENGAGED TRUCK SUPPLY
+  app.get('/api/transporter/market-heatmap', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
     const state = db.read();
 
     type RegionId = 'WEST' | 'SOUTH' | 'NORTH' | 'EAST' | 'CENTRAL';
@@ -6809,7 +8901,7 @@ export function registerRoutes(app: Express) {
       { id: 'WEST', name: 'West India', nameHi: 'पश्चिम भारत', hubsLabel: 'Mumbai, Pune, Ahmedabad, Surat' },
       { id: 'SOUTH', name: 'South India', nameHi: 'दक्षिण भारत', hubsLabel: 'Bengaluru, Chennai, Hyderabad' },
       { id: 'NORTH', name: 'North India', nameHi: 'उत्तर भारत', hubsLabel: 'Delhi NCR, Jaipur, Ludhiana' },
-      { id: 'EAST', name: 'East India', nameHi: 'पूर्व भारत', hubsLabel: 'Kolkata, Jamshedpur, Bhubaneswar' },
+      { id: 'EAST', name: 'East India', nameHi: 'पूर्व भारत', hubsLabel: 'Kolkata, Jamshedpur, Durgapur' },
       { id: 'CENTRAL', name: 'Central India', nameHi: 'मध्य भारत', hubsLabel: 'Nagpur, Indore, Raipur' },
     ];
 
@@ -6857,11 +8949,18 @@ export function registerRoutes(app: Express) {
       return 'WEST';
     };
 
+    const engagedMap = getEngagedVehicleMap(state);
     const openLoads = state.loads.filter((l) => l.status === 'OPEN' || l.status === 'NEGOTIATING');
     const activeVehicles = state.vehicles.filter((v) => v.kyc === 'APPROVED' || v.kyc === 'IN_REVIEW');
-    const transporterCompanies = state.companies.filter((c) =>
-      state.users.some((u) => u.companyId === c.id && u.role === 'TRANSPORTER') ||
-      state.vehicles.some((v) => v.ownerId === c.id)
+    const fourteenDaysAgo = Date.now() - 14 * 86400000;
+    const recentIntents = (state.searchIntents ?? []).filter(
+      (s) => new Date(s.createdAt).getTime() >= fourteenDaysAgo
+    );
+
+    const transporterCompanies = state.companies.filter(
+      (c) =>
+        state.users.some((u) => u.companyId === c.id && u.role === 'TRANSPORTER') ||
+        state.vehicles.some((v) => v.ownerId === c.id)
     );
 
     const cityBuckets = new Map<
@@ -6869,6 +8968,8 @@ export function registerRoutes(app: Express) {
       {
         city: string;
         regionId: RegionId;
+        lat: number;
+        lng: number;
         availableLoads: number;
         totalLoads: number;
         availableTonnageMt: number;
@@ -6876,6 +8977,11 @@ export function registerRoutes(app: Express) {
         transporterIds: Set<string>;
         activeTrucks: number;
         readyTrucks: number;
+        idleTrucks: number;
+        engagedTrucks: number;
+        searchIntentCount: number;
+        searchIntentTonnageMt: number;
+        destCounts: Map<string, number>;
       }
     >();
 
@@ -6884,9 +8990,12 @@ export function registerRoutes(app: Express) {
       const key = clean.toLowerCase();
       let existing = cityBuckets.get(key);
       if (!existing) {
+        const coords = resolveHubCoords(clean) ?? [19.076, 72.8777];
         existing = {
           city: clean,
           regionId: regionId ?? classifyRegion(clean),
+          lat: coords[0],
+          lng: coords[1],
           availableLoads: 0,
           totalLoads: 0,
           availableTonnageMt: 0,
@@ -6894,13 +9003,17 @@ export function registerRoutes(app: Express) {
           transporterIds: new Set<string>(),
           activeTrucks: 0,
           readyTrucks: 0,
+          idleTrucks: 0,
+          engagedTrucks: 0,
+          searchIntentCount: 0,
+          searchIntentTonnageMt: 0,
+          destCounts: new Map<string, number>(),
         };
         cityBuckets.set(key, existing);
       }
       return existing;
     };
 
-    // Seed baseline industrial freight hubs so all 5 regions appear cleanly even when quiet
     const baselineCities: Array<[string, RegionId]> = [
       ['Mumbai', 'WEST'],
       ['Pune', 'WEST'],
@@ -6913,6 +9026,7 @@ export function registerRoutes(app: Express) {
       ['Jaipur', 'NORTH'],
       ['Kolkata', 'EAST'],
       ['Jamshedpur', 'EAST'],
+      ['Durgapur', 'EAST'],
       ['Nagpur', 'CENTRAL'],
       ['Indore', 'CENTRAL'],
     ];
@@ -6927,6 +9041,18 @@ export function registerRoutes(app: Express) {
         bucket.availableLoads += 1;
         bucket.availableTonnageMt += load.weightMt;
         bucket.budgetSumPaise += load.budgetPaise;
+        if (load.destCity) {
+          bucket.destCounts.set(load.destCity, (bucket.destCounts.get(load.destCity) || 0) + 2);
+        }
+      }
+    }
+
+    for (const si of recentIntents) {
+      const bucket = ensureCity(si.originCity);
+      bucket.searchIntentCount += 1;
+      bucket.searchIntentTonnageMt += si.minCapacityMt ?? 16;
+      if (si.destCity) {
+        bucket.destCounts.set(si.destCity, (bucket.destCounts.get(si.destCity) || 0) + 1);
       }
     }
 
@@ -6934,8 +9060,12 @@ export function registerRoutes(app: Express) {
       const city = veh.availableCity || state.companies.find((c) => c.id === veh.ownerId)?.city || 'Mumbai';
       const bucket = ensureCity(city);
       bucket.activeTrucks += 1;
-      if (veh.kyc === 'APPROVED' && veh.isAvailable) {
+      const isEngaged = engagedMap.has(veh.id);
+      if (isEngaged) {
+        bucket.engagedTrucks += 1;
+      } else if (veh.kyc === 'APPROVED' && veh.isAvailable !== false) {
         bucket.readyTrucks += 1;
+        bucket.idleTrucks += 1;
       }
       bucket.transporterIds.add(veh.ownerId);
     }
@@ -6947,11 +9077,19 @@ export function registerRoutes(app: Express) {
       }
     }
 
-    const computeSignal = (loadsCount: number, trucksCount: number, transportersCount: number): 'HIGH_DEMAND' | 'BALANCED' | 'SURPLUS_FLEET' => {
-      if (loadsCount > 0 && (trucksCount <= 2 || loadsCount / Math.max(1, trucksCount) >= 0.25 || loadsCount >= transportersCount)) {
+    const computeSignal = (
+      loadsCount: number,
+      intentCount: number,
+      idleCount: number,
+      trucksCount: number,
+      transportersCount: number
+    ): 'HIGH_DEMAND' | 'BALANCED' | 'SURPLUS_FLEET' => {
+      const demandUnits = loadsCount + intentCount * 0.6;
+      const supplyDenom = Math.max(1, idleCount || trucksCount);
+      if (demandUnits > 0 && (supplyDenom <= 2 || demandUnits / supplyDenom >= 0.45 || loadsCount >= transportersCount)) {
         return 'HIGH_DEMAND';
       }
-      if (loadsCount > 0 || trucksCount === 0) {
+      if (demandUnits > 0 || trucksCount === 0) {
         return 'BALANCED';
       }
       return 'SURPLUS_FLEET';
@@ -6960,8 +9098,12 @@ export function registerRoutes(app: Express) {
     const regions = REGIONS.map((reg) => {
       const regLoads = openLoads.filter((l) => classifyRegion(l.originCity) === reg.id);
       const regAllLoads = state.loads.filter((l) => classifyRegion(l.originCity) === reg.id);
+      const regIntents = recentIntents.filter((s) => classifyRegion(s.originCity) === reg.id);
       const regVehicles = activeVehicles.filter(
-        (v) => classifyRegion(v.availableCity || state.companies.find((c) => c.id === v.ownerId)?.city || 'Mumbai') === reg.id
+        (v) =>
+          classifyRegion(
+            v.availableCity || state.companies.find((c) => c.id === v.ownerId)?.city || 'Mumbai'
+          ) === reg.id
       );
       const regTransporters = new Set<string>(regVehicles.map((v) => v.ownerId));
       for (const comp of transporterCompanies) {
@@ -6971,26 +9113,44 @@ export function registerRoutes(app: Express) {
       }
 
       const availableLoads = regLoads.length;
+      const searchIntentCount = regIntents.length;
       const activeTransporters = regTransporters.size;
       const activeTrucks = regVehicles.length;
-      const readyTrucks = regVehicles.filter((v) => v.kyc === 'APPROVED' && v.isAvailable).length;
+      const engagedTrucks = regVehicles.filter((v) => engagedMap.has(v.id)).length;
+      const idleTrucks = regVehicles.filter(
+        (v) => v.kyc === 'APPROVED' && v.isAvailable !== false && !engagedMap.has(v.id)
+      ).length;
+      const readyTrucks = idleTrucks;
       const availableTonnageMt = Number(regLoads.reduce((s, l) => s + l.weightMt, 0).toFixed(1));
-      const avgBudgetPaise = availableLoads > 0
-        ? Math.round(regLoads.reduce((s, l) => s + l.budgetPaise, 0) / availableLoads)
-        : regAllLoads.length > 0
-        ? Math.round(regAllLoads.reduce((s, l) => s + l.budgetPaise, 0) / regAllLoads.length)
-        : 0;
-      const loadToTruckRatio = Number((availableLoads / Math.max(1, activeTrucks)).toFixed(2));
-      const signal = computeSignal(availableLoads, activeTrucks, activeTransporters);
+      const avgBudgetPaise =
+        availableLoads > 0
+          ? Math.round(regLoads.reduce((s, l) => s + l.budgetPaise, 0) / availableLoads)
+          : regAllLoads.length > 0
+          ? Math.round(regAllLoads.reduce((s, l) => s + l.budgetPaise, 0) / regAllLoads.length)
+          : 0;
+      const loadToTruckRatio = Number(
+        ((availableLoads + searchIntentCount * 0.5) / Math.max(1, idleTrucks || activeTrucks)).toFixed(2)
+      );
+      const signal = computeSignal(
+        availableLoads,
+        searchIntentCount,
+        idleTrucks,
+        activeTrucks,
+        activeTransporters
+      );
 
-      // Intensity 15..100 for proportional heat bar rendering
-      const demandIntensity = availableLoads === 0
-        ? 8
-        : Math.min(100, Math.round(28 + availableLoads * 22 + Math.min(30, availableTonnageMt * 0.5)));
+      const demandIntensity =
+        availableLoads === 0 && searchIntentCount === 0
+          ? 8
+          : Math.min(
+              100,
+              Math.round(22 + availableLoads * 20 + searchIntentCount * 10 + Math.min(25, availableTonnageMt * 0.4))
+            );
 
-      const supplyIntensity = activeTrucks === 0 && activeTransporters === 0
-        ? 8
-        : Math.min(100, Math.round(16 + activeTransporters * 14 + activeTrucks * 3.5));
+      const supplyIntensity =
+        activeTrucks === 0 && activeTransporters === 0
+          ? 8
+          : Math.min(100, Math.round(14 + activeTransporters * 12 + idleTrucks * 6 + engagedTrucks * 3));
 
       const topCorridors = Array.from(
         new Set(regLoads.map((l) => `${l.originCity} → ${l.destCity}`))
@@ -7007,6 +9167,9 @@ export function registerRoutes(app: Express) {
         activeTransporters,
         activeTrucks,
         readyTrucks,
+        idleTrucks,
+        engagedTrucks,
+        searchIntentCount,
         avgBudgetPaise,
         loadToTruckRatio,
         demandIntensity,
@@ -7017,22 +9180,127 @@ export function registerRoutes(app: Express) {
     });
 
     const cities = Array.from(cityBuckets.values())
-      .map((b) => ({
-        city: b.city,
-        regionId: b.regionId,
-        availableLoads: b.availableLoads,
-        totalLoads: b.totalLoads,
-        availableTonnageMt: Number(b.availableTonnageMt.toFixed(1)),
-        activeTransporters: b.transporterIds.size,
-        activeTrucks: b.activeTrucks,
-        readyTrucks: b.readyTrucks,
-        avgBudgetPaise: b.availableLoads > 0 ? Math.round(b.budgetSumPaise / b.availableLoads) : 0,
-        signal: computeSignal(b.availableLoads, b.activeTrucks, b.transporterIds.size),
-      }))
+      .map((b) => {
+        const signal = computeSignal(
+          b.availableLoads,
+          b.searchIntentCount,
+          b.idleTrucks,
+          b.activeTrucks,
+          b.transporterIds.size
+        );
+        const demandIntensity =
+          b.availableLoads === 0 && b.searchIntentCount === 0
+            ? 8
+            : Math.min(
+                100,
+                Math.round(
+                  20 +
+                    b.availableLoads * 24 +
+                    b.searchIntentCount * 15 +
+                    Math.min(20, b.availableTonnageMt * 0.4)
+                )
+              );
+        const supplyIntensity =
+          b.activeTrucks === 0
+            ? 6
+            : Math.min(100, Math.round(14 + b.idleTrucks * 14 + b.engagedTrucks * 5));
+        const loadToTruckRatio = Number(
+          ((b.availableLoads + b.searchIntentCount * 0.5) / Math.max(1, b.idleTrucks || b.activeTrucks)).toFixed(2)
+        );
+        const topRequestedDests = [...b.destCounts.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 3)
+          .map(([d]) => d);
+        const positioningAdvice =
+          signal === 'HIGH_DEMAND'
+            ? `Stage idle units near ${b.city}: ${b.availableLoads} open load(s) & ${b.searchIntentCount} active consignor truck search(es) vs ${b.idleTrucks} idle truck(s).`
+            : signal === 'BALANCED'
+            ? `Steady two-way liquidity in ${b.city} (${b.searchIntentCount} consignor searches, ${b.idleTrucks} idle truck(s)).`
+            : `Surplus idle trucks in ${b.city} (${b.idleTrucks} waiting). Reposition to a nearby High Demand corridor.`;
+
+        return {
+          city: b.city,
+          regionId: b.regionId,
+          lat: b.lat,
+          lng: b.lng,
+          availableLoads: b.availableLoads,
+          totalLoads: b.totalLoads,
+          availableTonnageMt: Number(b.availableTonnageMt.toFixed(1)),
+          activeTransporters: b.transporterIds.size,
+          activeTrucks: b.activeTrucks,
+          readyTrucks: b.readyTrucks,
+          idleTrucks: b.idleTrucks,
+          engagedTrucks: b.engagedTrucks,
+          searchIntentCount: b.searchIntentCount,
+          searchIntentTonnageMt: Number(b.searchIntentTonnageMt.toFixed(1)),
+          demandIntensity,
+          supplyIntensity,
+          loadToTruckRatio,
+          avgBudgetPaise: b.availableLoads > 0 ? Math.round(b.budgetSumPaise / b.availableLoads) : 0,
+          signal,
+          topRequestedDests,
+          positioningAdvice,
+        };
+      })
       .sort((a, b) => {
-        if (b.availableLoads !== a.availableLoads) return b.availableLoads - a.availableLoads;
-        return b.activeTrucks - a.activeTrucks;
+        if (b.demandIntensity !== a.demandIntensity) return b.demandIntensity - a.demandIntensity;
+        return b.availableLoads - a.availableLoads;
       });
+
+    // Strategic Idle Fleet Repositioning Tips for the authenticated transporter
+    const myIdleFleet = state.vehicles
+      .filter(
+        (v) =>
+          (req.auth!.role === 'ADMIN' || v.ownerId === req.auth!.companyId) &&
+          v.kyc === 'APPROVED' &&
+          v.isAvailable !== false &&
+          !engagedMap.has(v.id)
+      )
+      .slice(0, 6);
+
+    const highDemandHubs = cities.filter((c) => c.signal === 'HIGH_DEMAND' || c.searchIntentCount > 0);
+    const transporterIdleFleet = myIdleFleet.map((v) => {
+      const currentCity = v.availableCity || 'Mumbai';
+      const vCoords =
+        typeof v.currentLat === 'number' && typeof v.currentLng === 'number'
+          ? ([v.currentLat, v.currentLng] as [number, number])
+          : resolveHubCoords(currentCity) ?? ([19.076, 72.8777] as [number, number]);
+
+      let bestHub = highDemandHubs[0] || cities[0];
+      let bestScore = -999;
+      for (const hub of highDemandHubs) {
+        const dist = haversineKm(vCoords[0], vCoords[1], hub.lat, hub.lng);
+        const score = hub.demandIntensity - dist * 0.08 - hub.idleTrucks * 3;
+        if (score > bestScore) {
+          bestScore = score;
+          bestHub = hub;
+        }
+      }
+      const distKm = bestHub
+        ? Math.round(haversineKm(vCoords[0], vCoords[1], bestHub.lat, bestHub.lng))
+        : 0;
+      const sameCity = bestHub && bestHub.city.toLowerCase() === currentCity.toLowerCase();
+      return {
+        id: v.id,
+        regNo: v.regNo,
+        category: v.category,
+        capacityMt: v.capacityMt,
+        currentCity,
+        preferredDest: v.preferredDest,
+        currentLat: vCoords[0],
+        currentLng: vCoords[1],
+        recommendedHub: bestHub?.city || currentCity,
+        recommendedReason: sameCity
+          ? `Hold at ${bestHub.city}: ${bestHub.availableLoads} load(s) & ${bestHub.searchIntentCount} consignor search(es) active`
+          : `Reposition ${distKm} km → ${bestHub.city} (${bestHub.demandIntensity}% demand, ${bestHub.searchIntentCount} searches, ${bestHub.idleTrucks} idle trucks)`,
+        estimatedRatePaise: bestHub?.avgBudgetPaise || v.indicativeRatePaise,
+      };
+    });
+
+    const totalIdle = activeVehicles.filter(
+      (v) => v.kyc === 'APPROVED' && v.isAvailable !== false && !engagedMap.has(v.id)
+    ).length;
+    const totalEngaged = activeVehicles.filter((v) => engagedMap.has(v.id)).length;
 
     res.json({
       generatedAt: new Date().toISOString(),
@@ -7041,36 +9309,77 @@ export function registerRoutes(app: Express) {
         availableTonnageMt: Number(openLoads.reduce((s, l) => s + l.weightMt, 0).toFixed(1)),
         activeTransporters: transporterCompanies.length,
         activeTrucks: activeVehicles.length,
+        idleTrucks: totalIdle,
+        engagedTrucks: totalEngaged,
+        searchIntentCount: recentIntents.length,
       },
       regions,
       cities,
+      transporterIdleFleet,
     });
   });
 
-  // TRANSPORTER ROUTE PREFERENCES (FOR LIVE ALERTS)
+  // TRANSPORTER ROUTE PREFERENCES & SAVED FREQUENT ROUTE ALERTS
   app.get('/api/transporter/route-preferences', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
     const state = db.read();
     const comp = state.companies.find((c) => c.id === req.auth!.companyId);
     const existing = state.routePreferences.find((p) => p.companyId === req.auth!.companyId);
     const defaultOrigin = comp?.primaryOriginCity || comp?.city || 'Mumbai';
     const defaultDest = comp?.primaryDestCity || 'Pune';
-    const pref = existing
-      ? {
-          ...existing,
-          primaryOriginCity: existing.primaryOriginCity || comp?.primaryOriginCity || existing.originCities[0] || defaultOrigin,
-          primaryDestCity: existing.primaryDestCity || comp?.primaryDestCity || existing.destCities[0] || defaultDest,
-        }
-      : {
-          companyId: req.auth!.companyId,
-          primaryOriginCity: defaultOrigin,
-          primaryDestCity: defaultDest,
-          originCities: [defaultOrigin],
-          destCities: [defaultDest],
-          vehicleTypes: ['32ft Multi-Axle Open'],
-          browserPushEnabled: false,
-          updatedAt: new Date().toISOString(),
-        };
-    res.json(pref);
+    if (existing) {
+      const resolvedOrigin =
+        existing.primaryOriginCity || comp?.primaryOriginCity || existing.originCities[0] || defaultOrigin;
+      const resolvedDest =
+        existing.primaryDestCity || comp?.primaryDestCity || existing.destCities[0] || defaultDest;
+      const savedRoutes = Array.isArray(existing.savedRoutes)
+        ? existing.savedRoutes
+        : resolvedOrigin && resolvedDest
+        ? [
+            {
+              id: `sroute-${existing.companyId}-primary`,
+              originCity: resolvedOrigin,
+              destCity: resolvedDest,
+              alertsEnabled: true,
+              pushEnabled: Boolean(existing.browserPushEnabled),
+              includeReturnRoute: true,
+              vehicleTypes: [],
+              createdAt: existing.updatedAt || new Date().toISOString(),
+            },
+          ]
+        : [];
+      res.json({
+        ...existing,
+        primaryOriginCity: resolvedOrigin,
+        primaryDestCity: resolvedDest,
+        inAppAlertsEnabled: existing.inAppAlertsEnabled ?? true,
+        savedRoutes,
+      });
+      return;
+    }
+
+    res.json({
+      companyId: req.auth!.companyId,
+      primaryOriginCity: defaultOrigin,
+      primaryDestCity: defaultDest,
+      originCities: [defaultOrigin],
+      destCities: [defaultDest],
+      vehicleTypes: ['32ft Multi-Axle Open'],
+      browserPushEnabled: false,
+      inAppAlertsEnabled: true,
+      savedRoutes: [
+        {
+          id: `sroute-${req.auth!.companyId}-primary`,
+          originCity: defaultOrigin,
+          destCity: defaultDest,
+          alertsEnabled: true,
+          pushEnabled: false,
+          includeReturnRoute: true,
+          vehicleTypes: [],
+          createdAt: new Date().toISOString(),
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+    });
   });
 
   app.put('/api/transporter/route-preferences', requireAuth, requireRole('TRANSPORTER'), (req: AuthedRequest, res: Response) => {
@@ -7092,9 +9401,12 @@ export function registerRoutes(app: Express) {
       ? req.body.vehicleTypes.map((c: unknown) => String(c).trim()).filter(Boolean).slice(0, 12)
       : [];
     const browserPushEnabled = Boolean(req.body?.browserPushEnabled);
+    const inAppAlertsEnabled =
+      req.body?.inAppAlertsEnabled === undefined ? true : Boolean(req.body.inAppAlertsEnabled);
 
     const updated = db.transaction((state) => {
       const comp = state.companies.find((c) => c.id === req.auth!.companyId);
+      const existing = ensureRoutePrefForCompany(state, req.auth!.companyId);
       const resolvedPrimaryOrigin = primaryOriginCity || comp?.primaryOriginCity || originCities[0];
       const resolvedPrimaryDest = primaryDestCity || comp?.primaryDestCity || destCities[0];
       if (comp) {
@@ -7106,6 +9418,30 @@ export function registerRoutes(app: Express) {
           comp.primaryDestCity = resolvedPrimaryDest;
         }
       }
+
+      const incomingSavedRoutes = Array.isArray(req.body?.savedRoutes)
+        ? (req.body.savedRoutes as SavedFrequentRoute[])
+            .filter((r) => r && String(r.originCity || '').trim() && String(r.destCity || '').trim())
+            .slice(0, 25)
+            .map((r) => ({
+              id: String(r.id || `sroute-${crypto.randomUUID().slice(0, 8)}`),
+              originCity: String(r.originCity).trim(),
+              destCity: String(r.destCity).trim(),
+              label: r.label ? String(r.label).trim() : undefined,
+              alertsEnabled: r.alertsEnabled !== false,
+              pushEnabled: Boolean(r.pushEnabled),
+              includeReturnRoute: Boolean(r.includeReturnRoute),
+              vehicleTypes: Array.isArray(r.vehicleTypes)
+                ? r.vehicleTypes.map((v) => String(v).trim()).filter(Boolean)
+                : [],
+              minWeightMt:
+                typeof r.minWeightMt === 'number' && Number.isFinite(r.minWeightMt) && r.minWeightMt > 0
+                  ? r.minWeightMt
+                  : undefined,
+              createdAt: String(r.createdAt || new Date().toISOString()),
+            }))
+        : existing.savedRoutes ?? [];
+
       const next: RoutePreference = {
         companyId: req.auth!.companyId,
         primaryOriginCity: resolvedPrimaryOrigin,
@@ -7114,6 +9450,8 @@ export function registerRoutes(app: Express) {
         destCities,
         vehicleTypes,
         browserPushEnabled,
+        inAppAlertsEnabled,
+        savedRoutes: incomingSavedRoutes,
         updatedAt: new Date().toISOString(),
       };
       const idx = state.routePreferences.findIndex((p) => p.companyId === req.auth!.companyId);
@@ -7126,6 +9464,231 @@ export function registerRoutes(app: Express) {
     });
 
     res.json(updated);
+  });
+
+  app.post('/api/transporter/saved-routes', requireAuth, requireRole('TRANSPORTER'), (req: AuthedRequest, res: Response) => {
+    const originCity = String(req.body?.originCity || '').trim();
+    const destCity = String(req.body?.destCity || '').trim();
+    const label = String(req.body?.label || '').trim() || undefined;
+    const alertsEnabled = req.body?.alertsEnabled === undefined ? true : Boolean(req.body.alertsEnabled);
+    const pushEnabled = req.body?.pushEnabled === undefined ? true : Boolean(req.body.pushEnabled);
+    const includeReturnRoute = Boolean(req.body?.includeReturnRoute);
+    const vehicleTypes = Array.isArray(req.body?.vehicleTypes)
+      ? req.body.vehicleTypes.map((v: unknown) => String(v).trim()).filter((v: string) => v && v !== 'all')
+      : [];
+    const rawMinWeight = Number(req.body?.minWeightMt || 0);
+    const minWeightMt = Number.isFinite(rawMinWeight) && rawMinWeight > 0 ? rawMinWeight : undefined;
+
+    if (!originCity || !destCity) {
+      res.status(400).json({ message: 'Both source and destination cities are required to save a frequent route alert.' });
+      return;
+    }
+    if (originCity.toLowerCase() === destCity.toLowerCase()) {
+      res.status(400).json({ message: 'Source and destination cities must be different.' });
+      return;
+    }
+
+    const out = db.transaction((state) => {
+      const pref = ensureRoutePrefForCompany(state, req.auth!.companyId);
+      const list = pref.savedRoutes ?? [];
+      const existingIdx = list.findIndex(
+        (r) =>
+          citiesMatchForAlert(r.originCity, originCity) &&
+          citiesMatchForAlert(r.destCity, destCity)
+      );
+
+      let savedRoute: SavedFrequentRoute;
+      if (existingIdx >= 0) {
+        savedRoute = {
+          ...list[existingIdx],
+          originCity,
+          destCity,
+          label: label ?? list[existingIdx].label,
+          alertsEnabled,
+          pushEnabled,
+          includeReturnRoute,
+          vehicleTypes,
+          minWeightMt,
+        };
+        list[existingIdx] = savedRoute;
+      } else {
+        savedRoute = {
+          id: `sroute-${crypto.randomUUID().slice(0, 8)}`,
+          originCity,
+          destCity,
+          label,
+          alertsEnabled,
+          pushEnabled,
+          includeReturnRoute,
+          vehicleTypes,
+          minWeightMt,
+          createdAt: new Date().toISOString(),
+        };
+        list.unshift(savedRoute);
+        if (list.length > 25) list.length = 25;
+      }
+
+      pref.savedRoutes = list;
+      if (!pref.originCities.some((c) => c.toLowerCase() === originCity.toLowerCase())) {
+        pref.originCities = [originCity, ...pref.originCities].slice(0, 12);
+      }
+      if (!pref.destCities.some((c) => c.toLowerCase() === destCity.toLowerCase())) {
+        pref.destCities = [destCity, ...pref.destCities].slice(0, 12);
+      }
+      if (pushEnabled) {
+        pref.browserPushEnabled = true;
+      }
+      pref.updatedAt = new Date().toISOString();
+      return { pref, route: savedRoute };
+    });
+
+    res.status(201).json(out);
+  });
+
+  app.patch('/api/transporter/saved-routes/:routeId', requireAuth, requireRole('TRANSPORTER'), (req: AuthedRequest, res: Response) => {
+    const { routeId } = req.params;
+    const out = db.transaction((state) => {
+      const pref = ensureRoutePrefForCompany(state, req.auth!.companyId);
+      const list = pref.savedRoutes ?? [];
+      const idx = list.findIndex((r) => r.id === routeId);
+      if (idx < 0) return { status: 404, message: 'Saved route not found.' };
+
+      const cur = list[idx];
+      const next: SavedFrequentRoute = {
+        ...cur,
+        alertsEnabled:
+          req.body?.alertsEnabled !== undefined ? Boolean(req.body.alertsEnabled) : cur.alertsEnabled,
+        pushEnabled:
+          req.body?.pushEnabled !== undefined ? Boolean(req.body.pushEnabled) : cur.pushEnabled,
+        includeReturnRoute:
+          req.body?.includeReturnRoute !== undefined
+            ? Boolean(req.body.includeReturnRoute)
+            : cur.includeReturnRoute,
+        label: req.body?.label !== undefined ? String(req.body.label).trim() || undefined : cur.label,
+        vehicleTypes: Array.isArray(req.body?.vehicleTypes)
+          ? req.body.vehicleTypes.map((v: unknown) => String(v).trim()).filter((v: string) => v && v !== 'all')
+          : cur.vehicleTypes,
+        minWeightMt:
+          req.body?.minWeightMt !== undefined
+            ? Number(req.body.minWeightMt) > 0
+              ? Number(req.body.minWeightMt)
+              : undefined
+            : cur.minWeightMt,
+      };
+      list[idx] = next;
+      pref.savedRoutes = list;
+      if (next.pushEnabled) {
+        pref.browserPushEnabled = true;
+      }
+      pref.updatedAt = new Date().toISOString();
+      return { status: 200, pref, route: next };
+    });
+
+    if ('message' in out) {
+      res.status(out.status).json({ message: out.message });
+      return;
+    }
+    res.json({ pref: out.pref, route: out.route });
+  });
+
+  app.delete('/api/transporter/saved-routes/:routeId', requireAuth, requireRole('TRANSPORTER'), (req: AuthedRequest, res: Response) => {
+    const { routeId } = req.params;
+    const out = db.transaction((state) => {
+      const pref = ensureRoutePrefForCompany(state, req.auth!.companyId);
+      const list = pref.savedRoutes ?? [];
+      const nextList = list.filter((r) => r.id !== routeId);
+      if (nextList.length === list.length) {
+        return { status: 404, message: 'Saved route not found.' };
+      }
+      pref.savedRoutes = nextList;
+      pref.updatedAt = new Date().toISOString();
+      return { status: 200, pref };
+    });
+
+    if ('message' in out) {
+      res.status(out.status).json({ message: out.message });
+      return;
+    }
+    res.json(out.pref);
+  });
+
+  app.post('/api/transporter/route-alerts/test', requireAuth, requireRole('TRANSPORTER'), (req: AuthedRequest, res: Response) => {
+    const routeId = String(req.body?.routeId || '').trim();
+    const out = db.transaction((state) => {
+      const pref = ensureRoutePrefForCompany(state, req.auth!.companyId);
+      const savedList = pref.savedRoutes ?? [];
+      const targetRoute =
+        (routeId ? savedList.find((r) => r.id === routeId) : undefined) ||
+        savedList.find((r) => r.alertsEnabled) ||
+        savedList[0];
+
+      const originCity = targetRoute?.originCity || pref.primaryOriginCity || 'Mumbai';
+      const destCity = targetRoute?.destCity || pref.primaryDestCity || 'Pune';
+      const matchedOpenLoad = state.loads.find(
+        (l) =>
+          l.status === 'OPEN' &&
+          citiesMatchForAlert(l.originCity, originCity) &&
+          citiesMatchForAlert(l.destCity, destCity)
+      );
+      const fallbackOpenLoad = matchedOpenLoad || state.loads.find((l) => l.status === 'OPEN') || state.loads[0];
+
+      const sampleLoad: Load = fallbackOpenLoad
+        ? {
+            ...fallbackOpenLoad,
+            originCity,
+            destCity,
+          }
+        : {
+            id: 'load-sample-alert',
+            code: 'LD-TEST-ALERT',
+            consignorId: 'comp-consignor-1',
+            consignorName: 'Bharat Steel Works Pvt. Ltd.',
+            originCity,
+            originAddress: `${originCity} Industrial Estate`,
+            destCity,
+            destAddress: `${destCity} Logistics Hub`,
+            distanceKm: estimateDistance(originCity, destCity),
+            material: 'Industrial Steel Coils',
+            hsn: '7208',
+            weightMt: 20,
+            vehicleType: targetRoute?.vehicleTypes?.[0] || '32ft Multi-Axle Open',
+            budgetPaise: 4200000,
+            loadingAt: new Date(Date.now() + 86_400_000).toISOString(),
+            status: 'OPEN',
+            createdAt: new Date().toISOString(),
+          };
+
+      const reason = `Test alert for saved route (${originCity} → ${destCity})`;
+      const notification = pushNotification(state, {
+        role: 'TRANSPORTER',
+        companyId: req.auth!.companyId,
+        title: `Matched Load ${sampleLoad.code}: ${originCity} → ${destCity}`,
+        body: `${sampleLoad.material} (${sampleLoad.weightMt} MT · ₹${Math.round(sampleLoad.budgetPaise / 100).toLocaleString('en-IN')}) — ${reason}`,
+        category: 'MATCH',
+        targetUrl: matchedOpenLoad ? `/loads/${matchedOpenLoad.id}/negotiate` : '/transporter/loads',
+      });
+
+      return {
+        notification,
+        load: sampleLoad,
+        companyId: req.auth!.companyId,
+        reasons: [reason],
+        matchedRouteId: targetRoute?.id,
+        matchedRouteLabel: `${originCity} → ${destCity}`,
+        pushEnabled: targetRoute ? targetRoute.pushEnabled : Boolean(pref.browserPushEnabled),
+      };
+    });
+
+    broadcastEvent('notification:new', out.notification);
+    broadcastEvent('load:matched', {
+      load: out.load,
+      companyId: out.companyId,
+      reasons: out.reasons,
+      matchedRouteId: out.matchedRouteId,
+      matchedRouteLabel: out.matchedRouteLabel,
+      pushEnabled: out.pushEnabled,
+    });
+    res.json({ ok: true, notification: out.notification, load: out.load });
   });
 
   // RATINGS & REVIEWS

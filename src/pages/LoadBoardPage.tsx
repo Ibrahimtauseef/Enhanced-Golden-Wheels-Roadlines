@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowUpDown, Calendar, Download, Filter, Gavel, MapPin, Radio, RotateCcw, X } from 'lucide-react';
+import { ArrowUpDown, BellRing, Calendar, Check, Download, Filter, Gavel, MapPin, Radio, RotateCcw, X } from 'lucide-react';
 import { DashboardShell } from '../components/AppShell';
-import { BottomSheetModal } from '../components/BottomSheetModal';
 import { CitySelect } from '../components/CitySelect';
+import { PlaceBidModal } from '../components/FreightBidPanel';
 import { PaginationBar } from '../components/PaginationBar';
 import { RatingStars } from '../components/RatingStars';
 import { SkeletonBlock } from '../components/Skeleton';
@@ -10,9 +10,15 @@ import { StatusBadge } from '../components/StatusBadge';
 import { useToast } from '../components/ToastContext';
 import {
   BODY_FAMILY_FILTER_OPTIONS,
+  FUNCTIONALITY_OPTIONS,
   RecommendedTrucksInline,
+  TRUCK_LENGTH_OPTIONS,
+  TransporterLoadFinder,
+  type IntelligentLoadSearchCriteria,
 } from '../components/TransporterLoadFinder';
+import { ROUTE_PREFS_UPDATED_EVENT, emitRoutePrefsUpdated } from '../components/TransporterRouteAlertBar';
 import { VehicleCategorySelect } from '../components/VehicleCategorySelect';
+import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../context/I18nContext';
 import { api } from '../lib/api';
 import { exportToCsv } from '../lib/csv';
@@ -21,6 +27,8 @@ import {
   formatDateIN,
   formatINR,
   type Load,
+  type RoutePreference,
+  type SavedFrequentRoute,
   type TransporterLoadSearchItem,
   type TransporterLoadSearchResponse,
 } from '../types';
@@ -41,17 +49,27 @@ function readParam(name: string, fallback = ''): string {
 
 export function LoadBoardPage() {
   const { navigate } = useRouter();
+  const { user } = useAuth();
   const { pushToast } = useToast();
   const { t } = useI18n();
 
   const [items, setItems] = useState<TransporterLoadSearchItem[]>([]);
   const [fallbackUsed, setFallbackUsed] = useState(false);
+  const [overweightExcludedCount, setOverweightExcludedCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [originFilter, setOriginFilter] = useState(() => readParam('origin', ''));
   const [destFilter, setDestFilter] = useState(() => readParam('dest', ''));
   const [vehicleTypeFilter, setVehicleTypeFilter] = useState(() =>
     readParam('vehicleType', 'all')
   );
+  const [netWeightMt, setNetWeightMt] = useState(() => Number(readParam('netWeightMt', '0')) || 0);
+  const [functionalityFilter, setFunctionalityFilter] = useState(() =>
+    readParam('functionality', 'any')
+  );
+  const [truckLengthFilter, setTruckLengthFilter] = useState(() =>
+    readParam('truckLength', '')
+  );
+  const [includeReturnFilter, setIncludeReturnFilter] = useState(true);
   const [materialFilter, setMaterialFilter] = useState(() => readParam('material', ''));
   const [minWeight, setMinWeight] = useState(0);
   const [dateFrom, setDateFrom] = useState('');
@@ -61,12 +79,32 @@ export function LoadBoardPage() {
   const [pageSize, setPageSize] = useState(10);
   const [newLoadFlag, setNewLoadFlag] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [savedRoutes, setSavedRoutes] = useState<SavedFrequentRoute[]>([]);
+  const [togglingRouteAlert, setTogglingRouteAlert] = useState(false);
+  const [suggestionsRefreshSignal, setSuggestionsRefreshSignal] = useState(0);
 
   const [bidLoad, setBidLoad] = useState<Load | null>(null);
-  const [bidRupees, setBidRupees] = useState('');
-  const [bidAdvancePercent, setBidAdvancePercent] = useState('15');
-  const [bidNote, setBidNote] = useState('');
-  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!user || user.role !== 'TRANSPORTER') return;
+    let active = true;
+    api<RoutePreference>('/transporter/route-preferences')
+      .then((pref) => {
+        if (active) setSavedRoutes(pref.savedRoutes ?? []);
+      })
+      .catch(() => {});
+    const onUpdated = (evt: Event) => {
+      const custom = evt as CustomEvent<RoutePreference | undefined>;
+      if (custom.detail?.savedRoutes) {
+        setSavedRoutes(custom.detail.savedRoutes);
+      }
+    };
+    window.addEventListener(ROUTE_PREFS_UPDATED_EVENT, onUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener(ROUTE_PREFS_UPDATED_EVENT, onUpdated);
+    };
+  }, [user]);
 
   const dateRangeInvalid = Boolean(dateFrom && dateTo && dateFrom > dateTo);
 
@@ -80,8 +118,14 @@ export function LoadBoardPage() {
         vehicleType: vehicleTypeFilter,
         material: materialFilter,
         minWeight: String(minWeight || 0),
+        includeReturn: String(includeReturnFilter),
         sort,
       });
+      if (netWeightMt > 0) qs.set('netWeightMt', String(netWeightMt));
+      if (functionalityFilter && functionalityFilter !== 'any') {
+        qs.set('functionality', functionalityFilter);
+      }
+      if (truckLengthFilter) qs.set('truckLength', truckLengthFilter);
       if (dateFrom) qs.set('dateFrom', dateFrom);
       if (dateTo) qs.set('dateTo', dateTo);
       const data = await api<TransporterLoadSearchResponse>(
@@ -89,6 +133,7 @@ export function LoadBoardPage() {
       );
       setItems(data.items);
       setFallbackUsed(Boolean(data.fallbackUsed));
+      setOverweightExcludedCount(Number(data.overweightExcludedCount || 0));
       setPage(1);
     } catch (err) {
       pushToast((err as Error).message, 'error');
@@ -99,6 +144,10 @@ export function LoadBoardPage() {
     originFilter,
     destFilter,
     vehicleTypeFilter,
+    netWeightMt,
+    functionalityFilter,
+    truckLengthFilter,
+    includeReturnFilter,
     materialFilter,
     minWeight,
     dateFrom,
@@ -116,9 +165,21 @@ export function LoadBoardPage() {
     const es = new EventSource('/api/events');
     es.addEventListener('load:new', () => {
       setNewLoadFlag(true);
+      setSuggestionsRefreshSignal((n) => n + 1);
       void fetchLoads();
     });
-    es.addEventListener('bid:new', () => void fetchLoads());
+    es.addEventListener('bid:new', () => {
+      setSuggestionsRefreshSignal((n) => n + 1);
+      void fetchLoads();
+    });
+    es.addEventListener('load:engaged', () => {
+      setSuggestionsRefreshSignal((n) => n + 1);
+      void fetchLoads();
+    });
+    es.addEventListener('booking:updated', () => {
+      setSuggestionsRefreshSignal((n) => n + 1);
+      void fetchLoads();
+    });
     return () => es.close();
   }, [fetchLoads]);
 
@@ -133,10 +194,27 @@ export function LoadBoardPage() {
     setOriginFilter('');
     setDestFilter('');
     setVehicleTypeFilter('all');
+    setNetWeightMt(0);
+    setFunctionalityFilter('any');
+    setTruckLengthFilter('');
+    setIncludeReturnFilter(true);
     setMaterialFilter('');
     setMinWeight(0);
     setDateFrom('');
     setDateTo('');
+    setSort('best_match');
+    setPage(1);
+  };
+
+  const handleApplyIntelligentCriteria = (c: IntelligentLoadSearchCriteria) => {
+    setOriginFilter(c.originCity);
+    setDestFilter(c.destCity);
+    setVehicleTypeFilter(c.vehicleType);
+    setNetWeightMt(c.netWeightMt);
+    setFunctionalityFilter(c.functionality);
+    setTruckLengthFilter(c.truckLength);
+    setMaterialFilter(c.material);
+    setIncludeReturnFilter(c.includeReturn);
     setSort('best_match');
     setPage(1);
   };
@@ -164,6 +242,9 @@ export function LoadBoardPage() {
     Boolean(originFilter),
     Boolean(destFilter),
     vehicleTypeFilter !== 'all',
+    netWeightMt > 0,
+    functionalityFilter !== 'any',
+    Boolean(truckLengthFilter),
     Boolean(materialFilter.trim()),
     minWeight > 0,
     Boolean(dateFrom),
@@ -172,38 +253,6 @@ export function LoadBoardPage() {
 
   const openBidModal = (load: Load) => {
     setBidLoad(load);
-    setBidRupees(String(Math.round(load.budgetPaise / 100)));
-    setBidAdvancePercent('15');
-    setBidNote('');
-  };
-
-  const handleSubmitBid = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!bidLoad) return;
-    const paise = Math.round(Number(bidRupees) * 100);
-    if (!paise || paise <= 0) {
-      pushToast('Enter a valid bid amount in INR.', 'error');
-      return;
-    }
-    const advPct = Number(bidAdvancePercent);
-    if (!Number.isInteger(advPct) || advPct < 1 || advPct > 100) {
-      pushToast('Escrow advance percentage must be a whole number between 1% and 100%.', 'error');
-      return;
-    }
-    setSubmitting(true);
-    try {
-      await api(`/loads/${bidLoad.id}/bids`, {
-        method: 'POST',
-        body: JSON.stringify({ amountPaise: paise, advancePercent: advPct, note: bidNote }),
-      });
-      pushToast(`Bid of ${formatINR(paise)} (${advPct}% advance) placed on ${bidLoad.code}.`, 'success');
-      setBidLoad(null);
-      void fetchLoads();
-    } catch (err) {
-      pushToast((err as Error).message, 'error');
-    } finally {
-      setSubmitting(false);
-    }
   };
 
   const renderFilterFields = () => (
@@ -477,6 +526,31 @@ export function LoadBoardPage() {
         </div>
       }
     >
+      <TransporterLoadFinder
+        showInlineResults={false}
+        showSuggestedForYou={true}
+        refreshSignal={suggestionsRefreshSignal}
+        onBidLoad={openBidModal}
+        initialCriteria={{
+          originCity: originFilter,
+          destCity: destFilter,
+          vehicleType: vehicleTypeFilter,
+          netWeightMt,
+          functionality: functionalityFilter,
+          truckLength: truckLengthFilter,
+          material: materialFilter,
+          includeReturn: includeReturnFilter,
+        }}
+        onApplyCriteria={handleApplyIntelligentCriteria}
+        onResetAll={resetFilters}
+        externalSearching={loading}
+        externalResultSummary={{
+          totalCount: loads.length,
+          fallbackUsed,
+          overweightExcludedCount,
+        }}
+      />
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Desktop Left Filter Panel */}
         <aside className="hidden lg:block lg:col-span-3 bg-white border border-[#e0e3e6] rounded-lg p-5">
@@ -497,8 +571,15 @@ export function LoadBoardPage() {
                   {[
                     originFilter && `From ${originFilter}`,
                     destFilter && `To ${destFilter}`,
-                    materialFilter.trim() && `Material: ${materialFilter.trim()}`,
                     vehicleTypeFilter !== 'all' && vehicleTypeFilter,
+                    netWeightMt > 0 && `Max ${netWeightMt} MT`,
+                    functionalityFilter !== 'any' &&
+                      (FUNCTIONALITY_OPTIONS.find((f) => f.value === functionalityFilter)?.label.split('(')[0].trim() ||
+                        functionalityFilter),
+                    truckLengthFilter &&
+                      (TRUCK_LENGTH_OPTIONS.find((tOpt) => tOpt.value === truckLengthFilter)?.label.split('(')[0].trim() ||
+                        truckLengthFilter),
+                    materialFilter.trim() && `Material: ${materialFilter.trim()}`,
                     (dateFrom || dateTo) &&
                       `${dateFrom || 'Any'} to ${dateTo || 'Any'}`,
                     minWeight > 0 && `≥ ${minWeight} MT`,
@@ -508,15 +589,99 @@ export function LoadBoardPage() {
                 </span>
               )}
             </div>
-            {activeFilterCount > 0 && (
-              <button
-                type="button"
-                onClick={resetFilters}
-                className="text-xs font-semibold text-[#3e608b] hover:underline cursor-pointer"
-              >
-                Clear All Filters
-              </button>
-            )}
+            <div className="flex items-center gap-3 shrink-0">
+              {user?.role === 'TRANSPORTER' &&
+                originFilter.trim() &&
+                destFilter.trim() &&
+                originFilter.trim().toLowerCase() !== destFilter.trim().toLowerCase() && (() => {
+                  const existingMatch = savedRoutes.find(
+                    (r) =>
+                      r.originCity.trim().toLowerCase() === originFilter.trim().toLowerCase() &&
+                      r.destCity.trim().toLowerCase() === destFilter.trim().toLowerCase()
+                  );
+                  const isAlertActive = Boolean(existingMatch?.alertsEnabled);
+                  const toggleAlert = async () => {
+                    setTogglingRouteAlert(true);
+                    try {
+                      if (existingMatch && isAlertActive) {
+                        const updated = await api<RoutePreference>(
+                          `/transporter/saved-routes/${existingMatch.id}`,
+                          { method: 'DELETE' }
+                        );
+                        setSavedRoutes(updated.savedRoutes ?? []);
+                        emitRoutePrefsUpdated(updated);
+                        pushToast(
+                          `Removed alert for ${originFilter.trim()} → ${destFilter.trim()}.`,
+                          'info'
+                        );
+                      } else {
+                        const res = await api<{ pref: RoutePreference; route: SavedFrequentRoute }>(
+                          '/transporter/saved-routes',
+                          {
+                            method: 'POST',
+                            body: JSON.stringify({
+                              originCity: originFilter.trim(),
+                              destCity: destFilter.trim(),
+                              alertsEnabled: true,
+                              pushEnabled: true,
+                              includeReturnRoute: true,
+                              vehicleTypes: vehicleTypeFilter !== 'all' ? [vehicleTypeFilter] : [],
+                              minWeightMt: minWeight > 0 ? minWeight : undefined,
+                            }),
+                          }
+                        );
+                        setSavedRoutes(res.pref.savedRoutes ?? []);
+                        emitRoutePrefsUpdated(res.pref);
+                        if (
+                          typeof window !== 'undefined' &&
+                          'Notification' in window &&
+                          Notification.permission === 'default'
+                        ) {
+                          void Notification.requestPermission().catch(() => {});
+                        }
+                        pushToast(
+                          `Alerts enabled for ${originFilter.trim()} → ${destFilter.trim()}.`,
+                          'success'
+                        );
+                      }
+                    } catch (err) {
+                      pushToast((err as Error).message, 'error');
+                    } finally {
+                      setTogglingRouteAlert(false);
+                    }
+                  };
+                  return (
+                    <button
+                      type="button"
+                      disabled={togglingRouteAlert}
+                      onClick={() => void toggleAlert()}
+                      className={`h-8 px-3 rounded border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 ${
+                        isAlertActive
+                          ? 'bg-[#e6f4ec] border-[#218653]/40 text-[#218653]'
+                          : 'bg-[#f7f9fc] border-[#c4c6cf] hover:border-[#001633] text-[#001633]'
+                      }`}
+                    >
+                      {isAlertActive ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <BellRing className="w-3.5 h-3.5 text-[#da7912]" />
+                      )}
+                      <span>
+                        {isAlertActive ? 'Route Alert Saved' : 'Alert Me on This Route'}
+                      </span>
+                    </button>
+                  );
+                })()}
+              {activeFilterCount > 0 && (
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="text-xs font-semibold text-[#3e608b] hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  Clear All Filters
+                </button>
+              )}
+            </div>
           </div>
 
           {loading ? (
@@ -585,9 +750,14 @@ export function LoadBoardPage() {
                         <span className="text-xs font-semibold text-[#218653] tabular-nums">
                           {item.matchScore}% Match
                         </span>
+                        {typeof item.payloadUtilizationPct === 'number' && (
+                          <span className="text-xs font-semibold text-[#3e608b] tabular-nums">
+                            · {item.payloadUtilizationPct}% capacity fit
+                          </span>
+                        )}
                         {item.matchReasons[0] && (
                           <span className="text-xs text-[#44474e]">
-                            · {item.matchReasons[0]}
+                            · {item.matchReasons.slice(0, 2).join(' · ')}
                           </span>
                         )}
                       </div>
@@ -712,136 +882,15 @@ export function LoadBoardPage() {
         </div>
       )}
 
-      {/* Bid Modal / Mobile Bottom Sheet */}
-      <BottomSheetModal
+      <PlaceBidModal
+        load={bidLoad}
         open={Boolean(bidLoad)}
         onClose={() => setBidLoad(null)}
-        title="Submit Freight Quote"
-        subtitle={bidLoad?.code}
-        maxWidthClass="sm:max-w-md"
-      >
-        {bidLoad && (
-          <form onSubmit={handleSubmitBid} className="space-y-4">
-            <div className="p-3 rounded bg-[#f7f9fc] border border-[#e0e3e6] text-xs space-y-1">
-              <div className="font-semibold text-[#001633]">
-                {bidLoad.originCity} → {bidLoad.destCity} ({bidLoad.weightMt} MT)
-              </div>
-              <div className="text-[#44474e] tabular-nums">
-                Consignor Budget: {formatINR(bidLoad.budgetPaise)} · Indicative Market:{' '}
-                {formatINR(Math.round(bidLoad.budgetPaise * 0.96))} –{' '}
-                {formatINR(Math.round(bidLoad.budgetPaise * 1.06))}
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
-                Your Quote Amount (INR)
-              </label>
-              <div className="flex">
-                <span className="inline-flex items-center px-3 h-11 rounded-l border border-r-0 border-[#c4c6cf] bg-[#f2f4f7] text-sm font-bold">
-                  ₹
-                </span>
-                <input
-                  type="number"
-                  required
-                  value={bidRupees}
-                  onChange={(e) => setBidRupees(e.target.value)}
-                  className="flex-1 h-11 px-3 rounded-r border border-[#c4c6cf] text-sm font-semibold tabular-nums"
-                />
-              </div>
-            </div>
-
-            <div className="p-3.5 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6] space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <label className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#001633]">
-                  Escrow Advance % (Decided at Bidding)
-                </label>
-                <div className="flex items-center gap-1">
-                  {[10, 15, 25, 50].map((pct) => (
-                    <button
-                      key={pct}
-                      type="button"
-                      onClick={() => setBidAdvancePercent(String(pct))}
-                      className={`px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer ${
-                        Number(bidAdvancePercent) === pct
-                          ? 'bg-[#001633] text-white border-[#001633]'
-                          : 'bg-white text-[#44474e] border-[#c4c6cf] hover:border-[#001633]'
-                      }`}
-                    >
-                      {pct}%
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="number"
-                  required
-                  min={1}
-                  max={100}
-                  step={1}
-                  value={bidAdvancePercent}
-                  onChange={(e) => setBidAdvancePercent(e.target.value)}
-                  className="w-24 h-10 px-3 rounded border border-[#c4c6cf] bg-white text-sm font-bold tabular-nums"
-                />
-                <span className="text-xs font-semibold text-[#44474e]">
-                  % upfront before dispatch ·{' '}
-                  {Math.max(0, 100 - (Math.min(100, Math.max(0, Number(bidAdvancePercent) || 0))))}% on POD
-                </span>
-              </div>
-              {Number(bidRupees) > 0 && Number(bidAdvancePercent) >= 1 && Number(bidAdvancePercent) <= 100 && (
-                <div className="text-[11px] text-[#44474e] flex justify-between pt-1 border-t border-[#e0e3e6] tabular-nums">
-                  <span>
-                    Advance:{' '}
-                    <strong className="text-[#001633]">
-                      {formatINR(Math.round((Number(bidRupees) * 100 * Number(bidAdvancePercent)) / 100))}
-                    </strong>
-                  </span>
-                  <span>
-                    POD Balance:{' '}
-                    <strong className="text-[#001633]">
-                      {formatINR(
-                        Math.round(Number(bidRupees) * 100) -
-                          Math.round((Number(bidRupees) * 100 * Number(bidAdvancePercent)) / 100)
-                      )}
-                    </strong>
-                  </span>
-                </div>
-              )}
-            </div>
-
-            <div>
-              <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
-                Operational Note
-              </label>
-              <textarea
-                rows={3}
-                value={bidNote}
-                onChange={(e) => setBidNote(e.target.value)}
-                placeholder="Vehicle placement timing, tarpaulin or loading inclusions..."
-                className="w-full p-3 rounded border border-[#c4c6cf] text-sm"
-              />
-            </div>
-
-            <div className="flex justify-end gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => setBidLoad(null)}
-                className="px-4 h-11 sm:h-10 rounded-lg border border-[#c4c6cf] text-sm font-semibold cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={submitting}
-                className="px-5 h-11 sm:h-10 rounded-lg bg-[#001633] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
-              >
-                {submitting ? 'Submitting...' : 'Submit Bid'}
-              </button>
-            </div>
-          </form>
-        )}
-      </BottomSheetModal>
+        onSubmitted={() => {
+          setSuggestionsRefreshSignal((n) => n + 1);
+          void fetchLoads();
+        }}
+      />
     </DashboardShell>
   );
 }

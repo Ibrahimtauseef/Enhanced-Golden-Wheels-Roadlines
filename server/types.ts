@@ -187,6 +187,12 @@ export interface Vehicle {
   currentLocationLabel?: string;
   gpsUpdatedAt?: string;
   gpsRouteHistory?: GpsRouteHistoryEntry[];
+  engagedBookingId?: string;
+  engagedBookingCode?: string;
+  engagedLoadId?: string;
+  engagedLoadCode?: string;
+  engagedRoute?: string;
+  engagedAt?: string;
   createdAt: string;
 }
 
@@ -221,14 +227,46 @@ export interface Bid {
   id: string;
   loadId: string;
   transporterId: string;
+  transporterCompanyId?: string;
   transporterName: string;
   transporterRating: number;
   proposedByRole: 'CONSIGNOR' | 'TRANSPORTER';
   amountPaise: number;
   advancePercent?: number;
+  proposedVehicleId?: string;
+  proposedVehicleRegNo?: string;
+  termsChecklist?: string[];
   status: BidStatus;
   parentBidId?: string;
   note?: string;
+  createdAt: string;
+}
+
+export interface NegotiationMessage {
+  id: string;
+  loadId: string;
+  transporterCompanyId: string;
+  transporterName: string;
+  senderId: string;
+  senderName: string;
+  senderRole: Role;
+  kind: 'CHAT' | 'OFFER_EVENT' | 'SYSTEM';
+  text: string;
+  amountPaise?: number;
+  advancePercent?: number;
+  termsChecklist?: string[];
+  vehicleRegNo?: string;
+  createdAt: string;
+}
+
+export interface ConsignorSearchIntent {
+  id: string;
+  consignorId: string;
+  consignorName: string;
+  originCity: string;
+  destCity?: string;
+  vehicleType?: string;
+  minCapacityMt?: number;
   createdAt: string;
 }
 
@@ -299,6 +337,62 @@ export interface Trip {
   podFileKey?: string;
   milestones: TripMilestone[];
   pings: GpsPing[];
+}
+
+export type SegmentEtaStatus = 'COMPLETED' | 'ACTIVE' | 'UPCOMING';
+export type SegmentCongestionLevel = 'LOW' | 'MODERATE' | 'HEAVY' | 'UNKNOWN';
+
+export interface ClientLiveEtaPayload {
+  distanceKm: number;
+  durationMillis: number;
+  staticDurationMillis?: number;
+  trafficDelayMinutes?: number;
+  trafficAware: boolean;
+}
+
+export interface TripRouteSegmentEta {
+  segmentIndex: number;
+  label: string;
+  fromLabel: string;
+  toLabel: string;
+  distanceKm: number;
+  status: SegmentEtaStatus;
+  historicalAvgMinutes: number;
+  historicalSpeedKmph: number;
+  googleTrafficMinutes: number | null;
+  googleBaselineMinutes: number | null;
+  trafficDelayMinutes: number | null;
+  aiPredictedMinutes: number;
+  sampleTripsCount: number;
+  congestionLevel: SegmentCongestionLevel;
+  notes?: string;
+}
+
+export interface TripAiEtaPrediction {
+  tripId: string;
+  loadCode: string;
+  originCity: string;
+  destCity: string;
+  generatedAt: string;
+  model: string;
+  predictedTotalRemainingMinutes: number;
+  predictedRemainingLabel: string;
+  predictedArrivalIso: string;
+  predictedArrivalIst: string;
+  confidencePercent: number;
+  confidenceLabel: 'HIGH' | 'MEDIUM' | 'LOW';
+  historicalBaselineRemainingMinutes: number;
+  googleTrafficRemainingMinutes: number | null;
+  googleStaticRemainingMinutes: number | null;
+  trafficDelayMinutes: number;
+  netVarianceVsTrafficMinutes: number | null;
+  remainingDistanceKm: number;
+  trafficSource: 'GOOGLE_ROUTES_SERVER' | 'GOOGLE_ROUTES_CLIENT' | 'TELEMETRY_ONLY';
+  historicalSamplesCount: number;
+  aiSummary: string;
+  riskFactors: string[];
+  recommendations: string[];
+  segments: TripRouteSegmentEta[];
 }
 
 export interface Dispute {
@@ -386,6 +480,19 @@ export interface Review {
   createdAt: string;
 }
 
+export interface SavedFrequentRoute {
+  id: string;
+  originCity: string;
+  destCity: string;
+  label?: string;
+  alertsEnabled: boolean;
+  pushEnabled: boolean;
+  includeReturnRoute?: boolean;
+  vehicleTypes?: string[];
+  minWeightMt?: number;
+  createdAt: string;
+}
+
 export interface RoutePreference {
   companyId: string;
   primaryOriginCity?: string;
@@ -394,6 +501,8 @@ export interface RoutePreference {
   destCities: string[];
   vehicleTypes: string[];
   browserPushEnabled: boolean;
+  inAppAlertsEnabled?: boolean;
+  savedRoutes?: SavedFrequentRoute[];
   updatedAt: string;
 }
 
@@ -415,4 +524,6 @@ export interface DatabaseState {
   supportInquiries: SupportInquiry[];
   reviews: Review[];
   routePreferences: RoutePreference[];
+  negotiationMessages: NegotiationMessage[];
+  searchIntents: ConsignorSearchIntent[];
 }

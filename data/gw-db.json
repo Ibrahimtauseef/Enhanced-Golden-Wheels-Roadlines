@@ -6,7 +6,8 @@
       "name": "Arjun Deshmukh",
       "role": "CONSIGNOR",
       "companyId": "comp-consignor-1",
-      "createdAt": "2026-11-14T15:29:33.803Z"
+      "createdAt": "2026-11-14T15:29:33.803Z",
+      "otpVerifiedAt": "2026-11-28T08:07:14.249Z"
     },
     {
       "id": "user-transporter-1",
@@ -15,7 +16,7 @@
       "role": "TRANSPORTER",
       "companyId": "comp-transporter-1",
       "createdAt": "2026-11-14T15:29:33.803Z",
-      "otpVerifiedAt": "2026-11-26T11:03:16.661Z"
+      "otpVerifiedAt": "2026-11-28T08:21:35.506Z"
     },
     {
       "id": "user-transporter-2",
@@ -2230,7 +2231,7 @@
       "handlingNotes": "Moisture sensitive. Watertight container lock mandatory.",
       "budgetPaise": 12450000,
       "loadingAt": "2026-11-26T15:29:33.803Z",
-      "status": "OPEN",
+      "status": "NEGOTIATING",
       "createdAt": "2026-11-24T09:29:33.803Z"
     },
     {
@@ -2299,7 +2300,7 @@
       "vehicleType": "32ft Closed Container",
       "budgetPaise": 11200000,
       "loadingAt": "2026-11-27T15:29:33.803Z",
-      "status": "OPEN",
+      "status": "NEGOTIATING",
       "createdAt": "2026-11-24T12:29:33.803Z"
     },
     {
@@ -2400,7 +2401,7 @@
       "transporterRating": 4.6,
       "proposedByRole": "TRANSPORTER",
       "amountPaise": 12900000,
-      "status": "PENDING",
+      "status": "COUNTERED",
       "note": "Express 48-hr transit guarantee via NH-48.",
       "createdAt": "2026-11-24T12:29:33.803Z"
     },
@@ -2513,6 +2514,58 @@
       "amountPaise": 5200000,
       "status": "PENDING",
       "createdAt": "2026-11-24T16:35:22.038Z"
+    },
+    {
+      "id": "bid-8f05a0fa",
+      "loadId": "load-2",
+      "transporterId": "user-transporter-2",
+      "transporterName": "Vardhman Heavy Logistics",
+      "transporterRating": 4.6,
+      "proposedByRole": "CONSIGNOR",
+      "amountPaise": 12900000,
+      "advancePercent": 15,
+      "status": "PENDING",
+      "parentBidId": "bid-5",
+      "createdAt": "2026-11-28T08:08:17.066Z"
+    },
+    {
+      "id": "bid-8a992164",
+      "loadId": "load-2",
+      "transporterId": "user-transporter-2",
+      "transporterName": "Vardhman Heavy Logistics",
+      "transporterRating": 4.6,
+      "proposedByRole": "CONSIGNOR",
+      "amountPaise": 12900000,
+      "advancePercent": 15,
+      "status": "PENDING",
+      "parentBidId": "bid-5",
+      "createdAt": "2026-11-28T08:08:20.083Z"
+    },
+    {
+      "id": "bid-9e17d395",
+      "loadId": "load-2",
+      "transporterId": "user-transporter-2",
+      "transporterName": "Vardhman Heavy Logistics",
+      "transporterRating": 4.6,
+      "proposedByRole": "CONSIGNOR",
+      "amountPaise": 12900000,
+      "advancePercent": 15,
+      "status": "PENDING",
+      "parentBidId": "bid-5",
+      "createdAt": "2026-11-28T08:08:30.117Z"
+    },
+    {
+      "id": "bid-ae8ce485",
+      "loadId": "load-5",
+      "transporterId": "user-transporter-1",
+      "transporterName": "Mahadev Roadways & Fleet",
+      "transporterRating": 4.8,
+      "proposedByRole": "CONSIGNOR",
+      "amountPaise": 11200000,
+      "advancePercent": 15,
+      "status": "PENDING",
+      "note": "Direct GPS proximity quotation (0.9 km from Surat, 15% escrow advance)",
+      "createdAt": "2026-11-28T08:08:58.989Z"
     }
   ],
   "bookings": [
@@ -3028,6 +3081,20 @@
   ],
   "auditLogs": [
     {
+      "id": "aud-06943346",
+      "actorId": "user-consignor-1",
+      "actorName": "Arjun Deshmukh",
+      "action": "CONSIGNOR_TRUCK_QUOTATION_SENT",
+      "entity": "Load",
+      "entityId": "load-5",
+      "meta": {
+        "vehicleId": "veh-batch-23",
+        "regNo": "MH 14 CV 1023",
+        "amountPaise": 11200000
+      },
+      "createdAt": "2026-11-28T08:08:58.989Z"
+    },
+    {
       "id": "log-988d69ae",
       "actorId": "user-admin-1",
       "actorName": "Meera Krishnan",
@@ -3200,6 +3267,50 @@
     }
   ],
   "notifications": [
+    {
+      "id": "notif-f39523c9",
+      "role": "TRANSPORTER",
+      "companyId": "comp-transporter-1",
+      "title": "Direct truck quotation for MH 14 CV 1023",
+      "body": "Bharat Steel Works Pvt. Ltd. offered ₹1,12,000 (15% advance) on Surat → Hyderabad (GW-2026-00422).",
+      "category": "BID",
+      "targetUrl": "/loads/load-5/negotiate",
+      "read": false,
+      "createdAt": "2026-11-28T08:08:58.989Z"
+    },
+    {
+      "id": "notif-b054f381",
+      "role": "TRANSPORTER",
+      "companyId": "comp-transporter-2",
+      "title": "Counteroffer on GW-2026-00419",
+      "body": "New counter of ₹1,29,000 (15% advance) on Ahmedabad → Delhi.",
+      "category": "BID",
+      "targetUrl": "/loads/load-2/negotiate",
+      "read": false,
+      "createdAt": "2026-11-28T08:08:30.117Z"
+    },
+    {
+      "id": "notif-c0fd2088",
+      "role": "TRANSPORTER",
+      "companyId": "comp-transporter-2",
+      "title": "Counteroffer on GW-2026-00419",
+      "body": "New counter of ₹1,29,000 (15% advance) on Ahmedabad → Delhi.",
+      "category": "BID",
+      "targetUrl": "/loads/load-2/negotiate",
+      "read": false,
+      "createdAt": "2026-11-28T08:08:20.083Z"
+    },
+    {
+      "id": "notif-95e09daf",
+      "role": "TRANSPORTER",
+      "companyId": "comp-transporter-2",
+      "title": "Counteroffer on GW-2026-00419",
+      "body": "New counter of ₹1,29,000 (15% advance) on Ahmedabad → Delhi.",
+      "category": "BID",
+      "targetUrl": "/loads/load-2/negotiate",
+      "read": false,
+      "createdAt": "2026-11-28T08:08:17.077Z"
+    },
     {
       "id": "notif-664bc912",
       "role": "ADMIN",
@@ -3406,7 +3517,42 @@
         "22ft Container Close"
       ],
       "browserPushEnabled": true,
-      "updatedAt": "2026-11-25T06:56:10.877Z"
+      "updatedAt": "2026-11-25T06:56:10.877Z",
+      "inAppAlertsEnabled": true,
+      "savedRoutes": [
+        {
+          "id": "sroute-seed-1",
+          "originCity": "Mumbai",
+          "destCity": "Pune",
+          "alertsEnabled": true,
+          "pushEnabled": true,
+          "includeReturnRoute": true,
+          "vehicleTypes": [],
+          "createdAt": "2026-11-26T08:06:27.032Z"
+        },
+        {
+          "id": "sroute-seed-2",
+          "originCity": "Pune",
+          "destCity": "Bengaluru",
+          "alertsEnabled": true,
+          "pushEnabled": true,
+          "includeReturnRoute": false,
+          "vehicleTypes": [
+            "32ft Closed Container"
+          ],
+          "createdAt": "2026-11-26T20:06:27.032Z"
+        },
+        {
+          "id": "sroute-seed-3",
+          "originCity": "Ahmedabad",
+          "destCity": "Delhi",
+          "alertsEnabled": true,
+          "pushEnabled": false,
+          "includeReturnRoute": true,
+          "vehicleTypes": [],
+          "createdAt": "2026-11-27T08:06:27.032Z"
+        }
+      ]
     }
   ]
 }

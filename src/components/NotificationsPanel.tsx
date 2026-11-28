@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   Bell,
+  BellRing,
   Check,
   CheckCheck,
   FileWarning,
@@ -23,6 +24,7 @@ type CategoryFilter = 'ALL' | NotificationItem['category'];
 
 const CATEGORY_OPTIONS: Array<{ id: CategoryFilter; label: string }> = [
   { id: 'ALL', label: 'All' },
+  { id: 'MATCH', label: 'Route Matches' },
   { id: 'BID', label: 'Bids' },
   { id: 'ESCROW', label: 'Escrow' },
   { id: 'TRIP', label: 'Trips' },
@@ -32,6 +34,8 @@ const CATEGORY_OPTIONS: Array<{ id: CategoryFilter; label: string }> = [
 
 export function notificationCategoryIcon(cat: NotificationItem['category']) {
   switch (cat) {
+    case 'MATCH':
+      return <BellRing className="w-4 h-4 text-[#da7912]" aria-hidden="true" />;
     case 'BID':
       return <Tag className="w-4 h-4 text-[#da7912]" aria-hidden="true" />;
     case 'ESCROW':
@@ -49,6 +53,8 @@ export function notificationCategoryIcon(cat: NotificationItem['category']) {
 
 export function notificationCategoryLabel(cat: NotificationItem['category']): string {
   switch (cat) {
+    case 'MATCH':
+      return 'Route Alert Match';
     case 'BID':
       return 'Freight Bid';
     case 'ESCROW':

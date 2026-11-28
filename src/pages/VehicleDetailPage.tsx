@@ -119,6 +119,10 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
 
   useEffect(() => {
     void fetchDetail();
+    const es = new EventSource('/api/events');
+    es.addEventListener('booking:updated', () => void fetchDetail());
+    es.addEventListener('load:engaged', () => void fetchDetail());
+    return () => es.close();
   }, [fetchDetail]);
 
   const handlePickDetailFile = async (file: File | undefined) => {
@@ -776,10 +780,32 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
                   </h3>
                 </div>
                 <StatusBadge
-                  status={vehicle.isAvailable ? 'VERIFIED' : 'NOT_STARTED'}
-                  labelOverride={vehicle.isAvailable ? 'Listed' : 'Unlisted'}
+                  status={
+                    vehicle.engagedBookingId
+                      ? 'IN_TRANSIT'
+                      : vehicle.isAvailable
+                      ? 'VERIFIED'
+                      : 'NOT_STARTED'
+                  }
+                  labelOverride={
+                    vehicle.engagedBookingId
+                      ? 'Engaged'
+                      : vehicle.isAvailable
+                      ? 'Listed'
+                      : 'Unlisted'
+                  }
                 />
               </div>
+
+              {vehicle.engagedBookingId && (
+                <div className="p-3 rounded bg-[#fff3e6] border border-[#ffb77d] text-xs text-[#b55f06]">
+                  <strong>Truck Engaged:</strong> Assigned to{' '}
+                  <span className="font-mono font-bold">{vehicle.engagedBookingCode}</span>
+                  {vehicle.engagedLoadCode ? ` (${vehicle.engagedLoadCode}` : ''}
+                  {vehicle.engagedRoute ? ` · ${vehicle.engagedRoute})` : vehicle.engagedLoadCode ? ')' : ''}
+                  . This vehicle is locked and excluded from marketplace search until POD delivery.
+                </div>
+              )}
 
               {vehicle.kyc !== 'APPROVED' && (
                 <div className="p-3 rounded bg-[#fff3e6] border border-[#ffb77d] text-xs text-[#b55f06]">
@@ -799,7 +825,7 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
                 <input
                   type="checkbox"
                   checked={isAvailable}
-                  disabled={vehicle.kyc !== 'APPROVED'}
+                  disabled={vehicle.kyc !== 'APPROVED' || Boolean(vehicle.engagedBookingId)}
                   onChange={(e) => setIsAvailable(e.target.checked)}
                   className="w-4 h-4"
                 />
@@ -860,10 +886,12 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
 
               <button
                 type="submit"
-                disabled={savingAvail}
+                disabled={savingAvail || Boolean(vehicle.engagedBookingId)}
                 className="w-full h-11 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
               >
-                {savingAvail
+                {vehicle.engagedBookingId
+                  ? 'Locked Until Trip POD Delivery'
+                  : savingAvail
                   ? 'Saving Availability...'
                   : `Save Availability (${formatINR(indicativeRateRupees * 100)})`}
               </button>

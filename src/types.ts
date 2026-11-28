@@ -189,6 +189,12 @@ export interface Vehicle {
   currentLocationLabel?: string;
   gpsUpdatedAt?: string;
   gpsRouteHistory?: GpsRouteHistoryEntry[];
+  engagedBookingId?: string;
+  engagedBookingCode?: string;
+  engagedLoadId?: string;
+  engagedLoadCode?: string;
+  engagedRoute?: string;
+  engagedAt?: string;
   createdAt: string;
   documents?: DocumentRecord[];
 }
@@ -291,6 +297,34 @@ export interface LoadRecommendedTruck {
   contactsLocked?: boolean;
 }
 
+export interface RecommendedLoadFleetMatch {
+  matched: boolean;
+  regNo?: string;
+  category?: string;
+  bodyFamily?: string;
+  capacityMt?: number;
+  utilizationPct?: number;
+  summary: string;
+}
+
+export interface RecommendedLoadRouteMatch {
+  matched: boolean;
+  source: 'SAVED_ROUTE' | 'PRIMARY_CORRIDOR' | 'GPS_HISTORY' | 'PAST_TRIPS' | 'PREF_CITY' | 'NONE';
+  routeLabel?: string;
+  isReturnCorridor?: boolean;
+  summary: string;
+}
+
+export interface RecommendedLoadLocationMatch {
+  matched: boolean;
+  vehicleRegNo?: string;
+  currentLocationLabel?: string;
+  availableCity?: string;
+  distanceKm?: number;
+  gpsUpdatedAt?: string;
+  summary: string;
+}
+
 export interface RecommendedLoad {
   load: Load;
   matchScore: number;
@@ -300,6 +334,11 @@ export interface RecommendedLoad {
   predictedPrimaryRoute?: string;
   recommendedBodySummary?: string;
   recommendedTrucks?: LoadRecommendedTruck[];
+  payloadUtilizationPct?: number;
+  signalCount?: number;
+  fleetMatch?: RecommendedLoadFleetMatch;
+  routePreferenceMatch?: RecommendedLoadRouteMatch;
+  locationMatch?: RecommendedLoadLocationMatch;
 }
 
 export interface TransporterLoadSearchItem {
@@ -309,6 +348,7 @@ export interface TransporterLoadSearchItem {
   matchReasons: string[];
   recommendedBodySummary: string;
   recommendedTrucks: LoadRecommendedTruck[];
+  payloadUtilizationPct?: number;
 }
 
 export interface TransporterLoadSearchResponse {
@@ -316,6 +356,10 @@ export interface TransporterLoadSearchResponse {
   destCity: string;
   vehicleType: string;
   material: string;
+  netWeightMt?: number;
+  functionality?: string;
+  truckLength?: string;
+  overweightExcludedCount?: number;
   exactRouteCount: number;
   totalCount: number;
   fallbackUsed: boolean;
@@ -388,6 +432,7 @@ export interface Load {
   advancePercent?: number;
   tripId?: string;
   myLatestBid?: Bid;
+  competingOfferCount?: number;
   recommendedBodySummary?: string;
   recommendedTrucks?: LoadRecommendedTruck[];
 }
@@ -396,15 +441,36 @@ export interface Bid {
   id: string;
   loadId: string;
   transporterId: string;
+  transporterCompanyId?: string;
   transporterName: string;
   transporterRating: number;
   transporterReviewCount?: number;
   proposedByRole: 'CONSIGNOR' | 'TRANSPORTER';
   amountPaise: number;
   advancePercent?: number;
+  proposedVehicleId?: string;
+  proposedVehicleRegNo?: string;
+  termsChecklist?: string[];
   status: BidStatus;
   parentBidId?: string;
   note?: string;
+  createdAt: string;
+}
+
+export interface NegotiationMessage {
+  id: string;
+  loadId: string;
+  transporterCompanyId: string;
+  transporterName: string;
+  senderId: string;
+  senderName: string;
+  senderRole: Role;
+  kind: 'CHAT' | 'OFFER_EVENT' | 'SYSTEM';
+  text: string;
+  amountPaise?: number;
+  advancePercent?: number;
+  termsChecklist?: string[];
+  vehicleRegNo?: string;
   createdAt: string;
 }
 
@@ -500,6 +566,62 @@ export interface Trip {
   booking?: Booking;
   load?: Load;
   vehicle?: Vehicle;
+}
+
+export type SegmentEtaStatus = 'COMPLETED' | 'ACTIVE' | 'UPCOMING';
+export type SegmentCongestionLevel = 'LOW' | 'MODERATE' | 'HEAVY' | 'UNKNOWN';
+
+export interface ClientLiveEtaPayload {
+  distanceKm: number;
+  durationMillis: number;
+  staticDurationMillis?: number;
+  trafficDelayMinutes?: number;
+  trafficAware: boolean;
+}
+
+export interface TripRouteSegmentEta {
+  segmentIndex: number;
+  label: string;
+  fromLabel: string;
+  toLabel: string;
+  distanceKm: number;
+  status: SegmentEtaStatus;
+  historicalAvgMinutes: number;
+  historicalSpeedKmph: number;
+  googleTrafficMinutes: number | null;
+  googleBaselineMinutes: number | null;
+  trafficDelayMinutes: number | null;
+  aiPredictedMinutes: number;
+  sampleTripsCount: number;
+  congestionLevel: SegmentCongestionLevel;
+  notes?: string;
+}
+
+export interface TripAiEtaPrediction {
+  tripId: string;
+  loadCode: string;
+  originCity: string;
+  destCity: string;
+  generatedAt: string;
+  model: string;
+  predictedTotalRemainingMinutes: number;
+  predictedRemainingLabel: string;
+  predictedArrivalIso: string;
+  predictedArrivalIst: string;
+  confidencePercent: number;
+  confidenceLabel: 'HIGH' | 'MEDIUM' | 'LOW';
+  historicalBaselineRemainingMinutes: number;
+  googleTrafficRemainingMinutes: number | null;
+  googleStaticRemainingMinutes: number | null;
+  trafficDelayMinutes: number;
+  netVarianceVsTrafficMinutes: number | null;
+  remainingDistanceKm: number;
+  trafficSource: 'GOOGLE_ROUTES_SERVER' | 'GOOGLE_ROUTES_CLIENT' | 'TELEMETRY_ONLY';
+  historicalSamplesCount: number;
+  aiSummary: string;
+  riskFactors: string[];
+  recommendations: string[];
+  segments: TripRouteSegmentEta[];
 }
 
 export interface TripInvoiceData {
@@ -655,6 +777,19 @@ export interface Review {
   createdAt: string;
 }
 
+export interface SavedFrequentRoute {
+  id: string;
+  originCity: string;
+  destCity: string;
+  label?: string;
+  alertsEnabled: boolean;
+  pushEnabled: boolean;
+  includeReturnRoute?: boolean;
+  vehicleTypes?: string[];
+  minWeightMt?: number;
+  createdAt: string;
+}
+
 export interface RoutePreference {
   companyId: string;
   primaryOriginCity?: string;
@@ -663,6 +798,8 @@ export interface RoutePreference {
   destCities: string[];
   vehicleTypes: string[];
   browserPushEnabled: boolean;
+  inAppAlertsEnabled?: boolean;
+  savedRoutes?: SavedFrequentRoute[];
   updatedAt: string;
 }
 
@@ -679,6 +816,9 @@ export interface RegionHeatCell {
   activeTransporters: number;
   activeTrucks: number;
   readyTrucks: number;
+  idleTrucks: number;
+  engagedTrucks: number;
+  searchIntentCount: number;
   avgBudgetPaise: number;
   loadToTruckRatio: number;
   demandIntensity: number;
@@ -690,14 +830,39 @@ export interface RegionHeatCell {
 export interface CityHeatCell {
   city: string;
   regionId: 'WEST' | 'SOUTH' | 'NORTH' | 'EAST' | 'CENTRAL';
+  lat: number;
+  lng: number;
   availableLoads: number;
   totalLoads: number;
   availableTonnageMt: number;
   activeTransporters: number;
   activeTrucks: number;
   readyTrucks: number;
+  idleTrucks: number;
+  engagedTrucks: number;
+  searchIntentCount: number;
+  searchIntentTonnageMt: number;
+  demandIntensity: number;
+  supplyIntensity: number;
+  loadToTruckRatio: number;
   avgBudgetPaise: number;
   signal: HeatSignal;
+  topRequestedDests: string[];
+  positioningAdvice: string;
+}
+
+export interface IdleFleetPositioningTip {
+  id: string;
+  regNo: string;
+  category: string;
+  capacityMt: number;
+  currentCity: string;
+  preferredDest?: string;
+  currentLat?: number;
+  currentLng?: number;
+  recommendedHub: string;
+  recommendedReason: string;
+  estimatedRatePaise?: number;
 }
 
 export interface MarketHeatMapData {
@@ -707,9 +872,13 @@ export interface MarketHeatMapData {
     availableTonnageMt: number;
     activeTransporters: number;
     activeTrucks: number;
+    idleTrucks: number;
+    engagedTrucks: number;
+    searchIntentCount: number;
   };
   regions: RegionHeatCell[];
   cities: CityHeatCell[];
+  transporterIdleFleet?: IdleFleetPositioningTip[];
 }
 
 export function formatINR(paise: number): string {

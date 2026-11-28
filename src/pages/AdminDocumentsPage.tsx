@@ -65,6 +65,15 @@ export function AdminDocumentsPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
+  const scrollToDocsPanel = () => {
+    requestAnimationFrame(() => {
+      document.getElementById('admin-documents-filter')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    });
+  };
+
   const [data, setData] = useState<AdminDocumentsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -293,6 +302,7 @@ export function AdminDocumentsPage() {
               setStatusFilter('PENDING_GROUP');
               setEntityFilter('ALL');
               setPage(1);
+              scrollToDocsPanel();
             }}
           />
           <StatCard
@@ -306,6 +316,7 @@ export function AdminDocumentsPage() {
               setStatusFilter('PENDING_GROUP');
               setEntityFilter('DRIVER');
               setPage(1);
+              scrollToDocsPanel();
             }}
           />
           <StatCard
@@ -318,6 +329,7 @@ export function AdminDocumentsPage() {
               setStatusFilter('PENDING_GROUP');
               setEntityFilter('VEHICLE');
               setPage(1);
+              scrollToDocsPanel();
             }}
           />
           <StatCard
@@ -331,13 +343,17 @@ export function AdminDocumentsPage() {
               setStatusFilter('APPROVED');
               setEntityFilter('ALL');
               setPage(1);
+              scrollToDocsPanel();
             }}
           />
         </div>
       )}
 
       {/* Filter & Search Bar */}
-      <section className="bg-white border border-[#e0e3e6] rounded-lg p-4 mb-5 space-y-3">
+      <section
+        id="admin-documents-filter"
+        className="scroll-mt-20 bg-white border border-[#e0e3e6] rounded-lg p-4 mb-5 space-y-3"
+      >
         <div className="flex flex-wrap items-center justify-between gap-3">
           {/* Status Filter Tabs */}
           <div className="flex flex-wrap items-center gap-1 p-1 bg-[#eceef1] rounded-lg">

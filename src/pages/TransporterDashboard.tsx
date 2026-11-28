@@ -3,6 +3,7 @@ import { ArrowRight, Download, IdCard, Plus, Search, Truck } from 'lucide-react'
 import { DashboardShell } from '../components/AppShell';
 import { BottomSheetModal } from '../components/BottomSheetModal';
 import { DocumentExpiryAlertsBanner } from '../components/DocumentExpiryAlertsBanner';
+import { PlaceBidModal } from '../components/FreightBidPanel';
 import { MarketHeatMapCard } from '../components/MarketHeatMapCard';
 import { NotificationsPanel } from '../components/NotificationsPanel';
 import { PaginationBar } from '../components/PaginationBar';
@@ -53,6 +54,7 @@ export function TransporterDashboard() {
   const [addVehicleOpen, setAddVehicleOpen] = useState(false);
   const [fleetModalOpen, setFleetModalOpen] = useState(false);
   const [balanceModalOpen, setBalanceModalOpen] = useState(false);
+  const [bidLoad, setBidLoad] = useState<Load | null>(null);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
@@ -104,6 +106,16 @@ export function TransporterDashboard() {
   useEffect(() => {
     void loadAll();
     void loadHeatMap();
+    const es = new EventSource('/api/events');
+    const refreshDash = () => {
+      void loadAll();
+      void loadHeatMap();
+    };
+    es.addEventListener('load:new', refreshDash);
+    es.addEventListener('load:engaged', refreshDash);
+    es.addEventListener('booking:updated', refreshDash);
+    es.addEventListener('bid:new', () => void loadAll());
+    return () => es.close();
   }, [loadAll, loadHeatMap]);
 
   const activeTrips = useMemo(() => trips.filter((t) => !t.deliveredAt), [trips]);
@@ -223,6 +235,7 @@ export function TransporterDashboard() {
       <TransporterLoadFinder
         defaultOrigin={routePref?.primaryOriginCity || routePref?.originCities?.[0] || ''}
         defaultDest={routePref?.primaryDestCity || routePref?.destCities?.[0] || ''}
+        onBidLoad={(l) => setBidLoad(l)}
       />
 
       {loading ? (
@@ -583,7 +596,7 @@ export function TransporterDashboard() {
                     </div>
 
                     <div className="text-[11px] text-[#3e608b]">
-                      {rec.matchReasons.slice(0, 2).join(' · ')}
+                      {rec.matchReasons.slice(0, 3).join(' · ')}
                     </div>
                   </div>
 
@@ -591,12 +604,21 @@ export function TransporterDashboard() {
                     <span className="font-display text-lg font-bold text-[#001633] tabular-nums">
                       {formatINR(rec.load.budgetPaise)}
                     </span>
-                    <Link
-                      to={`/loads/${rec.load.id}/negotiate`}
-                      className="px-3.5 py-2 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold whitespace-nowrap shrink-0"
-                    >
-                      {t('common.placeBid')}
-                    </Link>
+                    <div className="flex items-center gap-2">
+                      <Link
+                        to={`/loads/${rec.load.id}/negotiate`}
+                        className="px-3 py-2 rounded-lg border border-[#c4c6cf] bg-white hover:bg-[#f2f4f7] text-[#001633] text-xs font-semibold whitespace-nowrap shrink-0"
+                      >
+                        Live Room
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() => setBidLoad(rec.load)}
+                        className="px-3.5 py-2 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        {rec.load.myLatestBid ? 'Update Bid' : t('common.placeBid')}
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -788,6 +810,17 @@ export function TransporterDashboard() {
           </div>
         )}
       </BottomSheetModal>
+
+      <PlaceBidModal
+        load={bidLoad}
+        open={Boolean(bidLoad)}
+        onClose={() => setBidLoad(null)}
+        fleetVehicles={vehicles}
+        onSubmitted={() => {
+          void loadAll();
+          void loadHeatMap();
+        }}
+      />
     </DashboardShell>
   );
 }

@@ -476,7 +476,7 @@ function createSeedState(): DatabaseState {
         driverId: 'drv-3',
         driverName: 'Prakash Gowda',
         driverPhone: '+919845055442',
-        isAvailable: true,
+        isAvailable: false,
         availableCity: 'Bengaluru',
         preferredDest: 'Pune',
         availableFrom: daysFromNow(2),
@@ -485,6 +485,12 @@ function createSeedState(): DatabaseState {
         currentLng: 77.5418,
         currentLocationLabel: 'Yeshwanthpur Truck Yard, Bengaluru (6.2 km from hub)',
         gpsUpdatedAt: hoursAgo(2),
+        engagedBookingId: 'bk-2',
+        engagedBookingCode: 'BK-2026-0188',
+        engagedLoadId: 'load-4',
+        engagedLoadCode: 'GW-2026-00421',
+        engagedRoute: 'Pune → Bengaluru',
+        engagedAt: hoursAgo(28),
         createdAt: hoursAgo(120),
       },
       {
@@ -848,10 +854,15 @@ function createSeedState(): DatabaseState {
         id: 'bid-1',
         loadId: 'load-1',
         transporterId: 'user-transporter-1',
+        transporterCompanyId: 'comp-transporter-1',
         transporterName: 'Mahadev Roadways & Fleet',
         transporterRating: 4.8,
         proposedByRole: 'TRANSPORTER',
         amountPaise: 5200000,
+        advancePercent: 15,
+        proposedVehicleId: 'veh-1',
+        proposedVehicleRegNo: 'MH 12 PQ 2101',
+        termsChecklist: ['Tarpaulin & Lashing Included', 'Toll & Weighbridge Inclusive'],
         status: 'COUNTERED',
         note: 'Includes heavy-duty tarpaulin and 4 cradle blocks at Taloja.',
         createdAt: hoursAgo(8),
@@ -860,10 +871,12 @@ function createSeedState(): DatabaseState {
         id: 'bid-2',
         loadId: 'load-1',
         transporterId: 'user-transporter-1',
+        transporterCompanyId: 'comp-transporter-1',
         transporterName: 'Mahadev Roadways & Fleet',
         transporterRating: 4.8,
         proposedByRole: 'CONSIGNOR',
         amountPaise: 4850000,
+        advancePercent: 15,
         status: 'COUNTERED',
         parentBidId: 'bid-1',
         note: 'Can close immediately at ₹48,500 for morning 8 AM placement.',
@@ -873,10 +886,15 @@ function createSeedState(): DatabaseState {
         id: 'bid-3',
         loadId: 'load-1',
         transporterId: 'user-transporter-1',
+        transporterCompanyId: 'comp-transporter-1',
         transporterName: 'Mahadev Roadways & Fleet',
         transporterRating: 4.8,
         proposedByRole: 'TRANSPORTER',
         amountPaise: 4950000,
+        advancePercent: 15,
+        proposedVehicleId: 'veh-1',
+        proposedVehicleRegNo: 'MH 12 PQ 2101',
+        termsChecklist: ['Tarpaulin & Lashing Included', 'Toll & Weighbridge Inclusive', '24-Hr Free Detention at Gate'],
         status: 'PENDING',
         parentBidId: 'bid-2',
         note: 'Final offer ₹49,500 including toll & Khalapur weighbridge slip.',
@@ -886,10 +904,15 @@ function createSeedState(): DatabaseState {
         id: 'bid-4',
         loadId: 'load-2',
         transporterId: 'user-transporter-1',
+        transporterCompanyId: 'comp-transporter-1',
         transporterName: 'Mahadev Roadways & Fleet',
         transporterRating: 4.8,
         proposedByRole: 'TRANSPORTER',
         amountPaise: 12600000,
+        advancePercent: 15,
+        proposedVehicleId: 'veh-2',
+        proposedVehicleRegNo: 'MH 43 BP 7721',
+        termsChecklist: ['Watertight Seal / Lock', 'GPS Live Tracking Mandatory'],
         status: 'PENDING',
         note: 'Container unit available at Sanand GIDC tomorrow morning.',
         createdAt: hoursAgo(4),
@@ -898,10 +921,13 @@ function createSeedState(): DatabaseState {
         id: 'bid-5',
         loadId: 'load-2',
         transporterId: 'user-transporter-2',
+        transporterCompanyId: 'comp-transporter-2',
         transporterName: 'Vardhman Heavy Logistics',
         transporterRating: 4.6,
         proposedByRole: 'TRANSPORTER',
         amountPaise: 12900000,
+        advancePercent: 20,
+        termsChecklist: ['Express Transit SLA Guarantee'],
         status: 'PENDING',
         note: 'Express 48-hr transit guarantee via NH-48.',
         createdAt: hoursAgo(3),
@@ -1405,12 +1431,103 @@ function createSeedState(): DatabaseState {
     routePreferences: [
       {
         companyId: 'comp-transporter-1',
+        primaryOriginCity: 'Mumbai',
+        primaryDestCity: 'Pune',
         originCities: ['Mumbai', 'Pune', 'Ahmedabad', 'Chennai'],
         destCities: ['Pune', 'Delhi', 'Bengaluru', 'Mumbai'],
         vehicleTypes: ['32ft Multi-Axle Open', '32ft Closed Container', '22ft Container Close'],
         browserPushEnabled: true,
+        inAppAlertsEnabled: true,
+        savedRoutes: [
+          {
+            id: 'sroute-seed-1',
+            originCity: 'Mumbai',
+            destCity: 'Pune',
+            alertsEnabled: true,
+            pushEnabled: true,
+            includeReturnRoute: true,
+            vehicleTypes: [],
+            createdAt: hoursAgo(48),
+          },
+          {
+            id: 'sroute-seed-2',
+            originCity: 'Pune',
+            destCity: 'Bengaluru',
+            alertsEnabled: true,
+            pushEnabled: true,
+            includeReturnRoute: false,
+            vehicleTypes: ['32ft Closed Container'],
+            createdAt: hoursAgo(36),
+          },
+          {
+            id: 'sroute-seed-3',
+            originCity: 'Ahmedabad',
+            destCity: 'Delhi',
+            alertsEnabled: true,
+            pushEnabled: false,
+            includeReturnRoute: true,
+            vehicleTypes: [],
+            createdAt: hoursAgo(24),
+          },
+        ],
         updatedAt: hoursAgo(24),
       },
+    ],
+    negotiationMessages: [
+      {
+        id: 'nmsg-seed-1',
+        loadId: 'load-1',
+        transporterCompanyId: 'comp-transporter-1',
+        transporterName: 'Mahadev Roadways & Fleet',
+        senderId: 'user-transporter-1',
+        senderName: 'Vikram Singh Rathore',
+        senderRole: 'TRANSPORTER',
+        kind: 'CHAT',
+        text: 'Truck MH 12 PQ 2101 is empty near Kalamboli Yard — can report at Taloja Gate 2 by 07:30 AM with 4 coil cradles.',
+        vehicleRegNo: 'MH 12 PQ 2101',
+        createdAt: hoursAgo(7),
+      },
+      {
+        id: 'nmsg-seed-2',
+        loadId: 'load-1',
+        transporterCompanyId: 'comp-transporter-1',
+        transporterName: 'Mahadev Roadways & Fleet',
+        senderId: 'user-consignor-1',
+        senderName: 'Arjun Deshmukh',
+        senderRole: 'CONSIGNOR',
+        kind: 'CHAT',
+        text: 'Confirmed cradle requirement. Please ensure Khalapur weighbridge slip is uploaded with POD.',
+        createdAt: hoursAgo(4),
+      },
+      {
+        id: 'nmsg-seed-3',
+        loadId: 'load-2',
+        transporterCompanyId: 'comp-transporter-1',
+        transporterName: 'Mahadev Roadways & Fleet',
+        senderId: 'user-transporter-1',
+        senderName: 'Vikram Singh Rathore',
+        senderRole: 'TRANSPORTER',
+        kind: 'CHAT',
+        text: 'Watertight 32ft Closed Container ready at Sanand GIDC. Can lock escrow at 15% advance.',
+        vehicleRegNo: 'MH 43 BP 7721',
+        createdAt: hoursAgo(3),
+      },
+    ],
+    searchIntents: [
+      { id: 'si-1', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Mumbai', destCity: 'Pune', vehicleType: '32ft Multi-Axle Open', minCapacityMt: 22, createdAt: hoursAgo(2) },
+      { id: 'si-2', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Mumbai', destCity: 'Delhi', vehicleType: '32ft Closed Container', minCapacityMt: 18, createdAt: hoursAgo(4) },
+      { id: 'si-3', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Mumbai', destCity: 'Bengaluru', vehicleType: '32ft Multi-Axle Open', minCapacityMt: 25, createdAt: hoursAgo(6) },
+      { id: 'si-4', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Pune', destCity: 'Chennai', vehicleType: '32ft Closed Container', minCapacityMt: 18, createdAt: hoursAgo(3) },
+      { id: 'si-5', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Ahmedabad', destCity: 'Delhi', vehicleType: '32ft Closed Container', minCapacityMt: 18, createdAt: hoursAgo(1) },
+      { id: 'si-6', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Ahmedabad', destCity: 'Mumbai', vehicleType: '20ft Taurus Open', minCapacityMt: 16, createdAt: hoursAgo(5) },
+      { id: 'si-7', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Surat', destCity: 'Hyderabad', vehicleType: '32ft Closed Container', minCapacityMt: 15, createdAt: hoursAgo(2) },
+      { id: 'si-8', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Chennai', destCity: 'Bengaluru', vehicleType: '22ft Container Close', minCapacityMt: 14, createdAt: hoursAgo(7) },
+      { id: 'si-9', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Bengaluru', destCity: 'Hyderabad', vehicleType: '32ft Closed Container', minCapacityMt: 18, createdAt: hoursAgo(4) },
+      { id: 'si-10', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Delhi', destCity: 'Jaipur', vehicleType: '19ft Eicher Open', minCapacityMt: 9, createdAt: hoursAgo(3) },
+      { id: 'si-11', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Jamshedpur', destCity: 'Kolkata', vehicleType: '32ft Multi-Axle Open', minCapacityMt: 24, createdAt: hoursAgo(5) },
+      { id: 'si-12', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Nagpur', destCity: 'Mumbai', vehicleType: '32ft Multi-Axle Open', minCapacityMt: 25, createdAt: hoursAgo(8) },
+      { id: 'si-13', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Indore', destCity: 'Ahmedabad', vehicleType: '32ft Closed Container', minCapacityMt: 18, createdAt: hoursAgo(6) },
+      { id: 'si-14', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Durgapur', destCity: 'Kolkata', vehicleType: '32ft Multi-Axle Open', minCapacityMt: 25, createdAt: hoursAgo(9) },
     ],
   };
 }
@@ -1453,6 +1570,35 @@ class Store {
         if (!Array.isArray(parsed.routePreferences)) {
           parsed.routePreferences = seed.routePreferences;
           changed = true;
+        } else {
+          parsed.routePreferences = parsed.routePreferences.map((rp) => {
+            if (!Array.isArray(rp.savedRoutes)) {
+              changed = true;
+              const seedMatch = seed.routePreferences.find((s) => s.companyId === rp.companyId);
+              const fallbackRoutes =
+                seedMatch?.savedRoutes ??
+                (rp.primaryOriginCity && rp.primaryDestCity
+                  ? [
+                      {
+                        id: `sroute-${rp.companyId}-1`,
+                        originCity: rp.primaryOriginCity,
+                        destCity: rp.primaryDestCity,
+                        alertsEnabled: true,
+                        pushEnabled: Boolean(rp.browserPushEnabled),
+                        includeReturnRoute: true,
+                        vehicleTypes: rp.vehicleTypes || [],
+                        createdAt: rp.updatedAt || new Date().toISOString(),
+                      },
+                    ]
+                  : []);
+              return {
+                ...rp,
+                inAppAlertsEnabled: rp.inAppAlertsEnabled ?? true,
+                savedRoutes: fallbackRoutes,
+              };
+            }
+            return rp;
+          });
         }
         if (Array.isArray(parsed.vehicles)) {
           const seedVehMap = new Map(seed.vehicles.map((v) => [v.id, v]));
@@ -1565,7 +1711,58 @@ class Store {
           });
         }
 
+        if (!Array.isArray(parsed.negotiationMessages)) {
+          parsed.negotiationMessages = seed.negotiationMessages;
+          changed = true;
+        }
+        if (!Array.isArray(parsed.searchIntents)) {
+          parsed.searchIntents = seed.searchIntents;
+          changed = true;
+        }
+        if (Array.isArray(parsed.bids)) {
+          const usrCompMap = new Map(
+            (parsed.users ?? seed.users).map((u) => [u.id, u.companyId])
+          );
+          parsed.bids = parsed.bids.map((b) => {
+            const compId = b.transporterCompanyId ?? usrCompMap.get(b.transporterId);
+            if (compId && compId !== b.transporterCompanyId) {
+              changed = true;
+              return { ...b, transporterCompanyId: compId };
+            }
+            return b;
+          });
+        }
+
         const hydrated = { ...seed, ...parsed } as DatabaseState;
+
+        // Sync vehicle engagement for any vehicle assigned to an active paid booking
+        const activePaidBookings = hydrated.bookings.filter((bk) => {
+          if (!bk.advancePaid || !bk.vehicleId) return false;
+          const ld = hydrated.loads.find((l) => l.id === bk.loadId);
+          const tr = hydrated.trips.find((t) => t.bookingId === bk.id);
+          if (ld && (ld.status === 'DELIVERED' || ld.status === 'CANCELLED')) return false;
+          if (tr?.deliveredAt) return false;
+          return true;
+        });
+        const engagedByVeh = new Map(activePaidBookings.map((bk) => [bk.vehicleId!, bk]));
+        for (const v of hydrated.vehicles) {
+          const bk = engagedByVeh.get(v.id);
+          if (bk) {
+            const ld = hydrated.loads.find((l) => l.id === bk.loadId);
+            const routeStr = ld ? `${ld.originCity} → ${ld.destCity}` : v.engagedRoute;
+            if (v.isAvailable !== false || v.engagedBookingId !== bk.id) {
+              v.isAvailable = false;
+              v.engagedBookingId = bk.id;
+              v.engagedBookingCode = bk.code;
+              v.engagedLoadId = bk.loadId;
+              v.engagedLoadCode = ld?.code;
+              v.engagedRoute = routeStr;
+              v.engagedAt = v.engagedAt ?? bk.createdAt;
+              changed = true;
+            }
+          }
+        }
+
         if (changed) {
           this.persist(hydrated);
         }

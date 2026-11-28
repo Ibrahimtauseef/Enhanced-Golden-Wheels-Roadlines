@@ -34,6 +34,8 @@ import { IndiaCorridorMap } from './IndiaCorridorMap';
 export interface LiveEtaSummary {
   distanceKm: number;
   durationMillis: number;
+  staticDurationMillis?: number;
+  trafficDelayMinutes?: number;
   durationFormatted: string;
   arrivalTimeFormatted: string;
   trafficAware: boolean;
@@ -484,7 +486,7 @@ function CorridorMapCanvas({
       destination: activeDest,
       travelMode: 'DRIVING' as google.maps.TravelMode,
       routingPreference: 'TRAFFIC_AWARE',
-      fields: ['path', 'distanceMeters', 'durationMillis', 'viewport'],
+      fields: ['path', 'distanceMeters', 'durationMillis', 'staticDurationMillis', 'viewport'],
       internalUsageAttributionIds: [MAPS_ATTRIBUTION_ID],
     };
 
@@ -507,9 +509,20 @@ function CorridorMapCanvas({
         plannedPolylinesRef.current = polylines;
 
         if (primaryRoute.distanceMeters != null && primaryRoute.durationMillis != null) {
+          const staticMs =
+            typeof primaryRoute.staticDurationMillis === 'number' &&
+            Number.isFinite(primaryRoute.staticDurationMillis)
+              ? primaryRoute.staticDurationMillis
+              : undefined;
+          const delayMins =
+            staticMs != null
+              ? Math.round((primaryRoute.durationMillis - staticMs) / 60000)
+              : undefined;
           const summary: LiveEtaSummary = {
             distanceKm: Math.max(1, Math.round(primaryRoute.distanceMeters / 1000)),
             durationMillis: primaryRoute.durationMillis,
+            staticDurationMillis: staticMs,
+            trafficDelayMinutes: delayMins,
             durationFormatted: formatDurationMs(primaryRoute.durationMillis),
             arrivalTimeFormatted: formatEtaClockIST(primaryRoute.durationMillis),
             trafficAware: true,

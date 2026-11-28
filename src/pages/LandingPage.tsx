@@ -485,31 +485,54 @@ export function LandingPage() {
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#e0e3e6]">
-                  <span className="text-xs text-[#44474e]">
-                    Ready to dispatch this {weightMtInput || 22} MT factory load?
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const qs = new URLSearchParams({
-                        origin: rateData.origin,
-                        dest: rateData.dest,
-                        weightMt: String(rateData.weightMt),
-                        material: material.trim() || 'Industrial Cargo',
-                        budgetRupees: String(Math.round(rateData.midPaise / 100)),
-                      });
-                      goToProtectedAction(
-                        'CONSIGNOR',
-                        `/consignor/post-load?${qs.toString()}`,
-                        'post-load'
-                      );
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#da7912] hover:bg-[#c36b0e] text-white text-xs font-semibold transition-colors cursor-pointer"
-                  >
-                    <span>Post This Load as Consignor (Factory)</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
+                <div className="pt-3 border-t border-[#e0e3e6] space-y-2.5">
+                  <div className="text-xs text-[#44474e]">
+                    Ready to dispatch this {weightMtInput || 22} MT load or find loads on{' '}
+                    {rateData.origin} → {rateData.dest}?
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const qs = new URLSearchParams({
+                          origin: rateData.origin,
+                          dest: rateData.dest,
+                          weightMt: String(rateData.weightMt),
+                          material: material.trim() || 'Industrial Cargo',
+                          budgetRupees: String(Math.round(rateData.midPaise / 100)),
+                        });
+                        goToProtectedAction(
+                          'CONSIGNOR',
+                          `/consignor/post-load?${qs.toString()}`,
+                          'post-load'
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-[#da7912] hover:bg-[#c36b0e] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <span>Post This Load as Consignor (Factory)</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const qs = new URLSearchParams({
+                          origin: rateData.origin,
+                          dest: rateData.dest,
+                        });
+                        goToProtectedAction(
+                          'TRANSPORTER',
+                          `/transporter/loads?${qs.toString()}`,
+                          'join-transporter',
+                          true
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Truck className="w-3.5 h-3.5 text-[#ffb77d]" />
+                      <span>Join as a Transporter</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               </div>
             )}

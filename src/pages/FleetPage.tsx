@@ -45,7 +45,7 @@ export function FleetPage() {
   });
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<
-    'ALL' | 'APPROVED' | 'IN_REVIEW' | 'PENDING' | 'NEEDS_VAHAN' | 'LISTED'
+    'ALL' | 'APPROVED' | 'IN_REVIEW' | 'PENDING' | 'NEEDS_VAHAN' | 'LISTED' | 'ENGAGED'
   >('ALL');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(12);
@@ -70,12 +70,17 @@ export function FleetPage() {
 
   useEffect(() => {
     void fetchVehicles();
+    const es = new EventSource('/api/events');
+    es.addEventListener('booking:updated', () => void fetchVehicles());
+    es.addEventListener('load:engaged', () => void fetchVehicles());
+    return () => es.close();
   }, [fetchVehicles]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return vehicles.filter((v) => {
       if (filter === 'LISTED' && !v.isAvailable) return false;
+      if (filter === 'ENGAGED' && !v.engagedBookingId) return false;
       if (
         filter === 'NEEDS_VAHAN' &&
         v.vahanStatus === 'MATCHED' &&
@@ -86,6 +91,7 @@ export function FleetPage() {
       if (
         filter !== 'ALL' &&
         filter !== 'LISTED' &&
+        filter !== 'ENGAGED' &&
         filter !== 'NEEDS_VAHAN' &&
         v.kyc !== filter
       ) {
@@ -167,6 +173,10 @@ export function FleetPage() {
             {
               id: 'LISTED',
               label: `Listed Available (${vehicles.filter((v) => v.isAvailable).length})`,
+            },
+            {
+              id: 'ENGAGED',
+              label: `Engaged (${vehicles.filter((v) => Boolean(v.engagedBookingId)).length})`,
             },
           ].map((item) => (
             <button
@@ -276,14 +286,25 @@ export function FleetPage() {
                       </div>
                     )}
 
-                    {v.isAvailable && (
-                      <div className="pt-1 flex items-center gap-1.5 text-xs font-medium text-[#218653] tabular-nums">
-                        <MapPin className="w-3.5 h-3.5 shrink-0" />
+                    {v.engagedBookingId ? (
+                      <div className="pt-1 flex items-center gap-1.5 text-xs font-semibold text-[#b55f06] tabular-nums">
+                        <Lock className="w-3.5 h-3.5 shrink-0" />
                         <span className="truncate">
-                          Listed: {v.availableCity} → {v.preferredDest || 'Any Corridor'}
-                          {v.indicativeRatePaise ? ` · ${formatINR(v.indicativeRatePaise)}` : ''}
+                          ENGAGED · {v.engagedBookingCode || 'Active'}
+                          {v.engagedLoadCode ? ` · ${v.engagedLoadCode}` : ''}
+                          {v.engagedRoute ? ` (${v.engagedRoute})` : ''} · Hidden from search
                         </span>
                       </div>
+                    ) : (
+                      v.isAvailable && (
+                        <div className="pt-1 flex items-center gap-1.5 text-xs font-medium text-[#218653] tabular-nums">
+                          <MapPin className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">
+                            Listed: {v.availableCity} → {v.preferredDest || 'Any Corridor'}
+                            {v.indicativeRatePaise ? ` · ${formatINR(v.indicativeRatePaise)}` : ''}
+                          </span>
+                        </div>
+                      )
                     )}
                   </div>
 

@@ -8,6 +8,7 @@ import {
   type MarketHeatMapData,
   type RegionHeatCell,
 } from '../types';
+import { LiveLoadHeatmapOverlay } from './LiveLoadHeatmapOverlay';
 import { SkeletonBlock } from './Skeleton';
 
 interface MarketHeatMapCardProps {
@@ -43,7 +44,7 @@ function getHeatCellClasses(signal: HeatSignal, selected: boolean) {
 export function MarketHeatMapCard({ data, loading, error, onRefresh }: MarketHeatMapCardProps) {
   const { lang, t } = useI18n();
   const [selectedRegion, setSelectedRegion] = useState<RegionHeatCell['id'] | 'ALL'>('ALL');
-  const [viewMode, setViewMode] = useState<'zones' | 'cities'>('zones');
+  const [viewMode, setViewMode] = useState<'map' | 'zones' | 'cities'>('map');
   const [citySearch, setCitySearch] = useState('');
 
   const signalLabel = (signal: HeatSignal) => {
@@ -86,6 +87,17 @@ export function MarketHeatMapCard({ data, loading, error, onRefresh }: MarketHea
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <div className="flex items-center gap-1 p-1 bg-[#eceef1] rounded-lg">
+            <button
+              type="button"
+              onClick={() => setViewMode('map')}
+              className={`px-3 py-1.5 rounded text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                viewMode === 'map'
+                  ? 'bg-white text-[#001633] shadow-sm'
+                  : 'text-[#44474e] hover:text-[#001633]'
+              }`}
+            >
+              {lang === 'hi' ? 'लाइव हीटमैप' : 'Live Heat Map'}
+            </button>
             <button
               type="button"
               onClick={() => setViewMode('zones')}
@@ -133,13 +145,13 @@ export function MarketHeatMapCard({ data, loading, error, onRefresh }: MarketHea
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              <strong className="text-[#001633] font-mono">{data.totals.activeTransporters}</strong>{' '}
-              {t('heatmap.activeTransporters')}
+              <strong className="text-[#001633] font-mono">{data.totals.searchIntentCount}</strong>{' '}
+              Consignor Searches
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              <strong className="text-[#001633] font-mono">{data.totals.activeTrucks}</strong>{' '}
-              {t('heatmap.readyTrucks')}
+              <strong className="text-[#001633] font-mono">{data.totals.idleTrucks}</strong> Idle /{' '}
+              <strong className="text-[#001633] font-mono">{data.totals.engagedTrucks}</strong> Engaged Trucks
             </span>
           </div>
 
@@ -198,6 +210,11 @@ export function MarketHeatMapCard({ data, loading, error, onRefresh }: MarketHea
         </div>
       ) : (
         <div>
+          {/* Interactive Map Overlay */}
+          {viewMode === 'map' && (
+            <LiveLoadHeatmapOverlay data={data} selectedRegion={selectedRegion} />
+          )}
+
           {/* 5-Region Visual Heat Grid */}
           {viewMode === 'zones' && (
             <div className="p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
@@ -346,16 +363,15 @@ export function MarketHeatMapCard({ data, loading, error, onRefresh }: MarketHea
                       <th className="py-2.5 px-5">Origin Hub</th>
                       <th className="py-2.5 px-3">Region</th>
                       <th className="py-2.5 px-3 text-right">{t('heatmap.availableLoads')}</th>
-                      <th className="py-2.5 px-3 text-right">Tonnage</th>
-                      <th className="py-2.5 px-3 text-right">{t('heatmap.activeTransporters')}</th>
-                      <th className="py-2.5 px-3 text-right">{t('heatmap.readyTrucks')}</th>
+                      <th className="py-2.5 px-3 text-right">Search Intent</th>
+                      <th className="py-2.5 px-3 text-right">Idle / Engaged</th>
                       <th className="py-2.5 px-3 text-right">Avg Load Budget</th>
                       <th className="py-2.5 px-3">Routing Signal</th>
                       <th className="py-2.5 px-5 text-right">Action</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#e0e3e6]">
-                    {(viewMode === 'zones' ? visibleCities.slice(0, 6) : visibleCities).map((row) => {
+                    {(viewMode === 'cities' ? visibleCities : visibleCities.slice(0, 6)).map((row) => {
                       const signalCls =
                         row.signal === 'HIGH_DEMAND'
                           ? 'text-[#b55f06]'
@@ -371,16 +387,13 @@ export function MarketHeatMapCard({ data, loading, error, onRefresh }: MarketHea
                             {row.regionId}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono font-bold text-[#001633] tabular-nums">
-                            {row.availableLoads}
+                            {row.availableLoads} ({row.availableTonnageMt} MT)
                           </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-[#44474e] tabular-nums">
-                            {row.availableTonnageMt} MT
+                          <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#b55f06] tabular-nums">
+                            {row.searchIntentCount}
                           </td>
-                          <td className="py-2.5 px-3 text-right font-mono font-semibold text-[#001633] tabular-nums">
-                            {row.activeTransporters}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-[#44474e] tabular-nums">
-                            {row.activeTrucks}
+                          <td className="py-2.5 px-3 text-right font-mono text-[#001633] tabular-nums">
+                            {row.idleTrucks} / {row.engagedTrucks}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono text-[#001633] tabular-nums">
                             {row.avgBudgetPaise > 0 ? formatINR(row.avgBudgetPaise) : '—'}

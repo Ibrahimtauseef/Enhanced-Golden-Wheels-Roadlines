@@ -211,6 +211,13 @@ export function FindTrucksPage() {
     return () => clearTimeout(timer);
   }, [loadTrucks]);
 
+  useEffect(() => {
+    const es = new EventSource('/api/events');
+    es.addEventListener('booking:updated', () => void loadTrucks());
+    es.addEventListener('load:engaged', () => void loadTrucks());
+    return () => es.close();
+  }, [loadTrucks]);
+
   const detectBrowserGps = () => {
     if (!navigator.geolocation) {
       pushToast('Browser geolocation unavailable; using selected origin hub.', 'info');

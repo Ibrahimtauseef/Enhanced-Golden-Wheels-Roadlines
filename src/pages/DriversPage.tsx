@@ -47,6 +47,15 @@ export function DriversPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
+  const scrollToDriversRoster = () => {
+    requestAnimationFrame(() => {
+      document.getElementById('drivers-roster-panel')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    });
+  };
+
   // Add Driver Modal
   const [addOpen, setAddOpen] = useState(false);
   const [name, setName] = useState('');
@@ -151,7 +160,13 @@ export function DriversPage() {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return drivers.filter((d) => {
-      if (statusFilter !== 'ALL' && d.status !== statusFilter) return false;
+      if (statusFilter === 'EXPIRING') {
+        if (!(d.status === 'EXPIRED' || daysUntil(d.dlValidUntil) <= 30)) return false;
+      } else if (statusFilter === 'RATED') {
+        if (!((d.reviewCount ?? 0) > 0)) return false;
+      } else if (statusFilter !== 'ALL' && d.status !== statusFilter) {
+        return false;
+      }
       if (!q) return true;
       return (
         d.name.toLowerCase().includes(q) ||
@@ -197,6 +212,7 @@ export function DriversPage() {
             onClick={() => {
               setStatusFilter('ALL');
               setPage(1);
+              scrollToDriversRoster();
             }}
           />
           <StatCard
@@ -205,20 +221,23 @@ export function DriversPage() {
             subtext={`${drivers.length - metrics.verifiedCount} pending or expired`}
             tone="green"
             active={statusFilter === 'VERIFIED'}
-            actionLabel="Filter"
+            actionLabel={statusFilter === 'VERIFIED' ? 'Viewing' : 'Filter'}
             onClick={() => {
-              setStatusFilter((prev) => (prev === 'VERIFIED' ? 'ALL' : 'VERIFIED'));
+              setStatusFilter('VERIFIED');
               setPage(1);
+              scrollToDriversRoster();
             }}
           />
           <StatCard
             label="Avg Driver Rating"
             value={metrics.avgRating === '—' ? 'New' : `${metrics.avgRating} ★`}
             subtext={`${metrics.totalReviews} consignor trip review(s)`}
-            actionLabel="Verified"
+            active={statusFilter === 'RATED'}
+            actionLabel={metrics.totalReviews > 0 ? 'View Rated' : 'Verified'}
             onClick={() => {
-              setStatusFilter('VERIFIED');
+              setStatusFilter(metrics.totalReviews > 0 ? 'RATED' : 'VERIFIED');
               setPage(1);
+              scrollToDriversRoster();
             }}
           />
           <StatCard
@@ -226,11 +245,12 @@ export function DriversPage() {
             value={metrics.expiringCount}
             subtext="Expired or within 30 days"
             tone={metrics.expiringCount > 0 ? 'amber' : 'default'}
-            active={statusFilter === 'EXPIRED'}
+            active={statusFilter === 'EXPIRING'}
             actionLabel="View Expired"
             onClick={() => {
-              setStatusFilter((prev) => (prev === 'EXPIRED' ? 'ALL' : 'EXPIRED'));
+              setStatusFilter('EXPIRING');
               setPage(1);
+              scrollToDriversRoster();
             }}
           />
         </div>
@@ -250,37 +270,79 @@ export function DriversPage() {
         </div>
       </div>
 
-      {/* Filters */}
-      <div className="bg-white border border-[#e0e3e6] rounded-lg p-4 mb-6 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
-        <div className="relative flex-1 max-w-md">
-          <Search className="w-4 h-4 text-[#74777f] absolute left-3 top-3.5" aria-hidden="true" />
-          <input
-            type="text"
-            value={search}
+      {/* Filters & Roster Anchor */}
+      <div
+        id="drivers-roster-panel"
+        className="scroll-mt-20 bg-white border border-[#e0e3e6] rounded-lg p-4 mb-6 space-y-3"
+      >
+        <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
+          <div className="relative flex-1 max-w-md">
+            <Search className="w-4 h-4 text-[#74777f] absolute left-3 top-3.5" aria-hidden="true" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
+              placeholder="Search driver name, masked DL, or mobile..."
+              className="w-full h-11 pl-9 pr-3 rounded border border-[#c4c6cf] text-sm"
+            />
+          </div>
+
+          <select
+            value={statusFilter}
             onChange={(e) => {
-              setSearch(e.target.value);
+              setStatusFilter(e.target.value);
               setPage(1);
             }}
-            placeholder="Search driver name, masked DL, or mobile..."
-            className="w-full h-11 pl-9 pr-3 rounded border border-[#c4c6cf] text-sm"
-          />
+            className="h-11 px-3 rounded border border-[#c4c6cf] text-sm bg-white"
+          >
+            <option value="ALL">All DL Statuses ({drivers.length})</option>
+            <option value="VERIFIED">Sarathi Verified ({metrics.verifiedCount})</option>
+            <option value="EXPIRING">DL Renewal / Expired ({metrics.expiringCount})</option>
+            <option value="RATED">Rated Drivers ({metrics.totalReviews > 0 ? drivers.filter((d) => (d.reviewCount ?? 0) > 0).length : 0})</option>
+            <option value="CONSENT_REQUIRED">Consent Needed</option>
+            <option value="MANUAL_REVIEW">Manual Review</option>
+            <option value="EXPIRED">Expired Only</option>
+            <option value="MISMATCH">Name Mismatch</option>
+          </select>
         </div>
 
-        <select
-          value={statusFilter}
-          onChange={(e) => {
-            setStatusFilter(e.target.value);
-            setPage(1);
-          }}
-          className="h-11 px-3 rounded border border-[#c4c6cf] text-sm bg-white"
-        >
-          <option value="ALL">All DL Statuses ({drivers.length})</option>
-          <option value="VERIFIED">Verified Only</option>
-          <option value="CONSENT_REQUIRED">Consent Needed</option>
-          <option value="MANUAL_REVIEW">Manual Review</option>
-          <option value="EXPIRED">Expired</option>
-          <option value="MISMATCH">Name Mismatch</option>
-        </select>
+        {(statusFilter !== 'ALL' || search.trim()) && (
+          <div className="pt-2.5 border-t border-[#e0e3e6] flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-[#44474e] tabular-nums">
+              Showing <strong className="text-[#001633]">{filtered.length}</strong> of{' '}
+              {drivers.length} driver(s)
+              {statusFilter !== 'ALL' && (
+                <span>
+                  {' '}
+                  · Filter:{' '}
+                  <strong className="text-[#001633]">
+                    {statusFilter === 'VERIFIED'
+                      ? 'Sarathi Verified'
+                      : statusFilter === 'EXPIRING'
+                      ? 'DL Renewal Alerts / Expired'
+                      : statusFilter === 'RATED'
+                      ? 'Rated Drivers'
+                      : statusFilter}
+                  </strong>
+                </span>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setStatusFilter('ALL');
+                setSearch('');
+                setPage(1);
+              }}
+              className="font-semibold text-[#3e608b] hover:text-[#001633] hover:underline cursor-pointer"
+            >
+              Show All Drivers ({drivers.length})
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Drivers Table */}
@@ -289,9 +351,22 @@ export function DriversPage() {
       ) : (
       <div className="bg-white border border-[#e0e3e6] rounded-lg overflow-hidden">
         {filtered.length === 0 ? (
-          <div className="p-10 text-center space-y-2">
+          <div className="p-10 text-center space-y-3">
             <IdCard className="w-8 h-8 text-[#74777f] mx-auto" />
-            <div className="text-sm font-bold text-[#001633]">No drivers match your search</div>
+            <div className="text-sm font-bold text-[#001633]">No drivers match this filter</div>
+            {(statusFilter !== 'ALL' || search.trim()) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusFilter('ALL');
+                  setSearch('');
+                  setPage(1);
+                }}
+                className="px-4 h-9 rounded-lg border border-[#c4c6cf] text-xs font-semibold text-[#001633] hover:bg-[#f2f4f7] cursor-pointer"
+              >
+                Show All Fleet Drivers
+              </button>
+            )}
           </div>
         ) : (
           <>

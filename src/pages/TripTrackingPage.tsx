@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -25,6 +25,7 @@ import { RatingStars, StarRatingInput } from '../components/RatingStars';
 import { SplitDetailSkeleton } from '../components/Skeleton';
 import { StatusBadge } from '../components/StatusBadge';
 import { useToast } from '../components/ToastContext';
+import { TripAiEtaCard } from '../components/TripAiEtaCard';
 import { TripInvoiceModal } from '../components/TripInvoiceModal';
 import { TripProgressBar } from '../components/TripProgressBar';
 import { UnlockedContactsCard } from '../components/UnlockedContactsCard';
@@ -42,7 +43,9 @@ import {
   type Load,
   type Review,
   type Trip,
+  type TripAiEtaPrediction,
   type TripInvoiceData,
+  type TripRouteSegmentEta,
   type Vehicle,
 } from '../types';
 
@@ -75,6 +78,13 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
   const [disputeDesc, setDisputeDesc] = useState('');
   const [submittingDispute, setSubmittingDispute] = useState(false);
   const [liveEta, setLiveEta] = useState<LiveEtaSummary | null>(null);
+  const [aiPrediction, setAiPrediction] = useState<TripAiEtaPrediction | null>(null);
+  const [loadingAiEta, setLoadingAiEta] = useState(false);
+  const [aiEtaError, setAiEtaError] = useState<string | null>(null);
+  const [telemetrySegments, setTelemetrySegments] = useState<TripRouteSegmentEta[]>([]);
+  const [historicalBaselineMinutes, setHistoricalBaselineMinutes] = useState<number | null>(null);
+  const [historicalSamplesCount, setHistoricalSamplesCount] = useState(0);
+  const lastAiTriggerKeyRef = useRef<string>('');
   const [qrOpen, setQrOpen] = useState(false);
   const [invoice, setInvoice] = useState<TripInvoiceData | null>(null);
   const [invoiceModalOpen, setInvoiceModalOpen] = useState(false);
@@ -85,6 +95,54 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
   const [myComment, setMyComment] = useState('');
   const [myTags, setMyTags] = useState<string[]>(['On-Time Delivery', 'Clean POD']);
   const [submittingReview, setSubmittingReview] = useState(false);
+
+  const fetchEtaTelemetry = useCallback(async () => {
+    try {
+      const data = await api<{
+        segments: TripRouteSegmentEta[];
+        historicalBaselineRemainingMinutes: number;
+        historicalSamplesCount: number;
+      }>(`/trips/${tripId}/eta-telemetry`);
+      setTelemetrySegments(data.segments ?? []);
+      setHistoricalBaselineMinutes(data.historicalBaselineRemainingMinutes ?? null);
+      setHistoricalSamplesCount(data.historicalSamplesCount ?? 0);
+    } catch {
+      // Non-fatal: segment baseline will also come from AI ETA response
+    }
+  }, [tripId]);
+
+  const fetchAiEta = useCallback(
+    async (clientEtaOverride?: LiveEtaSummary | null) => {
+      setLoadingAiEta(true);
+      setAiEtaError(null);
+      const effectiveEta = clientEtaOverride !== undefined ? clientEtaOverride : liveEta;
+      try {
+        const res = await api<TripAiEtaPrediction>(`/trips/${tripId}/ai-eta`, {
+          method: 'POST',
+          body: JSON.stringify({
+            clientLiveEta: effectiveEta
+              ? {
+                  distanceKm: effectiveEta.distanceKm,
+                  durationMillis: effectiveEta.durationMillis,
+                  staticDurationMillis: effectiveEta.staticDurationMillis,
+                  trafficDelayMinutes: effectiveEta.trafficDelayMinutes,
+                  trafficAware: effectiveEta.trafficAware,
+                }
+              : null,
+          }),
+        });
+        setAiPrediction(res);
+        setTelemetrySegments(res.segments ?? []);
+        setHistoricalBaselineMinutes(res.historicalBaselineRemainingMinutes);
+        setHistoricalSamplesCount(res.historicalSamplesCount);
+      } catch (err) {
+        setAiEtaError((err as Error).message || 'Could not compute AI ETA prediction.');
+      } finally {
+        setLoadingAiEta(false);
+      }
+    },
+    [tripId, liveEta]
+  );
 
   const fetchTrip = useCallback(async () => {
     try {
@@ -122,21 +180,38 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
         }
       } else {
         setInvoice(null);
+        void fetchEtaTelemetry();
       }
     } catch (err) {
       pushToast((err as Error).message, 'error');
     } finally {
       setLoading(false);
     }
-  }, [tripId, pushToast]);
+  }, [tripId, pushToast, fetchEtaTelemetry]);
 
   useEffect(() => {
+    lastAiTriggerKeyRef.current = '';
+    setAiPrediction(null);
+    setAiEtaError(null);
     void fetchTrip();
     const es = new EventSource('/api/events');
     es.addEventListener('trip:ping', () => void fetchTrip());
     es.addEventListener('booking:updated', () => void fetchTrip());
     return () => es.close();
   }, [fetchTrip]);
+
+  // Automatically trigger AI ETA prediction on active trips (and refresh if new GPS pings or traffic summary arrives)
+  useEffect(() => {
+    if (!trip || !load || trip.deliveredAt || load.status === 'DELIVERED') return;
+    const pingCount = trip.pings.length;
+    const etaKey = `${trip.id}:${pingCount}:${liveEta ? Math.round(liveEta.durationMillis / 60000) : 'none'}`;
+    if (lastAiTriggerKeyRef.current === etaKey) return;
+    const timer = window.setTimeout(() => {
+      lastAiTriggerKeyRef.current = etaKey;
+      void fetchAiEta(liveEta);
+    }, liveEta ? 150 : 650);
+    return () => window.clearTimeout(timer);
+  }, [trip, load, liveEta, fetchAiEta]);
 
   const simulatePing = async () => {
     if (!trip) return;
@@ -237,7 +312,9 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
       subtitle={
         load && trip
           ? `${load.originCity} → ${load.destCity} · ETA: ${
-              liveEta && !trip.deliveredAt
+              aiPrediction && !trip.deliveredAt
+                ? `${aiPrediction.predictedRemainingLabel} (${aiPrediction.predictedArrivalIst})`
+                : liveEta && !trip.deliveredAt
                 ? `${liveEta.durationFormatted} (${liveEta.arrivalTimeFormatted} IST)`
                 : trip.etaText
             }`
@@ -287,7 +364,7 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#c4c6cf] bg-white hover:bg-[#f2f4f7] text-[#001633] text-xs font-semibold cursor-pointer whitespace-nowrap"
               >
                 <Printer className="w-3.5 h-3.5" />
-                <span>{t('common.printA4', 'Print A4 Summary')}</span>
+                <span>Print Bill of Lading</span>
               </button>
             </>
           )}
@@ -317,103 +394,420 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
       {loading ? (
         <SplitDetailSkeleton mapHeight />
       ) : trip && load && booking ? (
-        <div className="print-sheet space-y-6">
-          {/* Mobile Driver Scan Inspection View Banner */}
-          {isMobileView && (
-            <div className="no-print bg-[#001633] text-white rounded-xl p-4 space-y-2.5 shadow-md">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#ffb77d]">
-                  <Smartphone className="w-4 h-4" />
-                  Driver Mobile Trip Console
-                </span>
-                <StatusBadge status={load.status} />
-              </div>
-              <div className="font-display text-lg font-bold">
-                {load.code}: {load.originCity} → {load.destCity}
-              </div>
-              <div className="grid grid-cols-2 gap-2 text-xs text-[#d5e3ff] bg-[#102b4e] rounded-lg p-3">
-                <div>
-                  <div className="text-[10px] uppercase text-[#afc7f3]">Vehicle & Driver</div>
-                  <div className="font-mono font-bold text-white">
-                    {vehicle?.regNo} · {booking.driverName}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[10px] uppercase text-[#afc7f3]">Unloading Gate</div>
-                  <div className="font-semibold text-white">{load.destAddress}</div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Print-Only Physical A4 Consignment & Trip Summary Header */}
-          <div className="print-only pb-3 border-b-2 border-[#001633] space-y-3">
-            <div className="flex items-start justify-between gap-4">
+        <div className="space-y-6">
+          {/* Print-Only A4 Bill of Lading / Consignment Note (Lorry Receipt) */}
+          <article
+            aria-label="Printable Bill of Lading Documentation"
+            className="print-only space-y-3.5 text-[#191c1e]"
+          >
+            {/* BoL Masthead */}
+            <div className="pb-3 border-b-2 border-[#001633] flex items-start justify-between gap-4 print-avoid-break">
               <div className="space-y-1">
                 <BrandMark />
                 <div className="text-[10px] font-bold uppercase tracking-[0.12em] text-[#3e608b]">
-                  A4 Physical Trip Summary & Consignment Waybill
+                  Bill of Lading · Consignment Note &amp; Lorry Receipt (Non-Negotiable)
                 </div>
                 <h2 className="font-display text-lg font-extrabold text-[#001633]">
                   {load.code} · {load.originCity} → {load.destCity}
                 </h2>
               </div>
-              <div className="text-right text-xs text-[#44474e] tabular-nums space-y-1">
-                <div className="font-mono font-bold text-[#001633]">Booking {booking.code}</div>
+              <div className="text-right text-[11px] text-[#44474e] tabular-nums space-y-1">
+                <div className="font-mono font-bold text-[#001633]">
+                  BoL / LR No: BOL-{booking.code}
+                </div>
+                <div className="font-mono">
+                  Booking: {booking.code} · Trip: {trip.id}
+                </div>
                 <div>
                   <span className="print-badge">{load.status}</span>
                 </div>
-                <div>Printed: {formatDateTimeIN(new Date().toISOString())}</div>
+                <div>Issued / Printed: {formatDateTimeIN(new Date().toISOString())}</div>
               </div>
             </div>
 
-            <table className="print-table">
-              <thead>
-                <tr>
-                  <th>Consignor</th>
-                  <th>Cargo & Weight</th>
-                  <th>Vehicle & Driver</th>
-                  <th>Distance / Loading</th>
-                  <th>Escrow Agreed</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>{load.consignorName}</td>
-                  <td>
-                    {load.material} · {load.weightMt} MT
-                  </td>
-                  <td>
-                    <span className="font-mono font-bold">{vehicle?.regNo || '—'}</span>
-                    <br />
-                    Driver: {booking.driverName || '—'} ({booking.driverPhone || 'Protected'})
-                    {booking.ownerPhone && (
-                      <>
-                        <br />
-                        Owner: {booking.ownerContactName || 'Fleet Owner'} ({booking.ownerPhone})
-                      </>
+            {/* Statutory & Document Control Table */}
+            <div className="print-avoid-break">
+              <table className="print-table">
+                <thead>
+                  <tr>
+                    <th>Bill of Lading No.</th>
+                    <th>E-Way Bill Number</th>
+                    <th>E-Way Bill Status</th>
+                    <th>EWB Valid Until</th>
+                    <th>Dispatch Started</th>
+                    <th>Delivery / POD</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td className="font-mono font-bold">BOL-{booking.code}</td>
+                    <td className="font-mono">{load.ewayBillNumber || 'Not Linked'}</td>
+                    <td>{load.ewayBillStatus || 'NOT_LINKED'}</td>
+                    <td className="tabular-nums">
+                      {load.ewayBillValidUntil ? formatDateIN(load.ewayBillValidUntil) : '—'}
+                    </td>
+                    <td className="tabular-nums">
+                      {trip.startedAt ? formatDateTimeIN(trip.startedAt) : formatDateIN(load.loadingAt)}
+                    </td>
+                    <td className="tabular-nums">
+                      {trip.deliveredAt
+                        ? `Delivered ${formatDateTimeIN(trip.deliveredAt)}`
+                        : `ETA: ${trip.etaText}`}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            {/* Shipper (Consignor) & Consignee (Receiver) Table */}
+            <div className="print-avoid-break">
+              <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#001633] mb-1">
+                1. Shipper (Consignor) &amp; Consignee Routing Particulars
+              </div>
+              <table className="print-table">
+                <thead>
+                  <tr>
+                    <th>Party Role</th>
+                    <th>Organization / Receiver</th>
+                    <th>City &amp; Gate Address</th>
+                    <th>Schedule &amp; Custody</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td className="font-semibold text-[#001633]">Shipper / Consignor</td>
+                    <td className="font-semibold">{load.consignorName}</td>
+                    <td>
+                      <strong>{load.originCity}</strong>
+                      <br />
+                      {load.originAddress}
+                    </td>
+                    <td className="tabular-nums">
+                      Loading: {formatDateTimeIN(load.loadingAt)}
+                      <br />
+                      Origin Gate Dispatch
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="font-semibold text-[#001633]">Consignee / Unloading</td>
+                    <td className="font-semibold">
+                      {trip.receiverName || 'Authorized Consignee Gate Desk'}
+                    </td>
+                    <td>
+                      <strong>{load.destCity}</strong>
+                      <br />
+                      {load.destAddress}
+                    </td>
+                    <td className="tabular-nums">
+                      {trip.deliveredAt
+                        ? `Delivered: ${formatDateTimeIN(trip.deliveredAt)}`
+                        : `Expected: ${trip.etaText}`}
+                      <br />
+                      POD Ref: {trip.podFileKey || 'Awaiting POD Sign-Off'}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            {/* Carrier, Vehicle & Driver Compliance Manifest */}
+            <div className="print-avoid-break">
+              <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#001633] mb-1">
+                2. Carrier, Fleet Unit &amp; Driver Verification
+              </div>
+              <table className="print-table">
+                <thead>
+                  <tr>
+                    <th>Carrier / Fleet Owner</th>
+                    <th>Vehicle Reg. No.</th>
+                    <th>Body Type &amp; Capacity</th>
+                    <th>Vahan / Chassis &amp; Permit</th>
+                    <th>Assigned Driver</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>
+                      <strong>{vehicle?.ownerName || booking.ownerContactName || 'Verified Fleet Partner'}</strong>
+                      {booking.ownerPhone && (
+                        <>
+                          <br />
+                          <span className="font-mono">{booking.ownerPhone}</span>
+                        </>
+                      )}
+                    </td>
+                    <td className="font-mono font-bold">{vehicle?.regNo || 'Pending Assignment'}</td>
+                    <td className="tabular-nums">
+                      {vehicle?.category || load.vehicleType}
+                      <br />
+                      Passing: {vehicle?.capacityMt ?? load.weightMt} MT
+                    </td>
+                    <td className="tabular-nums">
+                      Chassis: <span className="font-mono">{vehicle?.chassisMasked || 'Verified'}</span>
+                      <br />
+                      Vahan: {vehicle?.parivahanSyncStatus || vehicle?.vahanStatus || 'VERIFIED'}
+                      {vehicle?.permitUntil && (
+                        <>
+                          <br />
+                          Permit: {formatDateIN(vehicle.permitUntil)}
+                        </>
+                      )}
+                    </td>
+                    <td>
+                      <strong>{booking.driverName || 'Assigned Driver'}</strong>
+                      <br />
+                      <span className="font-mono">{booking.driverPhone || 'Protected'}</span>
+                      <br />
+                      DL Class: {vehicle?.requiredDriverClass || 'HMV'}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            {/* Cargo Manifest & Commercial Freight Terms */}
+            <div className="print-avoid-break">
+              <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#001633] mb-1">
+                3. Cargo Manifest &amp; Freight Escrow Schedule
+              </div>
+              <table className="print-table">
+                <thead>
+                  <tr>
+                    <th>Cargo / Material Description</th>
+                    <th>HSN Code</th>
+                    <th>Gross Weight</th>
+                    <th>Route Distance</th>
+                    <th>Agreed Freight</th>
+                    <th>Escrow Settlement</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td className="font-semibold">{load.material}</td>
+                    <td className="font-mono">{load.hsn || '—'}</td>
+                    <td className="tabular-nums font-semibold">{load.weightMt} MT</td>
+                    <td className="tabular-nums">{load.distanceKm} km</td>
+                    <td className="font-mono font-bold tabular-nums">
+                      {formatINR(booking.agreedPaise)}
+                    </td>
+                    <td className="tabular-nums">
+                      Adv ({getAdvancePercent(booking)}%): {formatINR(booking.advancePaise)} (
+                      {booking.advancePaid ? 'Paid' : 'Due'})
+                      <br />
+                      Bal ({100 - getAdvancePercent(booking)}%): {formatINR(booking.balancePaise)} (
+                      {booking.balanceReleased
+                        ? 'Released'
+                        : hasOpenDispute
+                        ? 'Dispute Hold'
+                        : 'Held in Escrow'}
+                      )
+                    </td>
+                  </tr>
+                  <tr>
+                    <td colSpan={6}>
+                      <strong>Handling &amp; Transit Instructions:</strong>{' '}
+                      {load.handlingNotes ||
+                        'Standard weatherproof tarpaulin cover, rope lashing, and weighbridge slip verification at unloading gate.'}
+                      {hasOpenDispute && disputes[0] && (
+                        <>
+                          {' '}
+                          · <strong className="text-[#ba1a1a]">Active Dispute Hold:</strong>{' '}
+                          {disputes[0].reason} ({disputes[0].description})
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            {/* Route Corridor Map & Transit Milestones */}
+            <div className="print-grid-2 print-avoid-break">
+              <div className="print-map-box">
+                <IndiaCorridorMap
+                  originCity={load.originCity}
+                  destCity={load.destCity}
+                  pings={trip.pings}
+                />
+              </div>
+
+              <div>
+                <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#001633] mb-1">
+                  4. Transit Milestones &amp; Handover Log
+                </div>
+                <table className="print-table">
+                  <thead>
+                    <tr>
+                      <th>Milestone</th>
+                      <th>Location</th>
+                      <th>Status / Timestamp</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {trip.milestones.map((ms) => (
+                      <tr key={`bol-ms-${ms.key}`}>
+                        <td className="font-semibold">{ms.label}</td>
+                        <td>{ms.location}</td>
+                        <td className="tabular-nums">
+                          {ms.completedAt ? formatDateTimeIN(ms.completedAt) : 'Pending'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Attached Compliance & POD Records */}
+            {(documents.length > 0 || trip.podFileKey) && (
+              <div className="print-avoid-break">
+                <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#001633] mb-1">
+                  5. Attached Compliance &amp; Proof of Delivery Records
+                </div>
+                <table className="print-table">
+                  <thead>
+                    <tr>
+                      <th>Doc Type</th>
+                      <th>Document Title</th>
+                      <th>File Reference</th>
+                      <th>Verification Status</th>
+                      <th>Recorded At</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {trip.podFileKey && (
+                      <tr>
+                        <td className="font-mono font-bold">POD</td>
+                        <td>Signed Proof of Delivery</td>
+                        <td className="font-mono">{trip.podFileKey}</td>
+                        <td>APPROVED · Receiver: {trip.receiverName || 'Verified'}</td>
+                        <td className="tabular-nums">
+                          {trip.deliveredAt ? formatDateTimeIN(trip.deliveredAt) : '—'}
+                        </td>
+                      </tr>
                     )}
-                  </td>
-                  <td>
-                    {formatDateIN(load.loadingAt)} · {load.distanceKm} km
-                  </td>
-                  <td className="font-mono font-bold">
-                    {formatINR(booking.agreedPaise)}
-                    <br />
-                    <span className="text-[10px] font-normal">
-                      Adv {getAdvancePercent(booking)}%: {booking.advancePaid ? 'Paid' : 'Due'}
-                    </span>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+                    {documents.map((doc) => (
+                      <tr key={`bol-doc-${doc.id}`}>
+                        <td className="font-mono font-bold">{doc.type}</td>
+                        <td>{doc.title}</td>
+                        <td className="font-mono">{doc.fileKey}</td>
+                        <td>{doc.status}</td>
+                        <td className="tabular-nums">{formatDateIN(doc.uploadedAt)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
 
-          <TripProgressBar trip={trip} load={load} variant="full" />
+            {/* GPS Telemetry Checkpoints */}
+            {trip.pings.length > 0 && (
+              <div className="print-avoid-break">
+                <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#001633] mb-1">
+                  GPS Corridor Telemetry Checkpoints ({trip.pings.length})
+                </div>
+                <table className="print-table">
+                  <thead>
+                    <tr>
+                      <th>Checkpoint Location</th>
+                      <th>Coordinates</th>
+                      <th>Speed</th>
+                      <th>Timestamp</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {trip.pings.map((p, i) => (
+                      <tr key={p.id || `${p.at}-${i}`}>
+                        <td className="font-medium text-[#001633]">{p.locationLabel}</td>
+                        <td className="font-mono tabular-nums text-[#44474e]">
+                          {p.lat.toFixed(4)}, {p.lng.toFixed(4)}
+                        </td>
+                        <td className="tabular-nums">{p.speedKmph} km/h</td>
+                        <td className="tabular-nums text-[#44474e]">
+                          {formatDateTimeIN(p.at)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start print-grid-2">
-            <div className="lg:col-span-7 space-y-6">
-              <div className="no-print">
+            {/* Carriage Terms & Signatory Stamp Block */}
+            <div className="pt-2 space-y-3 print-avoid-break">
+              <div className="text-[9.5px] leading-snug text-[#44474e] border border-[#c4c6cf] bg-[#f7f9fc] p-2.5">
+                <strong>Carriage Terms &amp; Statutory Declaration:</strong> Received above goods in
+                apparent good order and condition unless otherwise noted for carriage from Origin
+                Gate to Destination Unloading Gate. Carrier confirms active Vahan/Parivahan RC,
+                National Permit, Commercial Insurance, and Sarathi DL validity. Final escrow balance
+                settlement is governed by clean signed Proof of Delivery (POD) and GST E-Way Bill
+                compliance.
+              </div>
+
+              <div className="pt-2 print-grid-3 text-[11px] text-[#44474e]">
+                <div>
+                  <div className="h-10 border-b border-dashed border-[#c4c6cf]" />
+                  <div className="mt-1.5 font-semibold text-[#001633]">
+                    Consignor / Shipper Gate Sign-Off
+                  </div>
+                  <div>{load.consignorName}</div>
+                </div>
+                <div>
+                  <div className="h-10 border-b border-dashed border-[#c4c6cf]" />
+                  <div className="mt-1.5 font-semibold text-[#001633]">
+                    Driver / Carrier Receipt
+                  </div>
+                  <div>
+                    {booking.driverName || 'Assigned Driver'} · {vehicle?.regNo || 'Fleet Unit'}
+                  </div>
+                </div>
+                <div className="text-right">
+                  <div className="h-10 border-b border-dashed border-[#c4c6cf]" />
+                  <div className="mt-1.5 font-semibold text-[#001633]">
+                    Consignee POD &amp; Audit Stamp
+                  </div>
+                  <div className="font-mono">
+                    BOL-{booking.code} · {trip.id}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          {/* Interactive Screen View (Hidden When Printing Bill of Lading) */}
+          <div className="no-print space-y-6">
+            {/* Mobile Driver Scan Inspection View Banner */}
+            {isMobileView && (
+              <div className="bg-[#001633] text-white rounded-xl p-4 space-y-2.5 shadow-md">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#ffb77d]">
+                    <Smartphone className="w-4 h-4" />
+                    Driver Mobile Trip Console
+                  </span>
+                  <StatusBadge status={load.status} />
+                </div>
+                <div className="font-display text-lg font-bold">
+                  {load.code}: {load.originCity} → {load.destCity}
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs text-[#d5e3ff] bg-[#102b4e] rounded-lg p-3">
+                  <div>
+                    <div className="text-[10px] uppercase text-[#afc7f3]">Vehicle & Driver</div>
+                    <div className="font-mono font-bold text-white">
+                      {vehicle?.regNo} · {booking.driverName}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] uppercase text-[#afc7f3]">Unloading Gate</div>
+                    <div className="font-semibold text-white">{load.destAddress}</div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <TripProgressBar trip={trip} load={load} variant="full" />
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <div className="lg:col-span-7 space-y-6">
                 <LiveTripGoogleMap
                   load={load}
                   trip={trip}
@@ -421,14 +815,19 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
                   booking={booking}
                   onEtaChange={setLiveEta}
                 />
-              </div>
-              <div className="print-only print-map-box">
-                <IndiaCorridorMap
-                  originCity={load.originCity}
-                  destCity={load.destCity}
-                  pings={trip.pings}
+
+                <TripAiEtaCard
+                  trip={trip}
+                  load={load}
+                  liveEta={liveEta}
+                  aiPrediction={aiPrediction}
+                  telemetrySegments={telemetrySegments}
+                  historicalBaselineMinutes={historicalBaselineMinutes}
+                  historicalSamplesCount={historicalSamplesCount}
+                  loadingAi={loadingAiEta}
+                  aiError={aiEtaError}
+                  onRefreshAi={() => void fetchAiEta()}
                 />
-              </div>
 
               {hasOpenDispute && (
                 <div className="bg-[#ffdad6]/50 border border-[#ba1a1a] rounded-lg p-4 flex items-start gap-3 print-avoid-break">
@@ -577,38 +976,7 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
                 )}
               </div>
 
-              {/* Print-Only GPS Checkpoint Telemetry Log */}
-              {trip.pings.length > 0 && (
-                <div className="print-only bg-white border border-[#c4c6cf] rounded-lg p-3 print-avoid-break">
-                  <h2 className="font-display text-sm font-bold text-[#001633] mb-2">
-                    GPS Corridor Telemetry Checkpoints ({trip.pings.length})
-                  </h2>
-                  <table className="print-table">
-                    <thead>
-                      <tr>
-                        <th>Checkpoint</th>
-                        <th>Coordinates</th>
-                        <th>Speed</th>
-                        <th>Timestamp</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {trip.pings.map((p, i) => (
-                        <tr key={p.id || `${p.at}-${i}`}>
-                          <td className="font-medium text-[#001633]">{p.locationLabel}</td>
-                          <td className="font-mono tabular-nums text-[#44474e]">
-                            {p.lat.toFixed(3)}, {p.lng.toFixed(3)}
-                          </td>
-                          <td className="tabular-nums">{p.speedKmph} km/h</td>
-                          <td className="tabular-nums text-[#44474e]">
-                            {formatDateTimeIN(p.at)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+
 
               {/* Transporter & Driver Rating & Review Section */}
               <div className="bg-white border border-[#e0e3e6] rounded-lg p-5 space-y-4 print-avoid-break">
@@ -784,6 +1152,8 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
                       <span>
                         {trip.deliveredAt
                           ? 'Delivered'
+                          : aiPrediction
+                          ? `${aiPrediction.predictedRemainingLabel} · ${aiPrediction.predictedArrivalIst}`
                           : liveEta
                           ? `${liveEta.durationFormatted} · ${liveEta.arrivalTimeFormatted}`
                           : trip.etaText}
@@ -860,28 +1230,8 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
               </div>
             </aside>
           </div>
-
-          {/* Print-Only Physical Signatory Footer */}
-          <div className="print-only pt-5 border-t border-[#c4c6cf] print-grid-3 text-xs text-[#44474e] print-avoid-break">
-            <div>
-              <div className="h-10 border-b border-dashed border-[#c4c6cf]" />
-              <div className="mt-1.5 font-semibold text-[#001633]">Consignor Gate / Store Sign-Off</div>
-              <div>{load.consignorName}</div>
-            </div>
-            <div>
-              <div className="h-10 border-b border-dashed border-[#c4c6cf]" />
-              <div className="mt-1.5 font-semibold text-[#001633]">Driver / Carrier Acknowledgement</div>
-              <div>
-                {booking.driverName || 'Assigned Driver'} · {vehicle?.regNo || 'Fleet Unit'}
-              </div>
-            </div>
-            <div className="text-right">
-              <div className="h-10 border-b border-dashed border-[#c4c6cf]" />
-              <div className="mt-1.5 font-semibold text-[#001633]">Golden Wheels Digital Audit Ref</div>
-              <div className="font-mono">{trip.id} · {booking.code}</div>
-            </div>
-          </div>
         </div>
+      </div>
       ) : (
         <div className="p-10 bg-white border border-[#e0e3e6] rounded-lg text-sm text-[#44474e]">
           Trip telemetry record not found.
