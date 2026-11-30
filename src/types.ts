@@ -9,7 +9,7 @@ export type LoadStatus =
   | 'DELIVERED'
   | 'CANCELLED'
   | 'DISPUTED';
-export type BidStatus = 'PENDING' | 'COUNTERED' | 'ACCEPTED' | 'REJECTED' | 'WITHDRAWN';
+export type BidStatus = 'PENDING' | 'COUNTERED' | 'ACCEPTED' | 'REJECTED' | 'WITHDRAWN' | 'EXPIRED';
 export type EwayBillStatus = 'NOT_LINKED' | 'PENDING_VALIDATION' | 'VALIDATED' | 'INVALID' | 'EXPIRED';
 export type EscrowType = 'DEPOSIT' | 'FEE' | 'RELEASE' | 'REFUND';
 export type DocType =
@@ -37,6 +37,12 @@ export type DriverVerificationStatus =
   | 'UNAVAILABLE'
   | 'REJECTED';
 export type VehicleClassCode = 'LMV' | 'MGV' | 'HMV' | 'TRANS' | 'TRAILER';
+export type VehicleOperationalStatus =
+  | 'AVAILABLE'
+  | 'UNLOADING'
+  | 'UNDER_REPAIR'
+  | 'MAINTENANCE'
+  | 'IN_TRANSIT';
 
 export interface User {
   id: string;
@@ -180,6 +186,8 @@ export interface Vehicle {
   driverName?: string;
   driverPhone?: string;
   isAvailable?: boolean;
+  operationalStatus?: VehicleOperationalStatus;
+  operationalStatusNote?: string;
   availableCity?: string;
   preferredDest?: string;
   availableFrom?: string;
@@ -195,6 +203,9 @@ export interface Vehicle {
   engagedLoadCode?: string;
   engagedRoute?: string;
   engagedAt?: string;
+  heldBidId?: string;
+  heldLoadCode?: string;
+  heldUntil?: string;
   createdAt: string;
   documents?: DocumentRecord[];
 }
@@ -240,6 +251,10 @@ export interface TruckDirectoryItem {
   usualRoutes?: string[];
   matchReason: string;
   contactsLocked?: boolean;
+  operationalStatus?: VehicleOperationalStatus;
+  operationalStatusNote?: string;
+  wheelsLabel?: string;
+  bodyTypeLabel?: string;
 }
 
 export interface ParivahanVehicleVerifyResult {
@@ -281,6 +296,7 @@ export interface LoadRecommendedTruck {
   isOwnFleet: boolean;
   availableCity: string;
   preferredDest: string;
+  currentLocationLabel?: string;
   distanceFromSourceKm?: number;
   routeMatched: boolean;
   routeMatchType: 'EXACT_ROUTE' | 'RETURN_ROUTE' | 'GPS_ENDPOINT' | 'ORIGIN_ONLY';
@@ -291,10 +307,88 @@ export interface LoadRecommendedTruck {
   fitScore: number;
   fitReasons: string[];
   kyc: KycStatus;
+  indicativeRatePaise?: number;
+  ownerRating?: number;
   ownerPhone?: string;
   driverName?: string;
   driverPhone?: string;
   contactsLocked?: boolean;
+  existingBidId?: string;
+  existingBidAmountPaise?: number;
+  existingBidStatus?: BidStatus;
+  existingProposedByRole?: 'CONSIGNOR' | 'TRANSPORTER';
+  existingBidExpiresAt?: string;
+  existingAdvancePercent?: number;
+  existingFreeLoadingHours?: number;
+  existingDetentionRatePerDayPaise?: number;
+  existingTermsChecklist?: string[];
+  operationalStatus?: VehicleOperationalStatus;
+  operationalStatusNote?: string;
+  wheelsLabel?: string;
+  bodyTypeLabel?: string;
+  existingPartnerBidId?: string;
+  existingPartnerBidAmountPaise?: number;
+  existingPartnerBidStatus?: BidStatus;
+  existingPartnerProposedByRole?: 'REQUESTER' | 'OWNER';
+}
+
+export interface PartnerTruckBid {
+  id: string;
+  vehicleId: string;
+  vehicleRegNo: string;
+  vehicleCategory: string;
+  vehicleCapacityMt: number;
+  loadId?: string;
+  loadCode?: string;
+  originCity: string;
+  destCity: string;
+  requesterUserId: string;
+  requesterCompanyId: string;
+  requesterName: string;
+  ownerCompanyId: string;
+  ownerName: string;
+  proposedByCompanyId: string;
+  proposedByRole: 'REQUESTER' | 'OWNER';
+  amountPaise: number;
+  advancePercent: number;
+  freeLoadingHours: number;
+  detentionRatePerDayPaise: number;
+  validityHours: number;
+  expiresAt: string;
+  termsChecklist?: string[];
+  note?: string;
+  status: 'PENDING' | 'COUNTERED' | 'ACCEPTED' | 'REJECTED' | 'EXPIRED';
+  parentBidId?: string;
+  createdAt: string;
+}
+
+export interface PartnerTruckBidMessage {
+  id: string;
+  threadKey: string;
+  vehicleId: string;
+  loadId?: string;
+  requesterCompanyId: string;
+  ownerCompanyId: string;
+  senderId: string;
+  senderName: string;
+  senderCompanyId: string;
+  kind: 'CHAT' | 'OFFER_EVENT';
+  text: string;
+  amountPaise?: number;
+  advancePercent?: number;
+  freeLoadingHours?: number;
+  detentionRatePerDayPaise?: number;
+  termsChecklist?: string[];
+  createdAt: string;
+}
+
+export interface UnassignedLoadMatchItem {
+  load: Load;
+  fairnessGuardrail: FairnessGuardrail;
+  bidCount: number;
+  pendingBidCount: number;
+  latestPendingBid?: Bid;
+  matchedTrucks: LoadRecommendedTruck[];
 }
 
 export interface RecommendedLoadFleetMatch {
@@ -359,11 +453,19 @@ export interface TransporterLoadSearchResponse {
   netWeightMt?: number;
   functionality?: string;
   truckLength?: string;
+  wheels?: string;
   overweightExcludedCount?: number;
   exactRouteCount: number;
   totalCount: number;
   fallbackUsed: boolean;
   items: TransporterLoadSearchItem[];
+  matchedTrucksSummary?: {
+    ownFleet: LoadRecommendedTruck[];
+    partnerFleet: LoadRecommendedTruck[];
+    excludedUnavailableCount: number;
+    unloadingCount: number;
+    underRepairCount: number;
+  };
 }
 
 export interface HistoricalFreightPoint {
@@ -399,6 +501,47 @@ export interface MarketBenchmark {
   recentFixtures?: CorridorFixture[];
 }
 
+export type FairnessBandStatus =
+  | 'BELOW_FLOOR'
+  | 'FAIR'
+  | 'HIGH_DEMAND_PREMIUM'
+  | 'ABOVE_CEILING';
+
+export interface FairnessGuardrail {
+  distanceKm: number;
+  dieselRefInrPerLitre: number;
+  dieselAdjustmentPct: number;
+  loadToTruckRatio: number;
+  corridorDemandSignal: HeatSignal;
+  openLoadsInOrigin: number;
+  idleTrucksInOrigin: number;
+  searchIntentsInOrigin: number;
+  floorPaise: number;
+  fairLowPaise: number;
+  fairMidPaise: number;
+  fairHighPaise: number;
+  ceilingPaise: number;
+  suggestedWinWinLowPaise: number;
+  suggestedWinWinHighPaise: number;
+  suggestedBidPaise: number;
+  consignorTargetStatus: FairnessBandStatus;
+  outlierWarning?: string;
+  rationale: string;
+}
+
+export interface SmartBidSuggestion {
+  model: string;
+  recommendedRatePaise: number;
+  winWinRangeLowPaise: number;
+  winWinRangeHighPaise: number;
+  suggestedAdvancePercent: number;
+  suggestedDetentionPerDayPaise: number;
+  suggestedFreeLoadingHours: number;
+  fairnessVerdict: string;
+  negotiationTips: string[];
+  recommendedReplyText: string;
+}
+
 export interface Load {
   id: string;
   code: string;
@@ -431,10 +574,14 @@ export interface Load {
   advancePaid?: boolean;
   advancePercent?: number;
   tripId?: string;
+  vehicleId?: string;
+  vehicleRegNo?: string;
+  latestPendingBid?: Bid;
   myLatestBid?: Bid;
   competingOfferCount?: number;
   recommendedBodySummary?: string;
   recommendedTrucks?: LoadRecommendedTruck[];
+  fairnessGuardrail?: FairnessGuardrail;
 }
 
 export interface Bid {
@@ -450,7 +597,15 @@ export interface Bid {
   advancePercent?: number;
   proposedVehicleId?: string;
   proposedVehicleRegNo?: string;
+  holdVehicle?: boolean;
+  detentionRatePerDayPaise?: number;
+  freeLoadingHours?: number;
   termsChecklist?: string[];
+  validityHours?: number;
+  expiresAt?: string;
+  expiredAt?: string;
+  fairnessStatus?: FairnessBandStatus;
+  fairnessReason?: string;
   status: BidStatus;
   parentBidId?: string;
   note?: string;
@@ -469,6 +624,9 @@ export interface NegotiationMessage {
   text: string;
   amountPaise?: number;
   advancePercent?: number;
+  detentionRatePerDayPaise?: number;
+  freeLoadingHours?: number;
+  expiresAt?: string;
   termsChecklist?: string[];
   vehicleRegNo?: string;
   createdAt: string;
@@ -495,6 +653,9 @@ export interface Booking {
   ownerAcceptedAt?: string;
   ownerAcceptedBy?: string;
   ownerConditionsNote?: string;
+  detentionRatePerDayPaise?: number;
+  freeLoadingHours?: number;
+  termsChecklist?: string[];
   ownerContactName?: string;
   ownerPhone?: string;
   contactsUnlocked?: boolean;
@@ -566,6 +727,68 @@ export interface Trip {
   booking?: Booking;
   load?: Load;
   vehicle?: Vehicle;
+}
+
+export interface TripAnalyticsCorridorItem {
+  corridor: string;
+  originCity: string;
+  destCity: string;
+  tripsCount: number;
+  completedCount: number;
+  totalDistanceKm: number;
+  totalFreightPaise: number;
+  avgRatePerKmPaise: number;
+  avgTransitHours: number | null;
+}
+
+export interface TripAnalyticsRecentRow {
+  tripId: string;
+  bookingCode: string;
+  loadCode: string;
+  route: string;
+  vehicleRegNo: string;
+  distanceKm: number;
+  weightMt: number;
+  agreedPaise: number;
+  perKmPaise: number;
+  transitHours: number | null;
+  avgSpeedKmph: number | null;
+  status: 'DELIVERED' | 'IN_TRANSIT' | 'DISPUTED';
+  onTime: boolean | null;
+  startedAt?: string;
+  deliveredAt?: string;
+}
+
+export interface TripAnalyticsResponse {
+  range: '7d' | '30d' | 'all';
+  totalAllTimeTrips: number;
+  summary: {
+    totalTrips: number;
+    completedTrips: number;
+    activeTrips: number;
+    disputedTrips: number;
+    totalDistanceKm: number;
+    totalTonnageMt: number;
+    totalFreightPaise: number;
+    avgFreightPaise: number;
+    avgRatePerKmPaise: number;
+    avgRatePerMtKmPaise: number;
+    avgTransitHours: number | null;
+    avgSpeedKmph: number | null;
+    onTimeDeliveryRatePct: number | null;
+    disputeRatePct: number;
+    escrowReleasedPaise: number;
+    escrowPendingPaise: number;
+    avgRating: number | null;
+  };
+  corridors: TripAnalyticsCorridorItem[];
+  statusBreakdown: Array<{
+    key: 'DELIVERED' | 'IN_TRANSIT' | 'DISPUTED';
+    label: string;
+    count: number;
+    freightPaise: number;
+  }>;
+  recentTrips: TripAnalyticsRecentRow[];
 }
 
 export type SegmentEtaStatus = 'COMPLETED' | 'ACTIVE' | 'UPCOMING';
@@ -698,6 +921,12 @@ export interface TripInvoiceData {
     hasOpenDispute: boolean;
     escrowNetPaidPaise: number;
     amountInWords: string;
+  };
+  commercialTerms?: {
+    detentionRatePerDayPaise: number;
+    freeLoadingHours: number;
+    termsChecklist: string[];
+    ownerConditionsNote?: string;
   };
 }
 

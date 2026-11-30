@@ -25,6 +25,7 @@ import type {
   Booking,
   ClientLiveEtaPayload,
   ConsignorSearchIntent,
+  CorridorDemandSignal,
   DatabaseState,
   DocType,
   DocumentRecord,
@@ -34,21 +35,27 @@ import type {
   ExpiryAlertItem,
   ExpiryAlertsResponse,
   ExpirySeverity,
+  FairnessBandStatus,
+  FairnessGuardrail,
   GpsRouteHistoryEntry,
   Load,
   NegotiationMessage,
   NotificationItem,
+  PartnerTruckBid,
+  PartnerTruckBidMessage,
   Review,
   Role,
   RoutePreference,
   SavedFrequentRoute,
   SegmentCongestionLevel,
+  SmartBidSuggestion,
   Trip,
   TripAiEtaPrediction,
   TripMilestone,
   TripRouteSegmentEta,
   Vehicle,
   VehicleClassCode,
+  VehicleOperationalStatus,
 } from './types';
 
 const ALLOWED_UPLOAD_DOC_TYPES: DocType[] = [
@@ -650,6 +657,320 @@ function parseAdvancePercent(
     };
   }
   return { ok: true, value: n };
+}
+
+function parseValidityHours(
+  raw: unknown,
+  fallback = 4
+): { ok: true; value: number } | { ok: false; message: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, value: fallback };
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1 || n > 72) {
+    return {
+      ok: false,
+      message: 'Quote validity must be a whole number between 1 and 72 hours.',
+    };
+  }
+  return { ok: true, value: n };
+}
+
+function parseDetentionPaise(
+  raw: unknown,
+  fallback = 250000
+): { ok: true; value: number } | { ok: false; message: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, value: fallback };
+  }
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n) || n < 0 || n > 2500000) {
+    return {
+      ok: false,
+      message: 'Detention rate must be between ₹0 and ₹25,000 per day.',
+    };
+  }
+  return { ok: true, value: n };
+}
+
+function parseFreeLoadingHours(
+  raw: unknown,
+  fallback = 24
+): { ok: true; value: number } | { ok: false; message: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, value: fallback };
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 2 || n > 168) {
+    return {
+      ok: false,
+      message: 'Free loading/unloading time must be between 2 and 168 hours.',
+    };
+  }
+  return { ok: true, value: n };
+}
+
+function normalizeTermsChecklist(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((t) => String(t).trim()).filter(Boolean).slice(0, 12);
+}
+
+interface HeldVehicleInfo {
+  bidId: string;
+  loadId: string;
+  loadCode?: string;
+  heldUntil: string;
+}
+
+function getHeldVehicleMap(state: DatabaseState): Map<string, HeldVehicleInfo> {
+  const map = new Map<string, HeldVehicleInfo>();
+  const nowMs = Date.now();
+  for (const b of state.bids) {
+    if (b.status !== 'PENDING' || !b.holdVehicle || !b.proposedVehicleId) continue;
+    if (b.expiresAt && Date.parse(b.expiresAt) <= nowMs) continue;
+    const ld = state.loads.find((l) => l.id === b.loadId);
+    if (!ld || (ld.status !== 'OPEN' && ld.status !== 'NEGOTIATING')) continue;
+    map.set(b.proposedVehicleId, {
+      bidId: b.id,
+      loadId: b.loadId,
+      loadCode: ld.code,
+      heldUntil: b.expiresAt || new Date(nowMs + 4 * 3600000).toISOString(),
+    });
+  }
+  return map;
+}
+
+interface ExpiredSweepResult {
+  expiredBids: Bid[];
+  messages: NegotiationMessage[];
+  notifications: NotificationItem[];
+}
+
+function expireStaleBidsForState(state: DatabaseState): ExpiredSweepResult {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiredBids: Bid[] = [];
+  const messages: NegotiationMessage[] = [];
+  const notifications: NotificationItem[] = [];
+
+  for (const bid of state.bids) {
+    if (bid.status !== 'PENDING' || !bid.expiresAt) continue;
+    const expMs = Date.parse(bid.expiresAt);
+    if (!Number.isFinite(expMs) || expMs > nowMs) continue;
+
+    bid.status = 'EXPIRED';
+    bid.expiredAt = nowIso;
+    expiredBids.push(bid);
+
+    const load = state.loads.find((l) => l.id === bid.loadId);
+    const transporterCompId =
+      bid.transporterCompanyId ??
+      state.users.find((u) => u.id === bid.transporterId)?.companyId ??
+      '';
+    const holdNote = bid.holdVehicle && bid.proposedVehicleRegNo
+      ? ` Soft hold on ${bid.proposedVehicleRegNo} released.`
+      : '';
+
+    if (load && transporterCompId) {
+      if (!Array.isArray(state.negotiationMessages)) state.negotiationMessages = [];
+      const sysMsg: NegotiationMessage = {
+        id: `nmsg-${crypto.randomUUID().slice(0, 8)}`,
+        loadId: load.id,
+        transporterCompanyId: transporterCompId,
+        transporterName: bid.transporterName,
+        senderId: 'system',
+        senderName: 'Golden Wheels Auto-Expiry',
+        senderRole: 'ADMIN',
+        kind: 'SYSTEM',
+        text: `Quote of ₹${Math.round(bid.amountPaise / 100).toLocaleString('en-IN')} expired after ${
+          bid.validityHours ?? 4
+        }h validity window.${holdNote} Submit a fresh quote to continue negotiating.`,
+        amountPaise: bid.amountPaise,
+        advancePercent: bid.advancePercent,
+        vehicleRegNo: bid.proposedVehicleRegNo,
+        createdAt: nowIso,
+      };
+      state.negotiationMessages.push(sysMsg);
+      messages.push(sysMsg);
+    }
+
+    if (load) {
+      const targetRole = bid.proposedByRole === 'CONSIGNOR' ? 'TRANSPORTER' : 'CONSIGNOR';
+      const targetCompany = bid.proposedByRole === 'CONSIGNOR' ? transporterCompId : load.consignorId;
+      if (targetCompany) {
+        notifications.push(
+          pushNotification(state, {
+            role: targetRole,
+            companyId: targetCompany,
+            title: `Quote expired on ${load.code}`,
+            body: `Offer of ₹${Math.round(bid.amountPaise / 100).toLocaleString('en-IN')} (${load.originCity} → ${load.destCity}) expired.${holdNote}`,
+            category: 'BID',
+            targetUrl: `/loads/${load.id}/negotiate`,
+          })
+        );
+      }
+    }
+  }
+
+  return { expiredBids, messages, notifications };
+}
+
+function broadcastExpiredSweep(sweep: ExpiredSweepResult) {
+  for (const b of sweep.expiredBids) {
+    broadcastEvent('bid:expired', b);
+  }
+  for (const m of sweep.messages) {
+    broadcastEvent('negotiation:message', m);
+  }
+  for (const n of sweep.notifications) {
+    broadcastEvent('notification:new', n);
+  }
+}
+
+function sweepExpiredBidsWithEvents(): ExpiredSweepResult {
+  const snapshot = db.read();
+  const nowMs = Date.now();
+  const hasExpired = snapshot.bids.some(
+    (b) => b.status === 'PENDING' && b.expiresAt && Date.parse(b.expiresAt) <= nowMs
+  );
+  if (!hasExpired) {
+    return { expiredBids: [], messages: [], notifications: [] };
+  }
+  const sweep = db.transaction((state) => expireStaleBidsForState(state));
+  broadcastExpiredSweep(sweep);
+  return sweep;
+}
+
+function classifyOfferFairnessBand(
+  guardrail: FairnessGuardrail,
+  amountPaise: number
+): { status: FairnessBandStatus; reason: string } {
+  if (amountPaise < guardrail.floorPaise) {
+    const pct = Math.round(((guardrail.fairMidPaise - amountPaise) / Math.max(1, guardrail.fairMidPaise)) * 100);
+    return {
+      status: 'BELOW_FLOOR',
+      reason: `${pct}% below diesel & NHAI cost floor (${Math.round(guardrail.floorPaise / 100).toLocaleString('en-IN')} INR). High risk of truck drop-off or poor fulfillment.`,
+    };
+  }
+  if (amountPaise > guardrail.ceilingPaise) {
+    const pct = Math.round(((amountPaise - guardrail.fairMidPaise) / Math.max(1, guardrail.fairMidPaise)) * 100);
+    return {
+      status: 'ABOVE_CEILING',
+      reason: `${pct}% above corridor ceiling (${Math.round(guardrail.ceilingPaise / 100).toLocaleString('en-IN')} INR) even after ${guardrail.loadToTruckRatio.toFixed(1)}x demand adjustment.`,
+    };
+  }
+  if (amountPaise > guardrail.fairHighPaise) {
+    return {
+      status: 'HIGH_DEMAND_PREMIUM',
+      reason: `Within ceiling (${guardrail.corridorDemandSignal.replace(/_/g, ' ').toLowerCase()}, ${guardrail.loadToTruckRatio.toFixed(1)}x corridor demand).`,
+    };
+  }
+  return {
+    status: 'FAIR',
+    reason: `Aligned with corridor fair band (${guardrail.distanceKm} km, HSD ₹${guardrail.dieselRefInrPerLitre}/L, ${guardrail.loadToTruckRatio.toFixed(1)}x demand).`,
+  };
+}
+
+function computeFairnessGuardrail(state: DatabaseState, load: Load): FairnessGuardrail {
+  const benchmark = computeMarketBenchmark(
+    load.originCity,
+    load.destCity,
+    load.weightMt,
+    load.vehicleType
+  );
+  const dieselRefInrPerLitre = 94.2;
+  const dieselAdjustmentPct = Number((((dieselRefInrPerLitre - 92.0) / 92.0) * 100 * 0.42).toFixed(1));
+  const originLower = load.originCity.trim().toLowerCase();
+  const originCoords = resolveHubCoords(load.originCity);
+
+  const cityMatches = (candidate?: string) => {
+    if (!candidate) return false;
+    const c = candidate.trim().toLowerCase();
+    if (c === originLower || c.includes(originLower) || originLower.includes(c)) return true;
+    if (!originCoords) return false;
+    const coords = resolveHubCoords(candidate);
+    return coords ? haversineKm(originCoords[0], originCoords[1], coords[0], coords[1]) <= 60 : false;
+  };
+
+  const openLoadsInOrigin = state.loads.filter(
+    (l) => (l.status === 'OPEN' || l.status === 'NEGOTIATING') && cityMatches(l.originCity)
+  ).length;
+
+  const cutoffMs = Date.now() - 14 * 86400000;
+  const searchIntentsInOrigin = (state.searchIntents ?? []).filter(
+    (s) => Date.parse(s.createdAt) >= cutoffMs && cityMatches(s.originCity)
+  ).length;
+
+  const engagedMap = getEngagedVehicleMap(state);
+  const idleTrucksInOrigin = state.vehicles.filter(
+    (v) =>
+      v.kyc === 'APPROVED' &&
+      !engagedMap.has(v.id) &&
+      (v.isAvailable !== false) &&
+      (cityMatches(v.availableCity) || cityMatches(v.currentLocationLabel))
+  ).length;
+
+  const demandUnits = openLoadsInOrigin + searchIntentsInOrigin * 0.35;
+  const loadToTruckRatio = Number((demandUnits / Math.max(1, idleTrucksInOrigin)).toFixed(2));
+
+  let corridorDemandSignal: CorridorDemandSignal = 'BALANCED';
+  let demandMult = 1.0;
+  if (loadToTruckRatio >= 1.45) {
+    corridorDemandSignal = 'HIGH_DEMAND';
+    demandMult = Math.min(1.12, 1 + (loadToTruckRatio - 1.2) * 0.055);
+  } else if (loadToTruckRatio <= 0.75) {
+    corridorDemandSignal = 'SURPLUS_FLEET';
+    demandMult = Math.max(0.94, 1 - (0.85 - loadToTruckRatio) * 0.07);
+  }
+
+  const adjustedMidPaise = Math.round(benchmark.midPaise * demandMult * (1 + dieselAdjustmentPct / 100));
+  const floorPaise = Math.round(adjustedMidPaise * 0.86);
+  const fairLowPaise = Math.round(adjustedMidPaise * 0.93);
+  const fairMidPaise = adjustedMidPaise;
+  const fairHighPaise = Math.round(adjustedMidPaise * 1.11);
+  const ceilingPaise = Math.round(adjustedMidPaise * 1.24);
+
+  const clampedTarget = Math.max(floorPaise, Math.min(ceilingPaise, load.budgetPaise));
+  const winWinCenter = Math.round(fairMidPaise * 0.62 + clampedTarget * 0.38);
+  const suggestedWinWinLowPaise = Math.max(fairLowPaise, Math.round(winWinCenter * 0.97));
+  const suggestedWinWinHighPaise = Math.min(fairHighPaise, Math.round(winWinCenter * 1.03));
+  const suggestedBidPaise = Math.round((suggestedWinWinLowPaise + suggestedWinWinHighPaise) / 2);
+
+  const guardrailBase: FairnessGuardrail = {
+    distanceKm: benchmark.distanceKm,
+    dieselRefInrPerLitre,
+    dieselAdjustmentPct,
+    loadToTruckRatio,
+    corridorDemandSignal,
+    openLoadsInOrigin,
+    idleTrucksInOrigin,
+    searchIntentsInOrigin,
+    floorPaise,
+    fairLowPaise,
+    fairMidPaise,
+    fairHighPaise,
+    ceilingPaise,
+    suggestedWinWinLowPaise,
+    suggestedWinWinHighPaise,
+    suggestedBidPaise,
+    consignorTargetStatus: 'FAIR',
+    rationale: '',
+  };
+
+  const targetEval = classifyOfferFairnessBand(guardrailBase, load.budgetPaise);
+  guardrailBase.consignorTargetStatus = targetEval.status;
+  if (targetEval.status === 'BELOW_FLOOR' || targetEval.status === 'ABOVE_CEILING') {
+    guardrailBase.outlierWarning = targetEval.reason;
+  }
+  const signalText =
+    corridorDemandSignal === 'HIGH_DEMAND'
+      ? `tight truck supply (${loadToTruckRatio}x demand ratio in ${load.originCity})`
+      : corridorDemandSignal === 'SURPLUS_FLEET'
+      ? `surplus idle fleet (${loadToTruckRatio}x demand ratio in ${load.originCity})`
+      : `balanced corridor supply (${loadToTruckRatio}x ratio in ${load.originCity})`;
+  guardrailBase.rationale = `${benchmark.distanceKm} km lane · HSD ₹${dieselRefInrPerLitre}/L (+${dieselAdjustmentPct}%) · ${signalText}. Win-win zone ₹${Math.round(suggestedWinWinLowPaise / 100).toLocaleString('en-IN')}–₹${Math.round(suggestedWinWinHighPaise / 100).toLocaleString('en-IN')}.`;
+
+  return guardrailBase;
 }
 
 function bookingAdvancePercent(bk: Booking): number {
@@ -1364,6 +1685,42 @@ function recordConsignorSearchIntent(
   });
 }
 
+const VALID_OPERATIONAL_STATUSES: VehicleOperationalStatus[] = [
+  'AVAILABLE',
+  'UNLOADING',
+  'UNDER_REPAIR',
+  'MAINTENANCE',
+  'IN_TRANSIT',
+];
+
+function extractWheelsLabel(category: string, capacityMt: number): string {
+  const match = category.match(/\b(6|10|12|14|16|18|22)[-\s]*wheeler\b/i);
+  if (match) return `${match[1]}-Wheeler`;
+  const low = category.toLowerCase();
+  if (low.includes('low-bed') || capacityMt >= 48) return '22-Wheeler';
+  if (low.includes('trailer') || low.includes('puller') || capacityMt >= 38) return '18-Wheeler';
+  if (capacityMt >= 33) return '16-Wheeler';
+  if (capacityMt >= 28) return '14-Wheeler';
+  if (capacityMt >= 22 || low.includes('multi-axle')) return '12-Wheeler';
+  if (capacityMt >= 16 || low.includes('taurus') || low.includes('mxl')) return '10-Wheeler';
+  return '6-Wheeler';
+}
+
+function effectiveOperationalStatus(
+  v: Vehicle,
+  engagedMap?: Map<string, { bookingId: string; bookingCode: string; loadId: string; loadCode?: string; route?: string }>
+): VehicleOperationalStatus {
+  if (v.engagedBookingId || engagedMap?.has(v.id)) return 'IN_TRANSIT';
+  if (v.operationalStatus && VALID_OPERATIONAL_STATUSES.includes(v.operationalStatus)) {
+    return v.operationalStatus;
+  }
+  return v.isAvailable === false ? 'MAINTENANCE' : 'AVAILABLE';
+}
+
+function partnerBidThreadKey(vehicleId: string, requesterCompanyId: string, loadId?: string): string {
+  return `${vehicleId}::${requesterCompanyId}::${loadId || 'DIRECT'}`;
+}
+
 function recommendTrucksForLoad(
   state: DatabaseState,
   load: Load,
@@ -1374,21 +1731,33 @@ function recommendTrucksForLoad(
   const originCoords = resolveHubCoords(load.originCity);
   const destCoords = resolveHubCoords(load.destCity);
   const requiredFamily = inferTruckBodyFamily(load.vehicleType);
+  const requiredWheels = extractWheelsLabel(load.vehicleType, load.weightMt);
   const materialFamilies = inferMaterialPreferredFamilies(load.material);
   const engagedMap = getEngagedVehicleMap(state);
+  const heldMap = getHeldVehicleMap(state);
 
-  const approvedVehicles = state.vehicles.filter(
-    (v) => v.kyc === 'APPROVED' && v.isAvailable !== false && !engagedMap.has(v.id)
-  );
+  const approvedVehicles = state.vehicles.filter((v) => {
+    if (v.kyc !== 'APPROVED' || v.isAvailable === false || engagedMap.has(v.id)) return false;
+    if (effectiveOperationalStatus(v, engagedMap) !== 'AVAILABLE') return false;
+    const held = heldMap.get(v.id);
+    if (held && held.loadId !== load.id) return false;
+    return true;
+  });
+
+  const partnerBids = state.partnerTruckBids ?? [];
 
   const scored = approvedVehicles.map((v) => {
+    const company = state.companies.find((c) => c.id === v.ownerId);
     const vFamily = inferTruckBodyFamily(v.category);
+    const wheelsLabel = extractWheelsLabel(v.category, v.capacityMt);
+    const bodyTypeLabel = bodyFamilyLabel(vFamily);
     const bodyTypeMatched =
       vFamily === requiredFamily ||
       v.category.toLowerCase() === load.vehicleType.toLowerCase() ||
       load.vehicleType.toLowerCase().includes(v.category.toLowerCase().split(' ')[0]);
     const capacityFit = v.capacityMt >= load.weightMt;
     const materialFit = materialFamilies.includes(vFamily);
+    const wheelsMatched = wheelsLabel === requiredWheels;
     const isOwnFleet = v.ownerId === viewerCompanyId;
 
     const corridorMatch = matchVehicleToCorridor(
@@ -1409,9 +1778,14 @@ function recommendTrucksForLoad(
 
     if (bodyTypeMatched) {
       fitScore += 28;
-      fitReasons.push(`${bodyFamilyLabel(vFamily)} matches ${load.vehicleType}`);
+      fitReasons.push(`${bodyTypeLabel} matches ${load.vehicleType}`);
     } else {
       fitScore -= 12;
+    }
+
+    if (wheelsMatched) {
+      fitScore += 8;
+      fitReasons.push(`${wheelsLabel} axle spec`);
     }
 
     if (capacityFit) {
@@ -1442,12 +1816,27 @@ function recommendTrucksForLoad(
     }
 
     if (isOwnFleet) {
-      fitScore += 12;
+      fitScore += 10;
       fitReasons.unshift('Your verified fleet');
     }
 
     const canSeeContacts = viewerRole === 'ADMIN' || isOwnFleet;
     const driver = v.driverId ? state.drivers.find((d) => d.id === v.driverId) : undefined;
+
+    const relevantPartnerBids =
+      viewerRole === 'TRANSPORTER' && !isOwnFleet
+        ? partnerBids
+            .filter(
+              (pb) =>
+                pb.vehicleId === v.id &&
+                (pb.requesterCompanyId === viewerCompanyId || pb.ownerCompanyId === viewerCompanyId) &&
+                (!pb.loadId || pb.loadId === load.id)
+            )
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        : [];
+    const latestPartnerBid =
+      relevantPartnerBids.find((pb) => pb.status === 'PENDING' || pb.status === 'COUNTERED') ??
+      relevantPartnerBids[0];
 
     return {
       id: v.id,
@@ -1459,6 +1848,7 @@ function recommendTrucksForLoad(
       isOwnFleet,
       availableCity: v.availableCity ?? 'Origin Hub',
       preferredDest: v.preferredDest ?? 'Any Corridor',
+      currentLocationLabel: v.currentLocationLabel ?? (v.availableCity ? `${v.availableCity} Hub` : undefined),
       distanceFromSourceKm: distKm,
       routeMatched: corridorMatch.matched,
       routeMatchType: corridorMatch.routeMatchType,
@@ -1469,14 +1859,24 @@ function recommendTrucksForLoad(
       fitScore: Math.min(99, Math.max(10, fitScore)),
       fitReasons: fitReasons.slice(0, 3),
       kyc: v.kyc,
+      indicativeRatePaise: v.indicativeRatePaise ?? 5000000,
+      ownerRating: company?.rating ?? 4.7,
       ownerPhone: canSeeContacts ? v.ownerPhone : undefined,
       driverName: driver?.name ?? v.driverName,
       driverPhone: canSeeContacts ? (driver?.phone ?? v.driverPhone) : undefined,
       contactsLocked: !canSeeContacts,
+      operationalStatus: effectiveOperationalStatus(v, engagedMap),
+      operationalStatusNote: v.operationalStatusNote,
+      wheelsLabel,
+      bodyTypeLabel,
+      existingPartnerBidId: latestPartnerBid?.id,
+      existingPartnerBidAmountPaise: latestPartnerBid?.amountPaise,
+      existingPartnerBidStatus: latestPartnerBid?.status,
+      existingPartnerProposedByRole: latestPartnerBid?.proposedByRole,
     };
   });
 
-  return scored
+  const qualifying = scored
     .filter((t) => t.bodyTypeMatched || t.capacityFit || t.routeMatched || t.isOwnFleet)
     .sort((a, b) => {
       if (a.bodyTypeMatched !== b.bodyTypeMatched) return a.bodyTypeMatched ? -1 : 1;
@@ -1484,8 +1884,23 @@ function recommendTrucksForLoad(
       if (a.routeMatched !== b.routeMatched) return a.routeMatched ? -1 : 1;
       if (b.fitScore !== a.fitScore) return b.fitScore - a.fitScore;
       return (a.distanceFromSourceKm ?? 9999) - (b.distanceFromSourceKm ?? 9999);
-    })
-    .slice(0, limit);
+    });
+
+  if (viewerRole === 'TRANSPORTER') {
+    const ownSlice = qualifying.filter((t) => t.isOwnFleet).slice(0, limit);
+    const partnerSlice = qualifying.filter((t) => !t.isOwnFleet).slice(0, limit);
+    const merged = [...ownSlice, ...partnerSlice];
+    merged.sort((a, b) => {
+      if (a.bodyTypeMatched !== b.bodyTypeMatched) return a.bodyTypeMatched ? -1 : 1;
+      if (a.capacityFit !== b.capacityFit) return a.capacityFit ? -1 : 1;
+      if (a.routeMatched !== b.routeMatched) return a.routeMatched ? -1 : 1;
+      if (b.fitScore !== a.fitScore) return b.fitScore - a.fitScore;
+      return (a.distanceFromSourceKm ?? 9999) - (b.distanceFromSourceKm ?? 9999);
+    });
+    return merged;
+  }
+
+  return qualifying.slice(0, limit);
 }
 
 
@@ -2045,6 +2460,18 @@ function processRazorpayCapture(
   }
 
 export function registerRoutes(app: Express) {
+  // Periodic background quote-expiry & hold-release sweep (.unref so test runner exits cleanly)
+  const expiryTimer = setInterval(() => {
+    try {
+      sweepExpiredBidsWithEvents();
+    } catch {
+      // Ignore transient read errors during sweep
+    }
+  }, 60000);
+  if (typeof expiryTimer.unref === 'function') {
+    expiryTimer.unref();
+  }
+
   // Real-time SSE stream
   app.get('/api/events', (req: Request, res: Response) => {
     const id = crypto.randomUUID();
@@ -2543,6 +2970,7 @@ export function registerRoutes(app: Express) {
         myLatestBid: myBids[0],
         competingOfferCount: competingCompanies.size,
         recommendedBodySummary: `${bodyFamilyLabel(reqFamily)} (${l.weightMt} MT min)`,
+        fairnessGuardrail: computeFairnessGuardrail(state, l),
         recommendedTrucks: recommendTrucksForLoad(
           state,
           l,
@@ -2566,9 +2994,16 @@ export function registerRoutes(app: Express) {
     const netWeightMt = Number(req.query.netWeightMt || req.query.netWeight || 0);
     const functionality = String(req.query.functionality || 'any').trim().toUpperCase();
     const truckLength = String(req.query.truckLength || '').trim().toLowerCase();
+    const wheels = String(req.query.wheels || '').trim();
     const includeReturn = String(req.query.includeReturn ?? 'true').toLowerCase() !== 'false';
     const dateFromRaw = String(req.query.dateFrom || '').trim();
     const dateToRaw = String(req.query.dateTo || '').trim();
+    const minBudgetPaise = Number(req.query.minBudgetPaise || 0);
+    const maxBudgetPaise = Number(req.query.maxBudgetPaise || 0);
+    const minDistanceKm = Number(req.query.minDistanceKm || 0);
+    const maxDistanceKm = Number(req.query.maxDistanceKm || 0);
+    const maxWeightMt = Number(req.query.maxWeightMt || 0);
+    const bidFilter = String(req.query.bidFilter || 'all').trim().toLowerCase();
     const sort = String(req.query.sort || 'best_match');
 
     let fromMs: number | null = null;
@@ -2672,6 +3107,33 @@ export function registerRoutes(app: Express) {
     }
     if (minWeight > 0) {
       baseLoads = baseLoads.filter((l) => l.weightMt >= minWeight);
+    }
+    if (maxWeightMt > 0 && Number.isFinite(maxWeightMt)) {
+      baseLoads = baseLoads.filter((l) => l.weightMt <= maxWeightMt);
+    }
+    if (minBudgetPaise > 0 && Number.isFinite(minBudgetPaise)) {
+      baseLoads = baseLoads.filter((l) => l.budgetPaise >= minBudgetPaise);
+    }
+    if (maxBudgetPaise > 0 && Number.isFinite(maxBudgetPaise)) {
+      baseLoads = baseLoads.filter((l) => l.budgetPaise <= maxBudgetPaise);
+    }
+    if (minDistanceKm > 0 && Number.isFinite(minDistanceKm)) {
+      baseLoads = baseLoads.filter((l) => l.distanceKm >= minDistanceKm);
+    }
+    if (maxDistanceKm > 0 && Number.isFinite(maxDistanceKm)) {
+      baseLoads = baseLoads.filter((l) => l.distanceKm <= maxDistanceKm);
+    }
+    if (bidFilter === 'unbid' || bidFilter === 'bidded') {
+      baseLoads = baseLoads.filter((l) => {
+        const hasMyBid = state.bids.some((b) => {
+          if (b.loadId !== l.id) return false;
+          const bComp =
+            b.transporterCompanyId ??
+            state.users.find((u) => u.id === b.transporterId)?.companyId;
+          return b.transporterId === req.auth!.sub || bComp === req.auth!.companyId;
+        });
+        return bidFilter === 'bidded' ? hasMyBid : !hasMyBid;
+      });
     }
 
     let overweightExcludedCount = 0;
@@ -2825,6 +3287,13 @@ export function registerRoutes(app: Express) {
         score += 8;
         matchReasons.push(`Body requirement: ${load.vehicleType}`);
       }
+      if (wheels && wheels.toLowerCase() !== 'all') {
+        const loadWheels = extractWheelsLabel(load.vehicleType, load.weightMt);
+        if (loadWheels.toLowerCase() === wheels.toLowerCase()) {
+          score += 8;
+          matchReasons.push(`${loadWheels} axle fit`);
+        }
+      }
 
       const recommendedTrucks = recommendTrucksForLoad(
         state,
@@ -2864,6 +3333,7 @@ export function registerRoutes(app: Express) {
           bidCount: loadBids.length,
           myLatestBid: myBids[0],
           competingOfferCount: competingCompanies.size,
+          fairnessGuardrail: computeFairnessGuardrail(state, load),
         },
         matchScore: Math.min(99, score),
         routeMatchType,
@@ -2901,11 +3371,170 @@ export function registerRoutes(app: Express) {
 
     finalItems = [...finalItems].sort((a, b) => {
       if (sort === 'highest') return b.load.budgetPaise - a.load.budgetPaise;
+      if (sort === 'lowest') return a.load.budgetPaise - b.load.budgetPaise;
+      if (sort === 'highest_per_km') {
+        const aRate = a.load.distanceKm > 0 ? a.load.budgetPaise / a.load.distanceKm : 0;
+        const bRate = b.load.distanceKm > 0 ? b.load.budgetPaise / b.load.distanceKm : 0;
+        return bRate - aRate;
+      }
+      if (sort === 'soonest_loading') return a.load.loadingAt.localeCompare(b.load.loadingAt);
       if (sort === 'closest') return a.load.distanceKm - b.load.distanceKm;
       if (sort === 'newest') return b.load.createdAt.localeCompare(a.load.createdAt);
       if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
       return b.load.budgetPaise - a.load.budgetPaise;
     });
+
+    // Build source-available trucks summary (Own Fleet vs Platform Partner Trucks) with operational condition filtering
+    const engagedMap = getEngagedVehicleMap(state);
+    const heldMap = getHeldVehicleMap(state);
+    const partnerBids = state.partnerTruckBids ?? [];
+    const reqBodyFamily =
+      vehicleType && vehicleType.toLowerCase() !== 'all' ? inferTruckBodyFamily(vehicleType) : null;
+    const originMatchesVehicle = (v: Vehicle) => {
+      if (!oLower) return true;
+      if ((v.availableCity || '').toLowerCase().includes(oLower)) return true;
+      if (
+        originQueryCoords &&
+        typeof v.currentLat === 'number' &&
+        typeof v.currentLng === 'number' &&
+        haversineKm(originQueryCoords[0], originQueryCoords[1], v.currentLat, v.currentLng) <= 45
+      ) {
+        return true;
+      }
+      const profiles = getVehicleRouteProfiles(state, v);
+      return profiles.some((p) => p.originCity.toLowerCase().includes(oLower));
+    };
+
+    let unloadingCount = 0;
+    let underRepairCount = 0;
+    let excludedUnavailableCount = 0;
+
+    const availableTruckCandidates: Array<Record<string, unknown> & { isOwnFleet: boolean; fitScore: number; distanceFromSourceKm?: number }> = [];
+
+    for (const v of state.vehicles) {
+      if (v.kyc !== 'APPROVED' || engagedMap.has(v.id)) continue;
+      const held = heldMap.get(v.id);
+      if (held) continue;
+      if (!originMatchesVehicle(v)) continue;
+
+      const opStatus = effectiveOperationalStatus(v, engagedMap);
+      if (opStatus !== 'AVAILABLE' || v.isAvailable === false) {
+        excludedUnavailableCount += 1;
+        if (opStatus === 'UNLOADING') unloadingCount += 1;
+        if (opStatus === 'UNDER_REPAIR' || opStatus === 'MAINTENANCE') underRepairCount += 1;
+        continue;
+      }
+
+      const vFamily = inferTruckBodyFamily(v.category);
+      const wheelsLabel = extractWheelsLabel(v.category, v.capacityMt);
+      const bodyTypeLabel = bodyFamilyLabel(vFamily);
+      const bodyTypeMatched =
+        !reqBodyFamily ||
+        vFamily === reqBodyFamily ||
+        v.category.toLowerCase() === vehicleType.toLowerCase();
+      const capacityFit = netWeightMt > 0 ? v.capacityMt >= netWeightMt : true;
+      if (wheels && wheels.toLowerCase() !== 'all' && wheelsLabel.toLowerCase() !== wheels.toLowerCase()) {
+        continue;
+      }
+
+      const corridorMatch = originCity
+        ? matchVehicleToCorridor(state, v, originCity, originQueryCoords, destCity, destQueryCoords)
+        : {
+            matched: Boolean(v.preferredDest),
+            routeMatchType: 'ORIGIN_ONLY' as const,
+            routeMatchScore: 20,
+            matchDetail: `${v.availableCity ?? 'Origin'} → ${v.preferredDest ?? 'Open'}`,
+            usualRoutes: [`${v.availableCity ?? 'Origin'} → ${v.preferredDest ?? 'Open'}`],
+          };
+
+      const distKm =
+        originQueryCoords && typeof v.currentLat === 'number' && typeof v.currentLng === 'number'
+          ? haversineKm(originQueryCoords[0], originQueryCoords[1], v.currentLat, v.currentLng)
+          : undefined;
+
+      const isOwnFleet = v.ownerId === req.auth!.companyId;
+      const company = state.companies.find((c) => c.id === v.ownerId);
+      const driver = v.driverId ? state.drivers.find((d) => d.id === v.driverId) : undefined;
+      const canSeeContacts = req.auth!.role === 'ADMIN' || isOwnFleet;
+
+      let fitScore = 36;
+      const fitReasons: string[] = [];
+      if (isOwnFleet) fitReasons.push('Your verified fleet');
+      if (bodyTypeMatched) {
+        fitScore += 24;
+        fitReasons.push(`${bodyTypeLabel} · ${wheelsLabel}`);
+      }
+      if (capacityFit) {
+        fitScore += 18;
+        fitReasons.push(`${v.capacityMt} MT passing`);
+      }
+      if (corridorMatch.matched) {
+        fitScore += 18;
+        fitReasons.push(corridorMatch.matchDetail);
+      }
+      if (typeof distKm === 'number' && distKm <= 20) {
+        fitScore += 6;
+        fitReasons.push(`${distKm.toFixed(1)} km from ${originCity}`);
+      }
+
+      const relevantPartnerBids = !isOwnFleet
+        ? partnerBids
+            .filter(
+              (pb) =>
+                pb.vehicleId === v.id &&
+                (pb.requesterCompanyId === req.auth!.companyId || pb.ownerCompanyId === req.auth!.companyId)
+            )
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        : [];
+      const latestPartnerBid =
+        relevantPartnerBids.find((pb) => pb.status === 'PENDING' || pb.status === 'COUNTERED') ??
+        relevantPartnerBids[0];
+
+      availableTruckCandidates.push({
+        id: v.id,
+        regNo: v.regNo,
+        category: v.category,
+        capacityMt: v.capacityMt,
+        ownerId: v.ownerId,
+        ownerName: v.ownerName,
+        isOwnFleet,
+        availableCity: v.availableCity ?? 'Origin Hub',
+        preferredDest: v.preferredDest ?? 'Any Corridor',
+        currentLocationLabel: v.currentLocationLabel ?? (v.availableCity ? `${v.availableCity} Hub` : undefined),
+        distanceFromSourceKm: distKm,
+        routeMatched: corridorMatch.matched,
+        routeMatchType: corridorMatch.routeMatchType,
+        usualRoutes: corridorMatch.usualRoutes,
+        bodyTypeMatched,
+        capacityFit,
+        materialFit: true,
+        fitScore: Math.min(99, fitScore),
+        fitReasons: fitReasons.slice(0, 3),
+        kyc: v.kyc,
+        indicativeRatePaise: v.indicativeRatePaise ?? 5000000,
+        ownerRating: company?.rating ?? 4.7,
+        ownerPhone: canSeeContacts ? v.ownerPhone : undefined,
+        driverName: driver?.name ?? v.driverName,
+        driverPhone: canSeeContacts ? (driver?.phone ?? v.driverPhone) : undefined,
+        contactsLocked: !canSeeContacts,
+        operationalStatus: opStatus,
+        operationalStatusNote: v.operationalStatusNote,
+        wheelsLabel,
+        bodyTypeLabel,
+        existingPartnerBidId: latestPartnerBid?.id,
+        existingPartnerBidAmountPaise: latestPartnerBid?.amountPaise,
+        existingPartnerBidStatus: latestPartnerBid?.status,
+        existingPartnerProposedByRole: latestPartnerBid?.proposedByRole,
+      });
+    }
+
+    availableTruckCandidates.sort((a, b) => {
+      if (b.fitScore !== a.fitScore) return b.fitScore - a.fitScore;
+      return (a.distanceFromSourceKm ?? 9999) - (b.distanceFromSourceKm ?? 9999);
+    });
+
+    const matchedOwnFleet = availableTruckCandidates.filter((t) => t.isOwnFleet).slice(0, 6);
+    const matchedPartnerFleet = availableTruckCandidates.filter((t) => !t.isOwnFleet).slice(0, 6);
 
     const exactRouteCount = finalItems.filter((i) => i.routeMatchType === 'EXACT_ROUTE').length;
     res.json({
@@ -2916,15 +3545,24 @@ export function registerRoutes(app: Express) {
       netWeightMt: netWeightMt > 0 ? netWeightMt : undefined,
       functionality: functionality !== 'ANY' ? functionality : undefined,
       truckLength: truckLength || undefined,
+      wheels: wheels && wheels.toLowerCase() !== 'all' ? wheels : undefined,
       overweightExcludedCount,
       exactRouteCount,
       totalCount: finalItems.length,
       fallbackUsed,
       items: finalItems,
+      matchedTrucksSummary: {
+        ownFleet: matchedOwnFleet,
+        partnerFleet: matchedPartnerFleet,
+        excludedUnavailableCount,
+        unloadingCount,
+        underRepairCount,
+      },
     });
   });
 
   app.get('/api/loads/mine', requireAuth, requireRole('CONSIGNOR', 'ADMIN'), (req: AuthedRequest, res: Response) => {
+    sweepExpiredBidsWithEvents();
     const state = db.read();
     const items =
       req.auth!.role === 'ADMIN'
@@ -2932,24 +3570,116 @@ export function registerRoutes(app: Express) {
         : state.loads.filter((l) => l.consignorId === req.auth!.companyId);
 
     const enriched = items.map((l) => {
-      const loadBids = state.bids.filter((b) => b.loadId === l.id);
+      const loadBids = state.bids
+        .filter((b) => b.loadId === l.id)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const pendingBids = loadBids.filter((b) => b.status === 'PENDING');
+      const latestPendingBid = pendingBids[pendingBids.length - 1];
       const booking = state.bookings.find((bk) => bk.loadId === l.id);
+      const vehicle = booking?.vehicleId
+        ? state.vehicles.find((v) => v.id === booking.vehicleId)
+        : undefined;
       const trip = booking ? state.trips.find((t) => t.bookingId === booking.id) : undefined;
       return {
         ...l,
         bidCount: loadBids.length,
-        pendingBidCount: loadBids.filter((b) => b.status === 'PENDING').length,
+        pendingBidCount: pendingBids.length,
+        latestPendingBid,
         bookingId: booking?.id,
         bookingCode: booking?.code,
         advancePaid: booking?.advancePaid ?? false,
         advancePercent: booking ? bookingAdvancePercent(booking) : undefined,
+        vehicleId: booking?.vehicleId,
+        vehicleRegNo: vehicle?.regNo,
         tripId: trip?.id,
+        fairnessGuardrail: computeFairnessGuardrail(state, l),
       };
     });
     res.json(enriched);
   });
 
+  app.get('/api/consignor/unassigned-load-matches', requireAuth, requireRole('CONSIGNOR', 'ADMIN'), (req: AuthedRequest, res: Response) => {
+    sweepExpiredBidsWithEvents();
+    const state = db.read();
+    const myLoads =
+      req.auth!.role === 'ADMIN'
+        ? state.loads
+        : state.loads.filter((l) => l.consignorId === req.auth!.companyId);
+
+    const unassignedLoads = myLoads.filter((l) => {
+      if (l.status === 'DELIVERED' || l.status === 'CANCELLED' || l.status === 'IN_TRANSIT') {
+        return false;
+      }
+      const booking = state.bookings.find((bk) => bk.loadId === l.id);
+      if (l.status === 'BOOKED' && booking?.vehicleId) {
+        return false;
+      }
+      return true;
+    });
+
+    const matches = unassignedLoads.map((l) => {
+      const loadBids = state.bids
+        .filter((b) => b.loadId === l.id)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const pendingBids = loadBids.filter((b) => b.status === 'PENDING');
+      const latestPendingBid = pendingBids[pendingBids.length - 1];
+      const fairnessGuardrail = computeFairnessGuardrail(state, l);
+      const rawTrucks = recommendTrucksForLoad(
+        state,
+        l,
+        req.auth!.companyId || '',
+        req.auth!.role,
+        5
+      );
+      const matchedTrucks = rawTrucks.map((trk) => {
+        const companyBids = loadBids.filter((b) => {
+          const u = state.users.find((usr) => usr.id === b.transporterId);
+          const compId = b.transporterCompanyId ?? u?.companyId;
+          return compId === trk.ownerId;
+        });
+        const pendingForTruck =
+          [...companyBids].reverse().find((b) => b.status === 'PENDING') ||
+          companyBids[companyBids.length - 1];
+        return {
+          ...trk,
+          existingBidId: pendingForTruck?.id,
+          existingBidAmountPaise: pendingForTruck?.amountPaise,
+          existingBidStatus: pendingForTruck?.status,
+          existingProposedByRole: pendingForTruck?.proposedByRole,
+          existingBidExpiresAt: pendingForTruck?.expiresAt,
+          existingAdvancePercent: pendingForTruck?.advancePercent,
+          existingFreeLoadingHours: pendingForTruck?.freeLoadingHours,
+          existingDetentionRatePerDayPaise: pendingForTruck?.detentionRatePerDayPaise,
+          existingTermsChecklist: pendingForTruck?.termsChecklist,
+        };
+      });
+
+      const booking = state.bookings.find((bk) => bk.loadId === l.id);
+      return {
+        load: {
+          ...l,
+          bidCount: loadBids.length,
+          pendingBidCount: pendingBids.length,
+          latestPendingBid,
+          bookingId: booking?.id,
+          bookingCode: booking?.code,
+          advancePaid: booking?.advancePaid ?? false,
+          advancePercent: booking ? bookingAdvancePercent(booking) : undefined,
+          fairnessGuardrail,
+        },
+        fairnessGuardrail,
+        bidCount: loadBids.length,
+        pendingBidCount: pendingBids.length,
+        latestPendingBid,
+        matchedTrucks,
+      };
+    });
+
+    res.json(matches);
+  });
+
   app.get('/api/loads/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+    sweepExpiredBidsWithEvents();
     const state = db.read();
     const load = state.loads.find((l) => l.id === req.params.id);
     if (!load) {
@@ -2963,6 +3693,7 @@ export function registerRoutes(app: Express) {
       res.status(403).json({ message: 'Cannot access another consignor load.' });
       return;
     }
+    const fairnessGuardrail = computeFairnessGuardrail(state, load);
     const bids = state.bids
       .filter((b) => b.loadId === load.id)
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
@@ -3073,13 +3804,191 @@ export function registerRoutes(app: Express) {
         : bids;
 
     res.json({
-      load: { ...load, competingOfferCount, bidCount: bids.length },
+      load: { ...load, competingOfferCount, bidCount: bids.length, fairnessGuardrail },
       bids: visibleBids,
       booking,
       tripId: trip?.id,
       marketBenchmark,
+      fairnessGuardrail,
       negotiationMessages,
     });
+  });
+
+  app.post('/api/loads/:id/smart-bid-suggestion', requireAuth, requireRole('CONSIGNOR', 'TRANSPORTER', 'ADMIN'), async (req: AuthedRequest, res: Response) => {
+    const state = db.read();
+    const load = state.loads.find((l) => l.id === req.params.id);
+    if (!load) {
+      res.status(404).json({ message: 'Load not found.' });
+      return;
+    }
+    if (req.auth!.role === 'CONSIGNOR' && load.consignorId !== req.auth!.companyId) {
+      res.status(403).json({ message: 'Cannot request AI negotiation coaching for another consignor load.' });
+      return;
+    }
+
+    const geminiKey = process.env.GEMINI_API_KEY;
+    if (!geminiKey || geminiKey === 'MY_GEMINI_API_KEY') {
+      res.status(503).json({
+        message: 'GEMINI_API_KEY is not configured in server secrets. Configure GEMINI_API_KEY in Settings > Secrets for live AI Bid Suggestions.',
+      });
+      return;
+    }
+
+    const guardrail = computeFairnessGuardrail(state, load);
+    const activeThreadCompanyId =
+      req.auth!.role === 'TRANSPORTER'
+        ? req.auth!.companyId
+        : req.body?.transporterCompanyId
+        ? String(req.body.transporterCompanyId).trim()
+        : undefined;
+
+    const threadBids = state.bids
+      .filter((b) => {
+        if (b.loadId !== load.id) return false;
+        if (!activeThreadCompanyId) return true;
+        return (
+          b.transporterCompanyId === activeThreadCompanyId ||
+          state.users.find((u) => u.id === b.transporterId)?.companyId === activeThreadCompanyId
+        );
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const latestBid = threadBids[0];
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey: geminiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+
+      const promptContext = {
+        viewerRole: req.auth!.role,
+        corridor: `${load.originCity} -> ${load.destCity}`,
+        distanceKm: guardrail.distanceKm,
+        material: load.material,
+        weightMt: load.weightMt,
+        vehicleType: load.vehicleType,
+        consignorTargetBudgetInr: Math.round(load.budgetPaise / 100),
+        fairnessGuardrail: {
+          floorInr: Math.round(guardrail.floorPaise / 100),
+          fairLowInr: Math.round(guardrail.fairLowPaise / 100),
+          fairMidInr: Math.round(guardrail.fairMidPaise / 100),
+          fairHighInr: Math.round(guardrail.fairHighPaise / 100),
+          ceilingInr: Math.round(guardrail.ceilingPaise / 100),
+          winWinLowInr: Math.round(guardrail.suggestedWinWinLowPaise / 100),
+          winWinHighInr: Math.round(guardrail.suggestedWinWinHighPaise / 100),
+          dieselRefInrPerLitre: guardrail.dieselRefInrPerLitre,
+          loadToTruckRatio: guardrail.loadToTruckRatio,
+          corridorDemandSignal: guardrail.corridorDemandSignal,
+        },
+        latestOffer: latestBid
+          ? {
+              proposedByRole: latestBid.proposedByRole,
+              amountInr: Math.round(latestBid.amountPaise / 100),
+              advancePercent: latestBid.advancePercent ?? 15,
+              detentionRatePerDayInr: Math.round((latestBid.detentionRatePerDayPaise ?? 250000) / 100),
+              freeLoadingHours: latestBid.freeLoadingHours ?? 24,
+              status: latestBid.status,
+            }
+          : null,
+      };
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Generate an actionable win-win freight rate, stand/detention clause recommendation, and concise negotiation reply for this Indian B2B freight deal:\n${JSON.stringify(promptContext, null, 2)}`,
+        config: {
+          systemInstruction: `You are an Indian B2B road freight pricing & negotiation advisor for Golden Wheels Roadlines.
+Rules:
+1. Return strictly valid JSON matching the schema. All monetary fields in this response are whole INR amounts (NOT paise) inside recommendedRateInr, winWinRangeLowInr, winWinRangeHighInr, and suggestedDetentionPerDayInr.
+2. Keep recommendedRateInr strictly within floorInr..ceilingInr and prefer the win-win convergence band.
+3. Recommend realistic Indian commercial stand terms: freeLoadingHours between 12 and 48 (typical 24), suggestedDetentionPerDayInr between 1500 and 5000, suggestedAdvancePercent between 10 and 30.
+4. Write 2-3 crisp negotiationTips tailored to the viewerRole (${req.auth!.role}) and a polite, concrete 1-2 sentence recommendedReplyText ready to send in live chat.`,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              recommendedRateInr: { type: Type.INTEGER },
+              winWinRangeLowInr: { type: Type.INTEGER },
+              winWinRangeHighInr: { type: Type.INTEGER },
+              suggestedAdvancePercent: { type: Type.INTEGER },
+              suggestedDetentionPerDayInr: { type: Type.INTEGER },
+              suggestedFreeLoadingHours: { type: Type.INTEGER },
+              fairnessVerdict: { type: Type.STRING },
+              negotiationTips: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              recommendedReplyText: { type: Type.STRING },
+            },
+            required: [
+              'recommendedRateInr',
+              'winWinRangeLowInr',
+              'winWinRangeHighInr',
+              'suggestedAdvancePercent',
+              'suggestedDetentionPerDayInr',
+              'suggestedFreeLoadingHours',
+              'fairnessVerdict',
+              'negotiationTips',
+              'recommendedReplyText',
+            ],
+          },
+        },
+      });
+
+      const parsed = JSON.parse(response.text?.trim() || '{}') as Record<string, unknown>;
+      const toSafePaise = (inrRaw: unknown, fallbackPaise: number) => {
+        const n = Number(inrRaw);
+        return Number.isFinite(n) && n > 0 ? Math.round(n * 100) : fallbackPaise;
+      };
+      const recommendedRatePaise = Math.max(
+        guardrail.floorPaise,
+        Math.min(guardrail.ceilingPaise, toSafePaise(parsed.recommendedRateInr, guardrail.suggestedBidPaise))
+      );
+      const winWinRangeLowPaise = Math.max(
+        guardrail.floorPaise,
+        toSafePaise(parsed.winWinRangeLowInr, guardrail.suggestedWinWinLowPaise)
+      );
+      const winWinRangeHighPaise = Math.min(
+        guardrail.ceilingPaise,
+        Math.max(winWinRangeLowPaise, toSafePaise(parsed.winWinRangeHighInr, guardrail.suggestedWinWinHighPaise))
+      );
+      const suggestedAdvancePercent = Math.max(
+        1,
+        Math.min(100, Math.round(Number(parsed.suggestedAdvancePercent) || 15))
+      );
+      const suggestedDetentionPerDayPaise = Math.max(
+        0,
+        Math.min(2500000, toSafePaise(parsed.suggestedDetentionPerDayInr, 250000))
+      );
+      const suggestedFreeLoadingHours = Math.max(
+        2,
+        Math.min(168, Math.round(Number(parsed.suggestedFreeLoadingHours) || 24))
+      );
+
+      const suggestion: SmartBidSuggestion = {
+        model: 'gemini-4-hydrogen',
+        recommendedRatePaise,
+        winWinRangeLowPaise,
+        winWinRangeHighPaise,
+        suggestedAdvancePercent,
+        suggestedDetentionPerDayPaise,
+        suggestedFreeLoadingHours,
+        fairnessVerdict: String(parsed.fairnessVerdict || guardrail.rationale).trim(),
+        negotiationTips: Array.isArray(parsed.negotiationTips)
+          ? parsed.negotiationTips.map((t) => String(t).trim()).filter(Boolean).slice(0, 4)
+          : [guardrail.rationale],
+        recommendedReplyText: String(
+          parsed.recommendedReplyText ||
+            `We propose settling at ₹${Math.round(recommendedRatePaise / 100).toLocaleString('en-IN')} with ${suggestedAdvancePercent}% advance, ${suggestedFreeLoadingHours}h free loading/unloading, and ₹${Math.round(suggestedDetentionPerDayPaise / 100).toLocaleString('en-IN')}/day detention.`
+        ).trim(),
+      };
+
+      res.json({ suggestion, guardrail });
+    } catch (err) {
+      console.error('Smart bid suggestion Gemini error:', err);
+      res.status(502).json({
+        message: 'Unable to generate Gemini Smart Bid Suggestion right now. Please verify GEMINI_API_KEY or retry.',
+      });
+    }
   });
 
   // 2-WAY LIVE NEGOTIATION CHAT ROOM MESSAGES
@@ -3541,6 +4450,10 @@ export function registerRoutes(app: Express) {
   app.post('/api/loads/:id/bids', requireAuth, requireRole('TRANSPORTER'), (req: AuthedRequest, res: Response) => {
     const amountPaise = Math.round(Number(req.body?.amountPaise));
     const advParsed = parseAdvancePercent(req.body?.advancePercent, 15);
+    const valParsed = parseValidityHours(req.body?.validityHours, 4);
+    const detParsed = parseDetentionPaise(req.body?.detentionRatePerDayPaise, 250000);
+    const freeParsed = parseFreeLoadingHours(req.body?.freeLoadingHours, 24);
+    const holdVehicleReq = Boolean(req.body?.holdVehicle);
     const note = req.body?.note ? String(req.body.note).trim() : undefined;
     const requestedVehicleId = req.body?.vehicleId ? String(req.body.vehicleId).trim() : undefined;
     const termsChecklist = Array.isArray(req.body?.termsChecklist)
@@ -3555,25 +4468,38 @@ export function registerRoutes(app: Express) {
       res.status(400).json({ message: advParsed.message });
       return;
     }
+    if (!valParsed.ok) {
+      res.status(400).json({ message: valParsed.message });
+      return;
+    }
+    if (!detParsed.ok) {
+      res.status(400).json({ message: detParsed.message });
+      return;
+    }
+    if (!freeParsed.ok) {
+      res.status(400).json({ message: freeParsed.message });
+      return;
+    }
 
     const out = db.transaction((state) => {
+      const expiredSweep = expireStaleBidsForState(state);
       const company = state.companies.find((c) => c.id === req.auth!.companyId);
       if (!company || company.kyc !== 'APPROVED') {
-        return { status: 403, message: 'Company KYC must be APPROVED before placing bids.' };
+        return { status: 403, message: 'Company KYC must be APPROVED before placing bids.', expiredSweep };
       }
       const load = state.loads.find((l) => l.id === req.params.id);
-      if (!load) return { status: 404, message: 'Load not found.' };
+      if (!load) return { status: 404, message: 'Load not found.', expiredSweep };
       if (load.status !== 'OPEN' && load.status !== 'NEGOTIATING') {
-        return { status: 409, message: 'Load is no longer accepting bids.' };
+        return { status: 409, message: 'Load is no longer accepting bids.', expiredSweep };
       }
 
       let proposedVehicleId: string | undefined;
       let proposedVehicleRegNo: string | undefined;
       if (requestedVehicleId) {
         const veh = state.vehicles.find((v) => v.id === requestedVehicleId);
-        if (!veh) return { status: 404, message: 'Selected vehicle not found.' };
+        if (!veh) return { status: 404, message: 'Selected vehicle not found.', expiredSweep };
         if (veh.ownerId !== req.auth!.companyId) {
-          return { status: 403, message: 'Selected vehicle belongs to another company.' };
+          return { status: 403, message: 'Selected vehicle belongs to another company.', expiredSweep };
         }
         const engagedMap = getEngagedVehicleMap(state);
         const engaged = engagedMap.get(veh.id);
@@ -3581,14 +4507,32 @@ export function registerRoutes(app: Express) {
           return {
             status: 409,
             message: `Vehicle ${veh.regNo} is currently engaged on ${engaged.bookingCode} (${engaged.route}).`,
+            expiredSweep,
           };
+        }
+        if (holdVehicleReq) {
+          const heldMap = getHeldVehicleMap(state);
+          const held = heldMap.get(veh.id);
+          if (held && held.loadId !== load.id) {
+            return {
+              status: 409,
+              message: `Vehicle ${veh.regNo} is currently soft-held on active quote ${held.loadCode || held.loadId} until ${new Date(held.heldUntil).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}.`,
+              expiredSweep,
+            };
+          }
         }
         proposedVehicleId = veh.id;
         proposedVehicleRegNo = veh.regNo;
       }
 
+      const holdVehicle = Boolean(holdVehicleReq && proposedVehicleId);
+      const guardrail = computeFairnessGuardrail(state, load);
+      const fairness = classifyOfferFairnessBand(guardrail, amountPaise);
       load.status = 'NEGOTIATING';
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + valParsed.value * 3600000).toISOString();
+
       const bid: Bid = {
         id: `bid-${crypto.randomUUID().slice(0, 8)}`,
         loadId: load.id,
@@ -3599,6 +4543,13 @@ export function registerRoutes(app: Express) {
         proposedByRole: 'TRANSPORTER',
         amountPaise,
         advancePercent: advParsed.value,
+        detentionRatePerDayPaise: detParsed.value,
+        freeLoadingHours: freeParsed.value,
+        validityHours: valParsed.value,
+        expiresAt,
+        holdVehicle,
+        fairnessStatus: fairness.status,
+        fairnessReason: fairness.reason,
         proposedVehicleId,
         proposedVehicleRegNo,
         termsChecklist,
@@ -3619,9 +4570,14 @@ export function registerRoutes(app: Express) {
         senderName: actor?.name || company.name,
         senderRole: 'TRANSPORTER',
         kind: 'OFFER_EVENT',
-        text: note || `Quoted ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${advParsed.value}% escrow advance)`,
+        text:
+          note ||
+          `Quoted ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${advParsed.value}% advance · ${freeParsed.value}h free loading · ₹${Math.round(detParsed.value / 100).toLocaleString('en-IN')}/day detention · ${valParsed.value}h validity)`,
         amountPaise,
         advancePercent: advParsed.value,
+        detentionRatePerDayPaise: detParsed.value,
+        freeLoadingHours: freeParsed.value,
+        expiresAt,
         termsChecklist,
         vehicleRegNo: proposedVehicleRegNo,
         createdAt: now,
@@ -3632,13 +4588,16 @@ export function registerRoutes(app: Express) {
         role: 'CONSIGNOR',
         companyId: load.consignorId,
         title: `New bid on ${load.code}`,
-        body: `${company.name} quoted ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${advParsed.value}% advance) (${load.originCity} → ${load.destCity}).`,
+        body: `${company.name} quoted ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${advParsed.value}% adv · ${freeParsed.value}h free · ${valParsed.value}h valid) on ${load.originCity} → ${load.destCity}.`,
         category: 'BID',
         targetUrl: `/loads/${load.id}/negotiate`,
       });
-      return { status: 201, bid, offerMsg, notif };
+      return { status: 201, bid, offerMsg, notif, expiredSweep };
     });
 
+    if ('expiredSweep' in out && out.expiredSweep) {
+      broadcastExpiredSweep(out.expiredSweep);
+    }
     if ('message' in out) {
       res.status(out.status).json({ message: out.message });
       return;
@@ -3656,6 +4615,22 @@ export function registerRoutes(app: Express) {
       req.body?.advancePercent !== null &&
       req.body?.advancePercent !== '';
     const advParsed = hasCustomAdv ? parseAdvancePercent(req.body?.advancePercent, 15) : null;
+    const hasValidity =
+      req.body?.validityHours !== undefined &&
+      req.body?.validityHours !== null &&
+      req.body?.validityHours !== '';
+    const valParsed = hasValidity ? parseValidityHours(req.body?.validityHours, 4) : null;
+    const hasDetention =
+      req.body?.detentionRatePerDayPaise !== undefined &&
+      req.body?.detentionRatePerDayPaise !== null &&
+      req.body?.detentionRatePerDayPaise !== '';
+    const detParsed = hasDetention ? parseDetentionPaise(req.body?.detentionRatePerDayPaise, 250000) : null;
+    const hasFreeHours =
+      req.body?.freeLoadingHours !== undefined &&
+      req.body?.freeLoadingHours !== null &&
+      req.body?.freeLoadingHours !== '';
+    const freeParsed = hasFreeHours ? parseFreeLoadingHours(req.body?.freeLoadingHours, 24) : null;
+    const holdVehicleReq = req.body?.holdVehicle !== undefined ? Boolean(req.body.holdVehicle) : undefined;
     const note = req.body?.note ? String(req.body.note).trim() : undefined;
     const requestedVehicleId = req.body?.vehicleId ? String(req.body.vehicleId).trim() : undefined;
     const termsChecklist = Array.isArray(req.body?.termsChecklist)
@@ -3670,51 +4645,93 @@ export function registerRoutes(app: Express) {
       res.status(400).json({ message: advParsed.message });
       return;
     }
+    if (valParsed && !valParsed.ok) {
+      res.status(400).json({ message: valParsed.message });
+      return;
+    }
+    if (detParsed && !detParsed.ok) {
+      res.status(400).json({ message: detParsed.message });
+      return;
+    }
+    if (freeParsed && !freeParsed.ok) {
+      res.status(400).json({ message: freeParsed.message });
+      return;
+    }
 
     const out = db.transaction((state) => {
+      const expiredSweep = expireStaleBidsForState(state);
       const parent = state.bids.find((b) => b.id === req.params.id);
-      if (!parent) return { status: 404, message: 'Bid not found.' };
+      if (!parent) return { status: 404, message: 'Bid not found.', expiredSweep };
       const load = state.loads.find((l) => l.id === parent.loadId);
-      if (!load) return { status: 404, message: 'Load not found.' };
+      if (!load) return { status: 404, message: 'Load not found.', expiredSweep };
       if (load.status !== 'OPEN' && load.status !== 'NEGOTIATING') {
-        return { status: 409, message: 'Load negotiation is closed.' };
+        return { status: 409, message: 'Load negotiation is closed.', expiredSweep };
       }
 
       const parentUser = state.users.find((u) => u.id === parent.transporterId);
       const parentCompanyId = parent.transporterCompanyId ?? parentUser?.companyId ?? '';
 
       if (req.auth!.role === 'CONSIGNOR' && load.consignorId !== req.auth!.companyId) {
-        return { status: 403, message: 'Forbidden.' };
+        return { status: 403, message: 'Forbidden.', expiredSweep };
       }
       if (
         req.auth!.role === 'TRANSPORTER' &&
         parent.transporterId !== req.auth!.sub &&
         parentCompanyId !== req.auth!.companyId
       ) {
-        return { status: 403, message: 'Forbidden: you can only counter within your own negotiation thread.' };
+        return { status: 403, message: 'Forbidden: you can only counter within your own negotiation thread.', expiredSweep };
       }
 
       let proposedVehicleId = parent.proposedVehicleId;
       let proposedVehicleRegNo = parent.proposedVehicleRegNo;
       if (requestedVehicleId && req.auth!.role === 'TRANSPORTER') {
         const veh = state.vehicles.find((v) => v.id === requestedVehicleId);
-        if (!veh) return { status: 404, message: 'Selected vehicle not found.' };
+        if (!veh) return { status: 404, message: 'Selected vehicle not found.', expiredSweep };
         if (veh.ownerId !== req.auth!.companyId) {
-          return { status: 403, message: 'Selected vehicle belongs to another company.' };
+          return { status: 403, message: 'Selected vehicle belongs to another company.', expiredSweep };
         }
         const engagedMap = getEngagedVehicleMap(state);
         if (engagedMap.has(veh.id)) {
-          return { status: 409, message: `Vehicle ${veh.regNo} is currently engaged on another active booking.` };
+          return { status: 409, message: `Vehicle ${veh.regNo} is currently engaged on another active booking.`, expiredSweep };
         }
         proposedVehicleId = veh.id;
         proposedVehicleRegNo = veh.regNo;
       }
 
-      const counterAdvancePercent = advParsed ? advParsed.value : (parent.advancePercent ?? 15);
+      const counterValidityHours = valParsed && valParsed.ok ? valParsed.value : (parent.validityHours ?? 4);
+      const counterDetentionPaise =
+        detParsed && detParsed.ok ? detParsed.value : (parent.detentionRatePerDayPaise ?? 250000);
+      const counterFreeLoadingHours =
+        freeParsed && freeParsed.ok ? freeParsed.value : (parent.freeLoadingHours ?? 24);
+      const counterHoldVehicle =
+        req.auth!.role === 'TRANSPORTER'
+          ? Boolean((holdVehicleReq ?? parent.holdVehicle) && proposedVehicleId)
+          : Boolean(parent.holdVehicle && proposedVehicleId);
+
+      if (counterHoldVehicle && proposedVehicleId) {
+        const heldMap = getHeldVehicleMap(state);
+        const held = heldMap.get(proposedVehicleId);
+        if (held && held.loadId !== load.id) {
+          return {
+            status: 409,
+            message: `Vehicle ${proposedVehicleRegNo} is already soft-held on active quote ${held.loadCode || held.loadId}.`,
+            expiredSweep,
+          };
+        }
+      }
+
+      const counterAdvancePercent = advParsed && advParsed.ok ? advParsed.value : (parent.advancePercent ?? 15);
       const mergedTerms = termsChecklist ?? parent.termsChecklist;
-      parent.status = 'COUNTERED';
+      if (parent.status === 'PENDING') {
+        parent.status = 'COUNTERED';
+      }
       load.status = 'NEGOTIATING';
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + counterValidityHours * 3600000).toISOString();
+      const guardrail = computeFairnessGuardrail(state, load);
+      const fairness = classifyOfferFairnessBand(guardrail, amountPaise);
+
       const counter: Bid = {
         id: `bid-${crypto.randomUUID().slice(0, 8)}`,
         loadId: load.id,
@@ -3725,6 +4742,13 @@ export function registerRoutes(app: Express) {
         proposedByRole: req.auth!.role === 'CONSIGNOR' ? 'CONSIGNOR' : 'TRANSPORTER',
         amountPaise,
         advancePercent: counterAdvancePercent,
+        detentionRatePerDayPaise: counterDetentionPaise,
+        freeLoadingHours: counterFreeLoadingHours,
+        validityHours: counterValidityHours,
+        expiresAt,
+        holdVehicle: counterHoldVehicle,
+        fairnessStatus: fairness.status,
+        fairnessReason: fairness.reason,
         proposedVehicleId,
         proposedVehicleRegNo,
         termsChecklist: mergedTerms,
@@ -3748,9 +4772,12 @@ export function registerRoutes(app: Express) {
         kind: 'OFFER_EVENT',
         text:
           note ||
-          `Counteroffer ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${counterAdvancePercent}% advance)`,
+          `Counteroffer ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${counterAdvancePercent}% advance · ${counterFreeLoadingHours}h free · ₹${Math.round(counterDetentionPaise / 100).toLocaleString('en-IN')}/day detention · ${counterValidityHours}h valid)`,
         amountPaise,
         advancePercent: counterAdvancePercent,
+        detentionRatePerDayPaise: counterDetentionPaise,
+        freeLoadingHours: counterFreeLoadingHours,
+        expiresAt,
         termsChecklist: mergedTerms,
         vehicleRegNo: proposedVehicleRegNo,
         createdAt: now,
@@ -3761,13 +4788,16 @@ export function registerRoutes(app: Express) {
         role: req.auth!.role === 'CONSIGNOR' ? 'TRANSPORTER' : 'CONSIGNOR',
         companyId: req.auth!.role === 'CONSIGNOR' ? parentCompanyId : load.consignorId,
         title: `Counteroffer on ${load.code}`,
-        body: `New counter of ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${counterAdvancePercent}% advance) on ${load.originCity} → ${load.destCity}.`,
+        body: `Counter ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${counterAdvancePercent}% adv · ${counterFreeLoadingHours}h free · ${counterValidityHours}h valid) on ${load.originCity} → ${load.destCity}.`,
         category: 'BID',
         targetUrl: `/loads/${load.id}/negotiate`,
       });
-      return { status: 201, bid: counter, offerMsg, notif };
+      return { status: 201, bid: counter, offerMsg, notif, expiredSweep };
     });
 
+    if ('expiredSweep' in out && out.expiredSweep) {
+      broadcastExpiredSweep(out.expiredSweep);
+    }
     if ('message' in out) {
       res.status(out.status).json({ message: out.message });
       return;
@@ -3784,15 +4814,23 @@ export function registerRoutes(app: Express) {
       : undefined;
 
     const out = db.transaction((state) => {
+      const expiredSweep = expireStaleBidsForState(state);
       const bid = state.bids.find((b) => b.id === req.params.id);
-      if (!bid) return { status: 404, message: 'Bid not found.' };
+      if (!bid) return { status: 404, message: 'Bid not found.', expiredSweep };
+      if (bid.status === 'EXPIRED') {
+        return {
+          status: 409,
+          message: 'Quote has expired and any vehicle hold was released. Submit or request a fresh quote.',
+          expiredSweep,
+        };
+      }
       if (bid.status !== 'PENDING') {
-        return { status: 409, message: 'Only pending offers can be accepted.' };
+        return { status: 409, message: 'Only pending offers can be accepted.', expiredSweep };
       }
       const load = state.loads.find((l) => l.id === bid.loadId);
-      if (!load) return { status: 404, message: 'Load not found.' };
+      if (!load) return { status: 404, message: 'Load not found.', expiredSweep };
       if (load.status !== 'OPEN' && load.status !== 'NEGOTIATING') {
-        return { status: 409, message: 'Load is already booked or closed.' };
+        return { status: 409, message: 'Load is already booked or closed.', expiredSweep };
       }
 
       const transporterUser = state.users.find((u) => u.id === bid.transporterId);
@@ -3800,12 +4838,13 @@ export function registerRoutes(app: Express) {
 
       if (req.auth!.role === 'CONSIGNOR') {
         if (load.consignorId !== req.auth!.companyId) {
-          return { status: 403, message: 'Forbidden.' };
+          return { status: 403, message: 'Forbidden.', expiredSweep };
         }
         if (bid.proposedByRole === 'CONSIGNOR') {
           return {
             status: 400,
             message: 'Wait for the Fleet Owner to accept your counteroffer or direct quote.',
+            expiredSweep,
           };
         }
       } else {
@@ -3814,12 +4853,13 @@ export function registerRoutes(app: Express) {
           bid.transporterId === req.auth!.sub ||
           (transporterCompanyId && transporterCompanyId === req.auth!.companyId);
         if (!matchesUser) {
-          return { status: 403, message: 'Forbidden: bid belongs to another transporter.' };
+          return { status: 403, message: 'Forbidden: bid belongs to another transporter.', expiredSweep };
         }
         if (bid.proposedByRole !== 'CONSIGNOR') {
           return {
             status: 400,
             message: 'Wait for the Consignor to accept your bid, or counteroffer.',
+            expiredSweep,
           };
         }
       }
@@ -3853,6 +4893,8 @@ export function registerRoutes(app: Express) {
         ? state.drivers.find((d) => d.id === proposedVehicle.driverId && d.status === 'VERIFIED')
         : undefined;
 
+      const detentionRatePerDayPaise = bid.detentionRatePerDayPaise ?? 250000;
+      const freeLoadingHours = bid.freeLoadingHours ?? 24;
       const checklistNote = bid.termsChecklist?.length
         ? `Agreed terms: ${bid.termsChecklist.join(', ')}.`
         : '';
@@ -3870,6 +4912,9 @@ export function registerRoutes(app: Express) {
         advancePercent,
         advancePaise,
         balancePaise,
+        detentionRatePerDayPaise,
+        freeLoadingHours,
+        termsChecklist: bid.termsChecklist,
         advancePaid: false,
         balanceReleased: false,
         ownerAccepted: ownerAcceptedImmediately,
@@ -3884,10 +4929,11 @@ export function registerRoutes(app: Express) {
       };
       state.bookings.unshift(booking);
 
+      let acceptMsg: NegotiationMessage | undefined;
       if (transporterCompanyId) {
         const actor = state.users.find((u) => u.id === req.auth!.sub);
         if (!Array.isArray(state.negotiationMessages)) state.negotiationMessages = [];
-        state.negotiationMessages.push({
+        acceptMsg = {
           id: `nmsg-${crypto.randomUUID().slice(0, 8)}`,
           loadId: load.id,
           transporterCompanyId,
@@ -3896,13 +4942,16 @@ export function registerRoutes(app: Express) {
           senderName: actor?.name || (req.auth!.role === 'CONSIGNOR' ? load.consignorName : bid.transporterName),
           senderRole: req.auth!.role,
           kind: 'OFFER_EVENT',
-          text: `Offer accepted at ₹${Math.round(agreedPaise / 100).toLocaleString('en-IN')} (${advancePercent}% advance). Booking ${booking.code} created — awaiting escrow payment.`,
+          text: `Offer accepted at ₹${Math.round(agreedPaise / 100).toLocaleString('en-IN')} (${advancePercent}% advance · ${freeLoadingHours}h free · ₹${Math.round(detentionRatePerDayPaise / 100).toLocaleString('en-IN')}/day detention). Booking ${booking.code} created — awaiting escrow payment.`,
           amountPaise: agreedPaise,
           advancePercent,
+          detentionRatePerDayPaise,
+          freeLoadingHours,
           termsChecklist: bid.termsChecklist,
           vehicleRegNo: proposedVehicle?.regNo ?? bid.proposedVehicleRegNo,
           createdAt: now,
-        });
+        };
+        state.negotiationMessages.push(acceptMsg);
       }
 
       const notif = ownerAcceptedImmediately
@@ -3910,7 +4959,7 @@ export function registerRoutes(app: Express) {
             role: 'CONSIGNOR',
             companyId: load.consignorId,
             title: `Fleet Owner accepted ${booking.code} — Pay ${advancePercent}% Advance`,
-            body: `${bid.transporterName} accepted ₹${Math.round(agreedPaise / 100).toLocaleString('en-IN')} & conditions. Complete ${advancePercent}% escrow advance to unlock Owner & Driver numbers.`,
+            body: `${bid.transporterName} accepted ₹${Math.round(agreedPaise / 100).toLocaleString('en-IN')} (${freeLoadingHours}h free · ₹${Math.round(detentionRatePerDayPaise / 100).toLocaleString('en-IN')}/day detention). Complete ${advancePercent}% escrow advance to unlock Owner & Driver numbers.`,
             category: 'BID',
             targetUrl: `/bookings/${booking.id}/checkout`,
           })
@@ -3918,7 +4967,7 @@ export function registerRoutes(app: Express) {
             role: 'TRANSPORTER',
             companyId: transporterCompanyId,
             title: `Quote accepted for ${booking.code} (${advancePercent}% Advance) — Owner confirmation needed`,
-            body: `Consignor accepted ₹${Math.round(agreedPaise / 100).toLocaleString('en-IN')} (${advancePercent}% advance) for ${load.originCity} → ${load.destCity}. Confirm price & conditions in Dispatch.`,
+            body: `Consignor accepted ₹${Math.round(agreedPaise / 100).toLocaleString('en-IN')} (${freeLoadingHours}h free · ₹${Math.round(detentionRatePerDayPaise / 100).toLocaleString('en-IN')}/day detention) for ${load.originCity} → ${load.destCity}. Confirm price & conditions in Dispatch.`,
             category: 'BID',
             targetUrl: '/transporter/dispatch',
           });
@@ -3930,41 +4979,95 @@ export function registerRoutes(app: Express) {
         req.auth!.role,
         req.auth!.companyId
       );
-      return { status: 201, booking: safeBooking, bid, notif };
+      return { status: 201, booking: safeBooking, bid, notif, acceptMsg, expiredSweep };
     });
 
+    if ('expiredSweep' in out && out.expiredSweep) {
+      broadcastExpiredSweep(out.expiredSweep);
+    }
     if ('message' in out) {
       res.status(out.status).json({ message: out.message });
       return;
     }
-    broadcastEvent('booking:updated', { bookingId: out.booking.id });
+    broadcastEvent('bid:accepted', { bookingId: out.booking.id, loadId: out.bid.loadId, bidId: out.bid.id });
+    broadcastEvent('booking:updated', { bookingId: out.booking.id, loadId: out.bid.loadId });
+    if (out.acceptMsg) broadcastEvent('negotiation:message', out.acceptMsg);
     broadcastEvent('notification:new', out.notif);
     res.status(201).json({ booking: out.booking, bid: out.bid });
   });
 
   app.post('/api/bids/:id/reject', requireAuth, requireRole('CONSIGNOR', 'TRANSPORTER'), (req: AuthedRequest, res: Response) => {
     const out = db.transaction((state) => {
+      const expiredSweep = expireStaleBidsForState(state);
       const bid = state.bids.find((b) => b.id === req.params.id);
-      if (!bid) return { status: 404, message: 'Bid not found.' };
+      if (!bid) return { status: 404, message: 'Bid not found.', expiredSweep };
       const load = state.loads.find((l) => l.id === bid.loadId);
-      if (!load) return { status: 404, message: 'Load not found.' };
+      if (!load) return { status: 404, message: 'Load not found.', expiredSweep };
       if (req.auth!.role === 'CONSIGNOR' && load.consignorId !== req.auth!.companyId) {
-        return { status: 403, message: 'Forbidden.' };
+        return { status: 403, message: 'Forbidden.', expiredSweep };
       }
+      const transporterCompId =
+        bid.transporterCompanyId ?? state.users.find((usr) => usr.id === bid.transporterId)?.companyId;
       if (req.auth!.role === 'TRANSPORTER') {
-        const u = state.users.find((usr) => usr.id === bid.transporterId);
-        if (bid.transporterId !== req.auth!.sub && u?.companyId !== req.auth!.companyId) {
-          return { status: 403, message: 'Forbidden.' };
+        if (bid.transporterId !== req.auth!.sub && transporterCompId !== req.auth!.companyId) {
+          return { status: 403, message: 'Forbidden.', expiredSweep };
         }
       }
+      if (bid.status === 'EXPIRED') {
+        return { status: 409, message: 'Quote already expired.', expiredSweep };
+      }
+      if (bid.status !== 'PENDING') {
+        return { status: 409, message: 'Only pending offers can be rejected.', expiredSweep };
+      }
+
       bid.status = 'REJECTED';
-      return { status: 200, bid };
+      const now = new Date().toISOString();
+      const actor = state.users.find((u) => u.id === req.auth!.sub);
+      let sysMsg: NegotiationMessage | undefined;
+      if (transporterCompId) {
+        if (!Array.isArray(state.negotiationMessages)) state.negotiationMessages = [];
+        sysMsg = {
+          id: `nmsg-${crypto.randomUUID().slice(0, 8)}`,
+          loadId: load.id,
+          transporterCompanyId: transporterCompId,
+          transporterName: bid.transporterName,
+          senderId: req.auth!.sub,
+          senderName: actor?.name || (req.auth!.role === 'CONSIGNOR' ? load.consignorName : bid.transporterName),
+          senderRole: req.auth!.role,
+          kind: 'SYSTEM',
+          text: `${req.auth!.role === 'CONSIGNOR' ? load.consignorName : bid.transporterName} declined the offer of ₹${Math.round(bid.amountPaise / 100).toLocaleString('en-IN')}. Send a new counteroffer to keep negotiating.`,
+          amountPaise: bid.amountPaise,
+          createdAt: now,
+        };
+        state.negotiationMessages.push(sysMsg);
+      }
+
+      const targetRole = req.auth!.role === 'CONSIGNOR' ? 'TRANSPORTER' : 'CONSIGNOR';
+      const targetCompany = req.auth!.role === 'CONSIGNOR' ? transporterCompId : load.consignorId;
+      const notif = targetCompany
+        ? pushNotification(state, {
+            role: targetRole,
+            companyId: targetCompany,
+            title: `Offer declined on ${load.code}`,
+            body: `Offer of ₹${Math.round(bid.amountPaise / 100).toLocaleString('en-IN')} (${load.originCity} → ${load.destCity}) was declined.`,
+            category: 'BID',
+            targetUrl: `/loads/${load.id}/negotiate`,
+          })
+        : undefined;
+
+      return { status: 200, bid, sysMsg, notif, expiredSweep };
     });
+
+    if ('expiredSweep' in out && out.expiredSweep) {
+      broadcastExpiredSweep(out.expiredSweep);
+    }
     if ('message' in out) {
       res.status(out.status).json({ message: out.message });
       return;
     }
-    broadcastEvent('bid:new', out.bid);
+    broadcastEvent('bid:rejected', out.bid);
+    if (out.sysMsg) broadcastEvent('negotiation:message', out.sysMsg);
+    if (out.notif) broadcastEvent('notification:new', out.notif);
     res.json(out.bid);
   });
 
@@ -4364,12 +5467,13 @@ export function registerRoutes(app: Express) {
     res.json({ captured: true, duplicate: result.duplicate ?? false, paymentId });
   });
 
-  // FIND TRUCKS DIRECTORY (Consignor & Admin)
+  // FIND TRUCKS DIRECTORY (Consignor, Transporter & Admin)
   app.get('/api/trucks', requireAuth, (req: AuthedRequest, res: Response) => {
     const state = db.read();
     const city = String(req.query.city || '').toLowerCase().trim();
     const dest = String(req.query.dest || '').toLowerCase().trim();
     const vehicleType = String(req.query.vehicleType || '').toLowerCase().trim();
+    const wheels = String(req.query.wheels || '').toLowerCase().trim();
     const minCapacity = Number(req.query.minCapacity || 0);
     const dateFromRaw = String(req.query.dateFrom || '').trim();
     const dateToRaw = String(req.query.dateTo || '').trim();
@@ -4410,7 +5514,8 @@ export function registerRoutes(app: Express) {
         v.kyc === 'APPROVED' &&
         v.isAvailable === true &&
         !v.engagedBookingId &&
-        !engagedMap.has(v.id)
+        !engagedMap.has(v.id) &&
+        effectiveOperationalStatus(v, engagedMap) === 'AVAILABLE'
     );
     const cityCoords = city ? resolveHubCoords(city) : null;
     const destCoords = dest ? resolveHubCoords(dest) : null;
@@ -4441,7 +5546,10 @@ export function registerRoutes(app: Express) {
       }
     }
     if (vehicleType && vehicleType !== 'all') {
-      items = items.filter((v) => v.category.toLowerCase().includes(vehicleType));
+      items = items.filter((v) => matchesBodyFilter(v.category, vehicleType));
+    }
+    if (wheels && wheels !== 'all') {
+      items = items.filter((v) => extractWheelsLabel(v.category, v.capacityMt).toLowerCase() === wheels);
     }
     if (minCapacity > 0) {
       items = items.filter((v) => v.capacityMt >= minCapacity);
@@ -4476,6 +5584,8 @@ export function registerRoutes(app: Express) {
         dest || v.preferredDest || '',
         destCoords
       );
+      const wheelsLabel = extractWheelsLabel(v.category, v.capacityMt);
+      const bodyTypeLabel = bodyFamilyLabel(inferTruckBodyFamily(v.category));
       return {
         id: v.id,
         regNo: v.regNo,
@@ -4515,6 +5625,10 @@ export function registerRoutes(app: Express) {
         routeMatchType: routeCheck.routeMatchType,
         routeMatchScore: routeCheck.routeMatchScore,
         usualRoutes: routeCheck.usualRoutes,
+        operationalStatus: effectiveOperationalStatus(v, engagedMap),
+        operationalStatusNote: v.operationalStatusNote,
+        wheelsLabel,
+        bodyTypeLabel,
         matchReason: dest
           ? `${routeCheck.matchDetail} · ${v.capacityMt} MT ${v.category}`
           : `Vahan & Chassis Verified · ${v.capacityMt} MT ${v.category} ready in ${v.availableCity ?? 'Origin'}`,
@@ -4534,6 +5648,7 @@ export function registerRoutes(app: Express) {
     const qLat = req.query.lat !== undefined ? Number(req.query.lat) : undefined;
     const qLng = req.query.lng !== undefined ? Number(req.query.lng) : undefined;
     const vehicleType = String(req.query.vehicleType || '').toLowerCase().trim();
+    const wheels = String(req.query.wheels || '').toLowerCase().trim();
     const minCapacity = Number(req.query.minCapacity || 0);
 
     const originCoords = resolveHubCoords(originCity, qLat, qLng);
@@ -4554,6 +5669,26 @@ export function registerRoutes(app: Express) {
     }
 
     const engagedMap = getEngagedVehicleMap(state);
+    let excludedUnavailableCount = 0;
+    let unloadingCount = 0;
+    let underRepairCount = 0;
+
+    for (const v of state.vehicles) {
+      if (v.kyc !== 'APPROVED' || engagedMap.has(v.id)) continue;
+      const nearOrigin =
+        (v.availableCity || '').toLowerCase().includes(originCity.toLowerCase()) ||
+        (typeof v.currentLat === 'number' &&
+          typeof v.currentLng === 'number' &&
+          haversineKm(originCoords[0], originCoords[1], v.currentLat, v.currentLng) <= Math.max(radiusKm, 35));
+      if (!nearOrigin) continue;
+      const op = effectiveOperationalStatus(v, engagedMap);
+      if (op !== 'AVAILABLE' || v.isAvailable === false) {
+        excludedUnavailableCount += 1;
+        if (op === 'UNLOADING') unloadingCount += 1;
+        if (op === 'UNDER_REPAIR' || op === 'MAINTENANCE') underRepairCount += 1;
+      }
+    }
+
     const candidates = state.vehicles
       .filter(
         (v) =>
@@ -4561,10 +5696,14 @@ export function registerRoutes(app: Express) {
           v.isAvailable !== false &&
           !v.engagedBookingId &&
           !engagedMap.has(v.id) &&
+          effectiveOperationalStatus(v, engagedMap) === 'AVAILABLE' &&
           typeof v.currentLat === 'number' &&
           typeof v.currentLng === 'number'
       )
       .filter((v) => (minCapacity > 0 ? v.capacityMt >= minCapacity : true))
+      .filter((v) =>
+        wheels && wheels !== 'all' ? extractWheelsLabel(v.category, v.capacityMt).toLowerCase() === wheels : true
+      )
       .map((v) => {
         const company = state.companies.find((c) => c.id === v.ownerId);
         const driver = v.driverId ? state.drivers.find((d) => d.id === v.driverId) : undefined;
@@ -4573,7 +5712,7 @@ export function registerRoutes(app: Express) {
         const bodyMatches =
           !vehicleType ||
           vehicleType === 'all' ||
-          v.category.toLowerCase().includes(vehicleType.split(' ')[0]);
+          matchesBodyFilter(v.category, vehicleType);
         const routeCheck = matchVehicleToCorridor(
           state,
           v,
@@ -4585,6 +5724,8 @@ export function registerRoutes(app: Express) {
         const canSeeContacts =
           req.auth!.role === 'ADMIN' ||
           (req.auth!.role === 'TRANSPORTER' && v.ownerId === req.auth!.companyId);
+        const wheelsLabel = extractWheelsLabel(v.category, v.capacityMt);
+        const bodyTypeLabel = bodyFamilyLabel(inferTruckBodyFamily(v.category));
         return {
           id: v.id,
           regNo: v.regNo,
@@ -4627,6 +5768,10 @@ export function registerRoutes(app: Express) {
           routeMatchType: routeCheck.routeMatchType,
           routeMatchScore: routeCheck.routeMatchScore,
           usualRoutes: routeCheck.usualRoutes,
+          operationalStatus: effectiveOperationalStatus(v, engagedMap),
+          operationalStatusNote: v.operationalStatusNote,
+          wheelsLabel,
+          bodyTypeLabel,
           matchReason: destCity
             ? `${routeCheck.matchDetail} · ${distKm.toFixed(1)} km from ${originCity}`
             : distKm <= radiusKm
@@ -4681,6 +5826,9 @@ export function registerRoutes(app: Express) {
       radiusKm,
       withinRadiusCount: withinRadius.length,
       routeMatchedCount: routeMatchedWithinRadius.length,
+      excludedUnavailableCount,
+      unloadingCount,
+      underRepairCount,
       trucks: resultTrucks,
       fallbackUsed,
     });
@@ -4690,6 +5838,10 @@ export function registerRoutes(app: Express) {
     const vehicleId = String(req.body?.vehicleId || '');
     const amountPaise = Math.round(Number(req.body?.amountPaise));
     const advParsed = parseAdvancePercent(req.body?.advancePercent, 15);
+    const valParsed = parseValidityHours(req.body?.validityHours, 6);
+    const detParsed = parseDetentionPaise(req.body?.detentionRatePerDayPaise, 250000);
+    const freeParsed = parseFreeLoadingHours(req.body?.freeLoadingHours, 24);
+    const termsChecklist = normalizeTermsChecklist(req.body?.termsChecklist);
     const note = String(req.body?.note || '').trim();
     if (!vehicleId || !Number.isInteger(amountPaise) || amountPaise <= 0) {
       res.status(400).json({ message: 'Vehicle ID and positive integer paise quotation amount required.' });
@@ -4699,27 +5851,44 @@ export function registerRoutes(app: Express) {
       res.status(400).json({ message: advParsed.message });
       return;
     }
+    if (!valParsed.ok) {
+      res.status(400).json({ message: valParsed.message });
+      return;
+    }
+    if (!detParsed.ok) {
+      res.status(400).json({ message: detParsed.message });
+      return;
+    }
+    if (!freeParsed.ok) {
+      res.status(400).json({ message: freeParsed.message });
+      return;
+    }
 
     const out = db.transaction((state) => {
+      const expiredSweep = expireStaleBidsForState(state);
       const load = state.loads.find((l) => l.id === req.params.id);
-      if (!load) return { status: 404, message: 'Load not found.' };
+      if (!load) return { status: 404, message: 'Load not found.', expiredSweep };
       if (req.auth!.role === 'CONSIGNOR' && load.consignorId !== req.auth!.companyId) {
-        return { status: 403, message: 'Forbidden.' };
+        return { status: 403, message: 'Forbidden.', expiredSweep };
       }
-      if (load.status !== 'OPEN' && load.status !== 'NEGOTIATING') {
-        return { status: 409, message: 'Load is already booked or closed.' };
+      if (load.status !== 'DRAFT' && load.status !== 'OPEN' && load.status !== 'NEGOTIATING') {
+        return { status: 409, message: 'Load is already booked or closed.', expiredSweep };
       }
       const vehicle = state.vehicles.find((v) => v.id === vehicleId);
-      if (!vehicle) return { status: 404, message: 'Vehicle not found.' };
+      if (!vehicle) return { status: 404, message: 'Vehicle not found.', expiredSweep };
       const engagedMap = getEngagedVehicleMap(state);
       if (engagedMap.has(vehicle.id)) {
-        return { status: 409, message: `Truck ${vehicle.regNo} is currently engaged on another active load.` };
+        return { status: 409, message: `Truck ${vehicle.regNo} is currently engaged on another active load.`, expiredSweep };
       }
 
       const ownerUser = state.users.find((u) => u.companyId === vehicle.ownerId && u.role === 'TRANSPORTER');
       const ownerCompany = state.companies.find((c) => c.id === vehicle.ownerId);
       load.status = 'NEGOTIATING';
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + valParsed.value * 3600000).toISOString();
+      const guardrail = computeFairnessGuardrail(state, load);
+      const fairness = classifyOfferFairnessBand(guardrail, amountPaise);
 
       const bid: Bid = {
         id: `bid-${crypto.randomUUID().slice(0, 8)}`,
@@ -4731,20 +5900,27 @@ export function registerRoutes(app: Express) {
         proposedByRole: 'CONSIGNOR',
         amountPaise,
         advancePercent: advParsed.value,
+        detentionRatePerDayPaise: detParsed.value,
+        freeLoadingHours: freeParsed.value,
+        validityHours: valParsed.value,
+        expiresAt,
+        fairnessStatus: fairness.status,
+        fairnessReason: fairness.reason,
         proposedVehicleId: vehicle.id,
         proposedVehicleRegNo: vehicle.regNo,
+        termsChecklist,
         status: 'PENDING',
         note:
           note ||
-          `Direct consignor quotation to nearby truck ${vehicle.regNo} (Owner: ${
+          `Direct consignor quotation to matched truck ${vehicle.regNo} (Owner: ${
             vehicle.ownerContactName || vehicle.ownerName
-          }, ${vehicle.ownerPhone || ''})`,
+          })`,
         createdAt: now,
       };
       state.bids.push(bid);
 
       if (!Array.isArray(state.negotiationMessages)) state.negotiationMessages = [];
-      state.negotiationMessages.push({
+      const offerMsg: NegotiationMessage = {
         id: `nmsg-${crypto.randomUUID().slice(0, 8)}`,
         loadId: load.id,
         transporterCompanyId: vehicle.ownerId,
@@ -4753,18 +5929,25 @@ export function registerRoutes(app: Express) {
         senderName: load.consignorName,
         senderRole: 'CONSIGNOR',
         kind: 'OFFER_EVENT',
-        text: bid.note || `Direct quote ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} for ${vehicle.regNo}`,
+        text:
+          bid.note ||
+          `Direct quote ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} for ${vehicle.regNo} (${advParsed.value}% adv · ${freeParsed.value}h free)`,
         amountPaise,
         advancePercent: advParsed.value,
+        detentionRatePerDayPaise: detParsed.value,
+        freeLoadingHours: freeParsed.value,
+        expiresAt,
+        termsChecklist,
         vehicleRegNo: vehicle.regNo,
         createdAt: now,
-      });
+      };
+      state.negotiationMessages.push(offerMsg);
 
       const notif = pushNotification(state, {
         role: 'TRANSPORTER',
         companyId: vehicle.ownerId,
         title: `Direct truck quotation for ${vehicle.regNo}`,
-        body: `${load.consignorName} offered ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${advParsed.value}% advance) on ${load.originCity} → ${load.destCity} (${load.code}).`,
+        body: `${load.consignorName} offered ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${advParsed.value}% adv · ${freeParsed.value}h free) on ${load.originCity} → ${load.destCity} (${load.code}).`,
         category: 'BID',
         targetUrl: `/loads/${load.id}/negotiate`,
       });
@@ -4781,22 +5964,28 @@ export function registerRoutes(app: Express) {
         createdAt: now,
       });
 
-      return { status: 201, bid, notif, vehicle };
+      return { status: 201, bid, offerMsg, notif, vehicle, expiredSweep };
     });
 
+    if ('expiredSweep' in out && out.expiredSweep) {
+      broadcastExpiredSweep(out.expiredSweep);
+    }
     if ('message' in out) {
       res.status(out.status).json({ message: out.message });
       return;
     }
     broadcastEvent('bid:new', out.bid);
+    broadcastEvent('negotiation:message', out.offerMsg);
     broadcastEvent('notification:new', out.notif);
     res.status(201).json({ bid: out.bid, vehicle: out.vehicle });
   });
 
   // VEHICLES & DOCUMENTS (Transporter)
   app.get('/api/vehicles', requireAuth, (req: AuthedRequest, res: Response) => {
+    sweepExpiredBidsWithEvents();
     const state = db.read();
     const engagedMap = getEngagedVehicleMap(state);
+    const heldMap = getHeldVehicleMap(state);
     const items =
       req.auth!.role === 'ADMIN'
         ? state.vehicles
@@ -4804,6 +5993,7 @@ export function registerRoutes(app: Express) {
 
     const enriched = items.map((v) => {
       const engaged = engagedMap.get(v.id);
+      const held = heldMap.get(v.id);
       return {
         ...v,
         isAvailable: engaged ? false : v.isAvailable,
@@ -4813,6 +6003,9 @@ export function registerRoutes(app: Express) {
         engagedLoadCode: engaged?.loadCode ?? v.engagedLoadCode,
         engagedRoute: engaged?.route ?? v.engagedRoute,
         engagedAt: engaged?.engagedAt ?? v.engagedAt,
+        heldBidId: held?.bidId,
+        heldLoadCode: held?.loadCode,
+        heldUntil: held?.heldUntil,
         chassisMasked: maskId(v.chassisNo, 4, 4),
         documents: state.documents.filter((d) => d.vehicleId === v.id),
       };
@@ -4821,6 +6014,7 @@ export function registerRoutes(app: Express) {
   });
 
   app.get('/api/vehicles/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+    sweepExpiredBidsWithEvents();
     const state = db.read();
     const vehicle = state.vehicles.find((v) => v.id === req.params.id);
     if (!vehicle) {
@@ -4832,7 +6026,9 @@ export function registerRoutes(app: Express) {
       return;
     }
     const engagedMap = getEngagedVehicleMap(state);
+    const heldMap = getHeldVehicleMap(state);
     const engaged = engagedMap.get(vehicle.id);
+    const held = heldMap.get(vehicle.id);
     const documents = state.documents.filter((d) => d.vehicleId === vehicle.id);
     res.json({
       vehicle: {
@@ -4844,6 +6040,9 @@ export function registerRoutes(app: Express) {
         engagedLoadCode: engaged?.loadCode ?? vehicle.engagedLoadCode,
         engagedRoute: engaged?.route ?? vehicle.engagedRoute,
         engagedAt: engaged?.engagedAt ?? vehicle.engagedAt,
+        heldBidId: held?.bidId,
+        heldLoadCode: held?.loadCode,
+        heldUntil: held?.heldUntil,
         chassisMasked: maskId(vehicle.chassisNo, 4, 4),
       },
       documents,
@@ -5206,7 +6405,20 @@ export function registerRoutes(app: Express) {
           : parivahanResult?.permitUntil || new Date(Date.now() + 90 * 86400000).toISOString(),
         driverName: driverName ? String(driverName).trim() : undefined,
         driverPhone: normalizedDriverPhone ?? undefined,
-        isAvailable: adminApproved && Boolean(listAvailable),
+        isAvailable:
+          adminApproved &&
+          Boolean(listAvailable) &&
+          (!req.body?.operationalStatus || req.body?.operationalStatus === 'AVAILABLE'),
+        operationalStatus: VALID_OPERATIONAL_STATUSES.includes(
+          String(req.body?.operationalStatus || '').toUpperCase() as VehicleOperationalStatus
+        )
+          ? (String(req.body.operationalStatus).toUpperCase() as VehicleOperationalStatus)
+          : adminApproved && Boolean(listAvailable)
+          ? 'AVAILABLE'
+          : 'MAINTENANCE',
+        operationalStatusNote: req.body?.operationalStatusNote
+          ? String(req.body.operationalStatusNote).trim().slice(0, 200)
+          : undefined,
         availableCity: city,
         preferredDest: resolvedPreferredDest,
         availableFrom: now,
@@ -5477,20 +6689,45 @@ export function registerRoutes(app: Express) {
         return { status: 403, message: 'Forbidden.' };
       }
 
-      const isAvailable = Boolean(req.body?.isAvailable);
-      if (isAvailable && vehicle.kyc !== 'APPROVED') {
-        return { status: 400, message: 'Only KYC APPROVED vehicles can be listed in the Find Trucks directory.' };
+      const rawOpStatus = req.body?.operationalStatus
+        ? String(req.body.operationalStatus).toUpperCase().trim()
+        : undefined;
+      if (rawOpStatus && !VALID_OPERATIONAL_STATUSES.includes(rawOpStatus as VehicleOperationalStatus)) {
+        return { status: 400, message: 'Invalid operationalStatus value.' };
+      }
+      const nextOpStatus = rawOpStatus as VehicleOperationalStatus | undefined;
+
+      const requestedAvailable =
+        req.body?.isAvailable !== undefined
+          ? Boolean(req.body.isAvailable)
+          : nextOpStatus
+          ? nextOpStatus === 'AVAILABLE'
+          : Boolean(vehicle.isAvailable);
+
+      const finalAvailable = nextOpStatus && nextOpStatus !== 'AVAILABLE' ? false : requestedAvailable;
+
+      if (finalAvailable && vehicle.kyc !== 'APPROVED') {
+        return { status: 400, message: 'Only KYC APPROVED vehicles can be listed as Available for matching.' };
       }
       const engagedMap = getEngagedVehicleMap(state);
       const engaged = engagedMap.get(vehicle.id);
-      if (isAvailable && engaged) {
+      if (finalAvailable && engaged) {
         return {
           status: 409,
           message: `Vehicle ${vehicle.regNo} is engaged on active booking ${engaged.bookingCode} (${engaged.route}). Complete delivery before re-listing.`,
         };
       }
 
-      vehicle.isAvailable = isAvailable;
+      vehicle.isAvailable = finalAvailable;
+      vehicle.operationalStatus =
+        nextOpStatus ?? (finalAvailable ? 'AVAILABLE' : vehicle.operationalStatus === 'AVAILABLE' || !vehicle.operationalStatus ? 'MAINTENANCE' : vehicle.operationalStatus);
+      if (req.body?.operationalStatusNote !== undefined) {
+        const note = String(req.body.operationalStatusNote).trim().slice(0, 200);
+        vehicle.operationalStatusNote = note || undefined;
+      } else if (vehicle.operationalStatus === 'AVAILABLE') {
+        vehicle.operationalStatusNote = undefined;
+      }
+
       if (req.body?.availableCity) {
         vehicle.availableCity = String(req.body.availableCity).trim();
         const c = resolveHubCoords(vehicle.availableCity);
@@ -5841,6 +7078,65 @@ export function registerRoutes(app: Express) {
       return;
     }
 
+    const rawDlDoc = req.body?.dlDocument as Record<string, unknown> | undefined;
+    let validatedDlDoc:
+      | {
+          type: DocType;
+          title: string;
+          fileName: string;
+          mimeType: string;
+          previewDataUrl?: string;
+          expiresAt?: string;
+        }
+      | undefined;
+    if (rawDlDoc && (rawDlDoc.previewDataUrl || rawDlDoc.fileName)) {
+      const checked = validateDocUploadPayload(
+        {
+          type: 'DL',
+          title: rawDlDoc.title || `Sarathi DL · ${name}`,
+          fileName: rawDlDoc.fileName || `dl-${Date.now()}.jpg`,
+          mimeType: rawDlDoc.mimeType || 'image/jpeg',
+          previewDataUrl: rawDlDoc.previewDataUrl,
+          expiresAt: rawDlDoc.expiresAt || dlValidUntilRaw || undefined,
+        },
+        { requirePayload: true }
+      );
+      if (!checked.ok) {
+        res.status(400).json({ message: checked.message });
+        return;
+      }
+      validatedDlDoc = checked;
+    }
+
+    const rawPhotoDoc = req.body?.driverPhotoDocument as Record<string, unknown> | undefined;
+    let validatedPhotoDoc:
+      | {
+          type: DocType;
+          title: string;
+          fileName: string;
+          mimeType: string;
+          previewDataUrl?: string;
+          expiresAt?: string;
+        }
+      | undefined;
+    if (rawPhotoDoc && (rawPhotoDoc.previewDataUrl || rawPhotoDoc.fileName)) {
+      const checked = validateDocUploadPayload(
+        {
+          type: 'DRIVER_PHOTO',
+          title: rawPhotoDoc.title || `Driver Photo · ${name}`,
+          fileName: rawPhotoDoc.fileName || `driver-photo-${Date.now()}.jpg`,
+          mimeType: rawPhotoDoc.mimeType || 'image/jpeg',
+          previewDataUrl: rawPhotoDoc.previewDataUrl,
+        },
+        { requirePayload: true }
+      );
+      if (!checked.ok) {
+        res.status(400).json({ message: checked.message });
+        return;
+      }
+      validatedPhotoDoc = checked;
+    }
+
     const out = db.transaction((state) => {
       if (state.drivers.some((d) => d.dlNumberNormalized === rawDl)) {
         return { status: 409, message: 'A driver with this DL number is already registered.' };
@@ -5882,8 +7178,54 @@ export function registerRoutes(app: Express) {
         createdAt: now,
       };
       state.drivers.unshift(driver);
+      const actor = state.users.find((u) => u.id === req.auth!.sub);
+
+      if (validatedDlDoc) {
+        const dlDoc: DocumentRecord = {
+          id: `doc-${crypto.randomUUID().slice(0, 8)}`,
+          type: 'DL',
+          title: validatedDlDoc.title || `Sarathi DL · ${driver.name}`,
+          fileKey: `driver-${driver.id}-dl-${Date.now()}-${validatedDlDoc.fileName}`,
+          driverId: driver.id,
+          companyId: driver.companyId,
+          mimeType: validatedDlDoc.mimeType,
+          previewDataUrl: validatedDlDoc.previewDataUrl,
+          expiresAt: validatedDlDoc.expiresAt ?? driver.dlValidUntil,
+          uploadedBy: actor?.name ?? driver.companyName,
+          status: 'IN_REVIEW',
+          uploadedAt: now,
+        };
+        state.documents.unshift(dlDoc);
+        state.notifications.unshift({
+          id: `notif-${crypto.randomUUID().slice(0, 8)}`,
+          role: 'ADMIN',
+          title: `DL Scan Uploaded · ${driver.name}`,
+          body: `${dlDoc.title} submitted by ${actor?.name ?? driver.companyName} for Admin KYC review.`,
+          category: 'KYC',
+          targetUrl: '/admin/documents',
+          read: false,
+          createdAt: now,
+        });
+      }
+
+      if (validatedPhotoDoc) {
+        const photoDoc: DocumentRecord = {
+          id: `doc-${crypto.randomUUID().slice(0, 8)}`,
+          type: 'DRIVER_PHOTO',
+          title: validatedPhotoDoc.title || `Driver Photo · ${driver.name}`,
+          fileKey: `driver-${driver.id}-photo-${Date.now()}-${validatedPhotoDoc.fileName}`,
+          driverId: driver.id,
+          companyId: driver.companyId,
+          mimeType: validatedPhotoDoc.mimeType,
+          previewDataUrl: validatedPhotoDoc.previewDataUrl,
+          uploadedBy: actor?.name ?? driver.companyName,
+          status: 'IN_REVIEW',
+          uploadedAt: now,
+        };
+        state.documents.unshift(photoDoc);
+      }
+
       if (consentAccepted) {
-        const actor = state.users.find((u) => u.id === req.auth!.sub);
         state.auditLogs.unshift({
           id: `aud-${crypto.randomUUID().slice(0, 8)}`,
           actorId: req.auth!.sub,
@@ -5908,6 +7250,78 @@ export function registerRoutes(app: Express) {
     }
     broadcastEvent('kyc:updated', sanitizeDriver(out.driver));
     res.status(201).json(sanitizeDriver(out.driver));
+  });
+
+  app.post('/api/drivers/:id/documents', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
+    const { type, title, fileKey, fileName, mimeType, previewDataUrl, expiresAt } = req.body ?? {};
+    const requestedType = String(type || 'DL').toUpperCase();
+    if (!['DL', 'DRIVER_PHOTO'].includes(requestedType)) {
+      res.status(400).json({ message: 'Driver document type must be DL or DRIVER_PHOTO.' });
+      return;
+    }
+
+    const validated = validateDocUploadPayload(
+      {
+        type: requestedType,
+        title,
+        fileName: fileName || fileKey || `${requestedType.toLowerCase()}-${Date.now()}.jpg`,
+        mimeType: mimeType || 'image/jpeg',
+        previewDataUrl,
+        expiresAt,
+      },
+      { requirePayload: true }
+    );
+    if (!validated.ok) {
+      res.status(400).json({ message: validated.message });
+      return;
+    }
+
+    const out = db.transaction((state) => {
+      const driver = state.drivers.find((d) => d.id === req.params.id);
+      if (!driver) return { status: 404, message: 'Driver not found.' };
+      if (req.auth!.role === 'TRANSPORTER' && driver.companyId !== req.auth!.companyId) {
+        return { status: 403, message: 'Forbidden.' };
+      }
+      const actor = state.users.find((u) => u.id === req.auth!.sub);
+      const now = new Date().toISOString();
+
+      const doc: DocumentRecord = {
+        id: `doc-${crypto.randomUUID().slice(0, 8)}`,
+        type: validated.type,
+        title:
+          validated.title && validated.title !== DOC_DEFAULT_TITLES[validated.type]
+            ? validated.title
+            : `${validated.type === 'DL' ? 'Sarathi Driving Licence (DL)' : 'Driver Photo'} · ${driver.name}`,
+        fileKey: `driver-${driver.id}-${validated.type.toLowerCase()}-${Date.now()}-${validated.fileName}`,
+        driverId: driver.id,
+        companyId: driver.companyId,
+        mimeType: validated.mimeType,
+        previewDataUrl: validated.previewDataUrl,
+        expiresAt: validated.expiresAt ?? (validated.type === 'DL' ? driver.dlValidUntil : undefined),
+        uploadedBy: actor?.name ?? driver.companyName,
+        status: 'IN_REVIEW',
+        uploadedAt: now,
+      };
+      state.documents.unshift(doc);
+      state.notifications.unshift({
+        id: `notif-${crypto.randomUUID().slice(0, 8)}`,
+        role: 'ADMIN',
+        title: `${validated.type} Scan Uploaded · ${driver.name}`,
+        body: `${doc.title} submitted by ${actor?.name ?? driver.companyName} for Admin KYC review.`,
+        category: 'KYC',
+        targetUrl: '/admin/documents',
+        read: false,
+        createdAt: now,
+      });
+      return { status: 201, doc };
+    });
+
+    if ('message' in out) {
+      res.status(out.status).json({ message: out.message });
+      return;
+    }
+    broadcastEvent('kyc:updated', out.doc);
+    res.status(201).json(out.doc);
   });
 
   app.post('/api/drivers/:id/dl-verify', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
@@ -6109,6 +7523,304 @@ export function registerRoutes(app: Express) {
         return { ...t, booking, load, vehicle };
       });
     res.json(enriched);
+  });
+
+  app.get('/api/analytics/trips', requireAuth, (req: AuthedRequest, res: Response) => {
+    const state = db.read();
+    const rawRange = String(req.query.range || 'all').toLowerCase();
+    const range: '7d' | '30d' | 'all' =
+      rawRange === '7d' ? '7d' : rawRange === '30d' ? '30d' : 'all';
+
+    const scopedAll = state.trips
+      .map((t) => {
+        const booking = state.bookings.find((bk) => bk.id === t.bookingId);
+        const load = booking ? state.loads.find((l) => l.id === booking.loadId) : undefined;
+        const vehicle = state.vehicles.find((v) => v.id === t.vehicleId);
+        return { trip: t, booking, load, vehicle };
+      })
+      .filter(({ booking, load, vehicle }) => {
+        if (req.auth!.role === 'ADMIN') return true;
+        if (req.auth!.role === 'CONSIGNOR') {
+          return load?.consignorId === req.auth!.companyId;
+        }
+        if (req.auth!.role === 'TRANSPORTER') {
+          return (
+            booking?.transporterCompanyId === req.auth!.companyId ||
+            vehicle?.ownerId === req.auth!.companyId
+          );
+        }
+        return false;
+      });
+
+    const cutoffMs =
+      range === '7d'
+        ? Date.now() - 7 * 86_400_000
+        : range === '30d'
+        ? Date.now() - 30 * 86_400_000
+        : 0;
+
+    const scoped = scopedAll.filter(({ trip, booking }) => {
+      if (cutoffMs === 0) return true;
+      const refIso = trip.deliveredAt || trip.startedAt || booking?.createdAt;
+      if (!refIso) return false;
+      const ms = new Date(refIso).getTime();
+      return Number.isFinite(ms) && ms >= cutoffMs;
+    });
+
+    let completedTrips = 0;
+    let activeTrips = 0;
+    let disputedTrips = 0;
+    let totalDistanceKm = 0;
+    let totalTonnageMt = 0;
+    let totalFreightPaise = 0;
+    let totalMtKm = 0;
+    let escrowReleasedPaise = 0;
+    let escrowPendingPaise = 0;
+
+    const transitHoursList: number[] = [];
+    const speedSamples: number[] = [];
+    let onTimeChecked = 0;
+    let onTimePassed = 0;
+
+    const corridorMap = new Map<
+      string,
+      {
+        corridor: string;
+        originCity: string;
+        destCity: string;
+        tripsCount: number;
+        completedCount: number;
+        totalDistanceKm: number;
+        totalFreightPaise: number;
+        transitHoursSum: number;
+        transitHoursCount: number;
+      }
+    >();
+
+    const recentTrips: Array<{
+      tripId: string;
+      bookingCode: string;
+      loadCode: string;
+      route: string;
+      vehicleRegNo: string;
+      distanceKm: number;
+      weightMt: number;
+      agreedPaise: number;
+      perKmPaise: number;
+      transitHours: number | null;
+      avgSpeedKmph: number | null;
+      status: 'DELIVERED' | 'IN_TRANSIT' | 'DISPUTED';
+      onTime: boolean | null;
+      startedAt?: string;
+      deliveredAt?: string;
+      sortRef: string;
+    }> = [];
+
+    const ratingValues: number[] = [];
+
+    for (const { trip, booking, load, vehicle } of scoped) {
+      const hasOpenDispute = booking
+        ? state.disputes.some((d) => d.bookingId === booking.id && d.status !== 'RESOLVED')
+        : false;
+      const isDelivered = Boolean(trip.deliveredAt) || load?.status === 'DELIVERED';
+      const status: 'DELIVERED' | 'IN_TRANSIT' | 'DISPUTED' = hasOpenDispute
+        ? 'DISPUTED'
+        : isDelivered
+        ? 'DELIVERED'
+        : 'IN_TRANSIT';
+
+      if (status === 'DISPUTED') disputedTrips += 1;
+      else if (status === 'DELIVERED') completedTrips += 1;
+      else activeTrips += 1;
+
+      const distKm = Math.max(0, load?.distanceKm ?? 0);
+      const weightMt = Math.max(0, load?.weightMt ?? 0);
+      const agreedPaise = booking?.agreedPaise ?? load?.budgetPaise ?? 0;
+
+      totalDistanceKm += distKm;
+      totalTonnageMt += weightMt;
+      totalFreightPaise += agreedPaise;
+      totalMtKm += distKm * weightMt;
+
+      if (booking) {
+        if (booking.balanceReleased) {
+          escrowReleasedPaise += booking.agreedPaise;
+        } else if (booking.advancePaid) {
+          escrowReleasedPaise += booking.advancePaise;
+          escrowPendingPaise += booking.balancePaise;
+        } else {
+          escrowPendingPaise += booking.agreedPaise;
+        }
+      }
+
+      let transitHours: number | null = null;
+      if (trip.startedAt && trip.deliveredAt) {
+        const hrs =
+          (new Date(trip.deliveredAt).getTime() - new Date(trip.startedAt).getTime()) /
+          3_600_000;
+        if (Number.isFinite(hrs) && hrs > 0) {
+          transitHours = Number(hrs.toFixed(1));
+          transitHoursList.push(hrs);
+        }
+      }
+
+      const validPings = (trip.pings ?? []).filter((p) => Number(p.speedKmph) > 0);
+      let avgTripSpeed: number | null = null;
+      if (validPings.length > 0) {
+        const sumSpd = validPings.reduce((s, p) => s + Number(p.speedKmph), 0);
+        avgTripSpeed = Math.round(sumSpd / validPings.length);
+        speedSamples.push(avgTripSpeed);
+      }
+
+      let onTime: boolean | null = null;
+      if (isDelivered && distKm > 0 && transitHours !== null) {
+        const expectedMaxHrs = Math.max(2, (distKm / 40) * 1.15);
+        onTime = transitHours <= expectedMaxHrs;
+        onTimeChecked += 1;
+        if (onTime) onTimePassed += 1;
+      } else if (isDelivered) {
+        onTime = !hasOpenDispute;
+        onTimeChecked += 1;
+        if (onTime) onTimePassed += 1;
+      }
+
+      const originCity = load?.originCity || 'Origin';
+      const destCity = load?.destCity || 'Destination';
+      const corridorKey = `${originCity} → ${destCity}`;
+      const existingCor = corridorMap.get(corridorKey) ?? {
+        corridor: corridorKey,
+        originCity,
+        destCity,
+        tripsCount: 0,
+        completedCount: 0,
+        totalDistanceKm: 0,
+        totalFreightPaise: 0,
+        transitHoursSum: 0,
+        transitHoursCount: 0,
+      };
+      existingCor.tripsCount += 1;
+      if (isDelivered) existingCor.completedCount += 1;
+      existingCor.totalDistanceKm += distKm;
+      existingCor.totalFreightPaise += agreedPaise;
+      if (transitHours !== null) {
+        existingCor.transitHoursSum += transitHours;
+        existingCor.transitHoursCount += 1;
+      }
+      corridorMap.set(corridorKey, existingCor);
+
+      const tripReviews = state.reviews.filter(
+        (r) => r.tripId === trip.id || (booking && r.bookingId === booking.id)
+      );
+      for (const rev of tripReviews) {
+        ratingValues.push(rev.transporterRating);
+      }
+
+      recentTrips.push({
+        tripId: trip.id,
+        bookingCode: booking?.code ?? '—',
+        loadCode: load?.code ?? '—',
+        route: corridorKey,
+        vehicleRegNo: vehicle?.regNo ?? 'Unassigned',
+        distanceKm: distKm,
+        weightMt,
+        agreedPaise,
+        perKmPaise: distKm > 0 ? Math.round(agreedPaise / distKm) : 0,
+        transitHours,
+        avgSpeedKmph: avgTripSpeed,
+        status,
+        onTime,
+        startedAt: trip.startedAt,
+        deliveredAt: trip.deliveredAt,
+        sortRef: trip.deliveredAt || trip.startedAt || booking?.createdAt || '',
+      });
+    }
+
+    const totalTrips = scoped.length;
+    const avgFreightPaise = totalTrips > 0 ? Math.round(totalFreightPaise / totalTrips) : 0;
+    const avgRatePerKmPaise =
+      totalDistanceKm > 0 ? Math.round(totalFreightPaise / totalDistanceKm) : 0;
+    const avgRatePerMtKmPaise = totalMtKm > 0 ? Math.round(totalFreightPaise / totalMtKm) : 0;
+    const avgTransitHours =
+      transitHoursList.length > 0
+        ? Number(
+            (
+              transitHoursList.reduce((a, b) => a + b, 0) / transitHoursList.length
+            ).toFixed(1)
+          )
+        : null;
+    const avgSpeedKmph =
+      speedSamples.length > 0
+        ? Math.round(speedSamples.reduce((a, b) => a + b, 0) / speedSamples.length)
+        : null;
+    const onTimeDeliveryRatePct =
+      onTimeChecked > 0 ? Math.round((onTimePassed / onTimeChecked) * 100) : null;
+    const disputeRatePct = totalTrips > 0 ? Math.round((disputedTrips / totalTrips) * 100) : 0;
+    const avgRating =
+      ratingValues.length > 0
+        ? Number((ratingValues.reduce((a, b) => a + b, 0) / ratingValues.length).toFixed(1))
+        : null;
+
+    const corridors = Array.from(corridorMap.values())
+      .map((c) => ({
+        corridor: c.corridor,
+        originCity: c.originCity,
+        destCity: c.destCity,
+        tripsCount: c.tripsCount,
+        completedCount: c.completedCount,
+        totalDistanceKm: c.totalDistanceKm,
+        totalFreightPaise: c.totalFreightPaise,
+        avgRatePerKmPaise:
+          c.totalDistanceKm > 0 ? Math.round(c.totalFreightPaise / c.totalDistanceKm) : 0,
+        avgTransitHours:
+          c.transitHoursCount > 0
+            ? Number((c.transitHoursSum / c.transitHoursCount).toFixed(1))
+            : null,
+      }))
+      .sort((a, b) => b.totalFreightPaise - a.totalFreightPaise || b.tripsCount - a.tripsCount)
+      .slice(0, 8);
+
+    const statusCounts: Record<'DELIVERED' | 'IN_TRANSIT' | 'DISPUTED', { count: number; freightPaise: number }> = {
+      DELIVERED: { count: 0, freightPaise: 0 },
+      IN_TRANSIT: { count: 0, freightPaise: 0 },
+      DISPUTED: { count: 0, freightPaise: 0 },
+    };
+    for (const r of recentTrips) {
+      statusCounts[r.status].count += 1;
+      statusCounts[r.status].freightPaise += r.agreedPaise;
+    }
+
+    recentTrips.sort((a, b) => b.sortRef.localeCompare(a.sortRef));
+
+    res.json({
+      range,
+      totalAllTimeTrips: scopedAll.length,
+      summary: {
+        totalTrips,
+        completedTrips,
+        activeTrips,
+        disputedTrips,
+        totalDistanceKm,
+        totalTonnageMt,
+        totalFreightPaise,
+        avgFreightPaise,
+        avgRatePerKmPaise,
+        avgRatePerMtKmPaise,
+        avgTransitHours,
+        avgSpeedKmph,
+        onTimeDeliveryRatePct,
+        disputeRatePct,
+        escrowReleasedPaise,
+        escrowPendingPaise,
+        avgRating,
+      },
+      corridors,
+      statusBreakdown: [
+        { key: 'DELIVERED', label: 'Delivered & POD Verified', ...statusCounts.DELIVERED },
+        { key: 'IN_TRANSIT', label: 'Active in Transit', ...statusCounts.IN_TRANSIT },
+        { key: 'DISPUTED', label: 'Disputed / Escrow Paused', ...statusCounts.DISPUTED },
+      ],
+      recentTrips: recentTrips.slice(0, 8).map(({ sortRef: _s, ...row }) => row),
+    });
   });
 
   app.get('/api/trips/:id', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -7555,6 +9267,17 @@ Rules:
       }
     }
 
+    const rawExpiresAt = req.body?.expiresAt ? String(req.body.expiresAt).trim() : '';
+    let expiresAt: string | undefined;
+    if (rawExpiresAt) {
+      const parsedExp = /^\d{4}-\d{2}-\d{2}$/.test(rawExpiresAt)
+        ? new Date(`${rawExpiresAt}T23:59:59.999Z`)
+        : new Date(rawExpiresAt);
+      if (!Number.isNaN(parsedExp.getTime())) {
+        expiresAt = parsedExp.toISOString();
+      }
+    }
+
     const out = db.transaction((state) => {
       const actor = state.users.find((u) => u.id === req.auth!.sub);
       const now = new Date().toISOString();
@@ -7574,6 +9297,7 @@ Rules:
         companyId,
         mimeType,
         previewDataUrl,
+        expiresAt,
         uploadedBy: actor?.name ?? 'Admin Officer',
         status: (autoApprove ? 'APPROVED' : 'IN_REVIEW') as 'APPROVED' | 'IN_REVIEW',
         reviewNote: autoApprove ? 'Uploaded & verified by Admin KYC Desk.' : 'Uploaded by Admin KYC Desk for verification.',
@@ -9805,6 +11529,486 @@ Rules:
     }
     broadcastEvent('notification:new', out.notif);
     res.status(201).json(out.review);
+  });
+
+  // 2-WAY PARTNER TRUCK BIDDING (Transporter <-> Outside Platform Truck Owner)
+  function sweepPartnerTruckBidExpiries(state: DatabaseState) {
+    const nowMs = Date.now();
+    for (const pb of state.partnerTruckBids ?? []) {
+      if ((pb.status === 'PENDING' || pb.status === 'COUNTERED') && pb.expiresAt) {
+        const exp = new Date(pb.expiresAt).getTime();
+        if (Number.isFinite(exp) && exp <= nowMs) {
+          pb.status = 'EXPIRED';
+        }
+      }
+    }
+  }
+
+  app.get('/api/partner-truck-bids', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
+    const state = db.read();
+    const list = (state.partnerTruckBids ?? []).filter((pb) =>
+      req.auth!.role === 'ADMIN'
+        ? true
+        : pb.requesterCompanyId === req.auth!.companyId || pb.ownerCompanyId === req.auth!.companyId
+    );
+    const sorted = [...list].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    res.json(sorted);
+  });
+
+  app.get('/api/partner-truck-bids/thread', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
+    const vehicleId = String(req.query.vehicleId || '').trim();
+    const loadId = String(req.query.loadId || '').trim() || undefined;
+    const requestedCompId = String(req.query.requesterCompanyId || '').trim();
+    if (!vehicleId) {
+      res.status(400).json({ message: 'vehicleId is required.' });
+      return;
+    }
+
+    const state = db.read();
+    const vehicle = state.vehicles.find((v) => v.id === vehicleId);
+    if (!vehicle) {
+      res.status(404).json({ message: 'Vehicle not found.' });
+      return;
+    }
+
+    const requesterCompanyId =
+      requestedCompId ||
+      (vehicle.ownerId === req.auth!.companyId
+        ? (state.partnerTruckBids ?? []).find((pb) => pb.vehicleId === vehicleId && pb.ownerCompanyId === req.auth!.companyId)?.requesterCompanyId || ''
+        : req.auth!.companyId);
+
+    if (
+      req.auth!.role !== 'ADMIN' &&
+      requesterCompanyId !== req.auth!.companyId &&
+      vehicle.ownerId !== req.auth!.companyId
+    ) {
+      res.status(403).json({ message: 'Forbidden.' });
+      return;
+    }
+
+    const bids = (state.partnerTruckBids ?? [])
+      .filter(
+        (pb) =>
+          pb.vehicleId === vehicleId &&
+          (!requesterCompanyId || pb.requesterCompanyId === requesterCompanyId) &&
+          (!loadId || !pb.loadId || pb.loadId === loadId)
+      )
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+    const messages = (state.partnerTruckBidMessages ?? [])
+      .filter(
+        (m) =>
+          m.vehicleId === vehicleId &&
+          (!requesterCompanyId || m.requesterCompanyId === requesterCompanyId) &&
+          (!loadId || !m.loadId || m.loadId === loadId)
+      )
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+    res.json({
+      vehicle: {
+        id: vehicle.id,
+        regNo: vehicle.regNo,
+        category: vehicle.category,
+        capacityMt: vehicle.capacityMt,
+        ownerId: vehicle.ownerId,
+        ownerName: vehicle.ownerName,
+        availableCity: vehicle.availableCity,
+        preferredDest: vehicle.preferredDest,
+        indicativeRatePaise: vehicle.indicativeRatePaise,
+        operationalStatus: effectiveOperationalStatus(vehicle),
+        wheelsLabel: extractWheelsLabel(vehicle.category, vehicle.capacityMt),
+      },
+      latestBid: bids[bids.length - 1] ?? null,
+      bids,
+      messages,
+    });
+  });
+
+  app.post('/api/partner-truck-bids', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
+    const vehicleId = String(req.body?.vehicleId || '').trim();
+    const loadId = req.body?.loadId ? String(req.body.loadId).trim() : undefined;
+    const amountPaise = Math.round(Number(req.body?.amountPaise));
+    const advParsed = parseAdvancePercent(req.body?.advancePercent, 15);
+    const valParsed = parseValidityHours(req.body?.validityHours, 6);
+    const detParsed = parseDetentionPaise(req.body?.detentionRatePerDayPaise, 250000);
+    const freeParsed = parseFreeLoadingHours(req.body?.freeLoadingHours, 24);
+    const termsChecklist = normalizeTermsChecklist(req.body?.termsChecklist);
+    const note = String(req.body?.note || '').trim();
+
+    if (!vehicleId || !Number.isInteger(amountPaise) || amountPaise <= 0) {
+      res.status(400).json({ message: 'Vehicle ID and positive integer paise bid amount are required.' });
+      return;
+    }
+    if (!advParsed.ok || !valParsed.ok || !detParsed.ok || !freeParsed.ok) {
+      res.status(400).json({ message: 'Invalid advance %, validity hours, detention rate, or free loading hours.' });
+      return;
+    }
+    const advVal = advParsed.value;
+    const valHours = valParsed.value;
+    const detPaise = detParsed.value;
+    const freeHours = freeParsed.value;
+
+    const out = db.transaction((state) => {
+      if (!Array.isArray(state.partnerTruckBids)) state.partnerTruckBids = [];
+      if (!Array.isArray(state.partnerTruckBidMessages)) state.partnerTruckBidMessages = [];
+      sweepPartnerTruckBidExpiries(state);
+
+      const vehicle = state.vehicles.find((v) => v.id === vehicleId);
+      if (!vehicle) return { status: 404, message: 'Partner vehicle not found.' };
+      if (vehicle.ownerId === req.auth!.companyId && req.auth!.role !== 'ADMIN') {
+        return { status: 400, message: 'Use own-fleet load bidding for trucks registered under your own company.' };
+      }
+
+      const engagedMap = getEngagedVehicleMap(state);
+      if (
+        vehicle.kyc !== 'APPROVED' ||
+        vehicle.isAvailable === false ||
+        engagedMap.has(vehicle.id) ||
+        effectiveOperationalStatus(vehicle, engagedMap) !== 'AVAILABLE'
+      ) {
+        return {
+          status: 409,
+          message: `${vehicle.regNo} is currently ${effectiveOperationalStatus(vehicle, engagedMap).replace(/_/g, ' ')} and unavailable for partner dispatch bidding.`,
+        };
+      }
+
+      const load = loadId ? state.loads.find((l) => l.id === loadId) : undefined;
+      const requesterComp = state.companies.find((c) => c.id === req.auth!.companyId);
+      const ownerComp = state.companies.find((c) => c.id === vehicle.ownerId);
+      const actor = state.users.find((u) => u.id === req.auth!.sub);
+      const now = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + valHours * 3600000).toISOString();
+
+      for (const prev of state.partnerTruckBids) {
+        if (
+          prev.vehicleId === vehicle.id &&
+          prev.requesterCompanyId === req.auth!.companyId &&
+          (prev.status === 'PENDING' || prev.status === 'COUNTERED')
+        ) {
+          prev.status = 'COUNTERED';
+        }
+      }
+
+      const originCity = load?.originCity || String(req.body?.originCity || vehicle.availableCity || 'Origin Hub');
+      const destCity = load?.destCity || String(req.body?.destCity || vehicle.preferredDest || 'Destination Hub');
+
+      const bid: PartnerTruckBid = {
+        id: `ptb-${crypto.randomUUID().slice(0, 8)}`,
+        vehicleId: vehicle.id,
+        vehicleRegNo: vehicle.regNo,
+        vehicleCategory: vehicle.category,
+        vehicleCapacityMt: vehicle.capacityMt,
+        loadId: load?.id,
+        loadCode: load?.code,
+        originCity,
+        destCity,
+        requesterUserId: req.auth!.sub,
+        requesterCompanyId: req.auth!.companyId,
+        requesterName: requesterComp?.name ?? actor?.name ?? 'Partner Transporter',
+        ownerCompanyId: vehicle.ownerId,
+        ownerName: ownerComp?.name ?? vehicle.ownerName,
+        proposedByCompanyId: req.auth!.companyId,
+        proposedByRole: 'REQUESTER',
+        amountPaise,
+        advancePercent: advVal,
+        freeLoadingHours: freeHours,
+        detentionRatePerDayPaise: detPaise,
+        validityHours: valHours,
+        expiresAt,
+        termsChecklist,
+        note: note || undefined,
+        status: 'PENDING',
+        createdAt: now,
+      };
+      state.partnerTruckBids.unshift(bid);
+
+      const msg: PartnerTruckBidMessage = {
+        id: `ptm-${crypto.randomUUID().slice(0, 8)}`,
+        threadKey: partnerBidThreadKey(vehicle.id, req.auth!.companyId, load?.id),
+        vehicleId: vehicle.id,
+        loadId: load?.id,
+        requesterCompanyId: req.auth!.companyId,
+        ownerCompanyId: vehicle.ownerId,
+        senderId: req.auth!.sub,
+        senderName: actor?.name ?? requesterComp?.name ?? 'Partner Transporter',
+        senderCompanyId: req.auth!.companyId,
+        kind: 'OFFER_EVENT',
+        text:
+          note ||
+          `Proposed ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} (${advVal}% adv · ${freeHours}h free · ₹${Math.round(detPaise / 100).toLocaleString('en-IN')}/day det) for ${vehicle.regNo} (${originCity} → ${destCity}).`,
+        amountPaise,
+        advancePercent: advVal,
+        freeLoadingHours: freeHours,
+        detentionRatePerDayPaise: detPaise,
+        termsChecklist,
+        createdAt: now,
+      };
+      state.partnerTruckBidMessages.push(msg);
+
+      const notif = pushNotification(state, {
+        role: 'TRANSPORTER',
+        companyId: vehicle.ownerId,
+        title: `New Partner Truck Bid on ${vehicle.regNo}`,
+        body: `${bid.requesterName} offered ₹${Math.round(amountPaise / 100).toLocaleString('en-IN')} for ${originCity} → ${destCity}${load ? ` (${load.code})` : ''}.`,
+        category: 'BID',
+        targetUrl: '/transporter?tab=bids',
+      });
+
+      return { status: 201, bid, msg, notif };
+    });
+
+    if ('message' in out) {
+      res.status(out.status).json({ message: out.message });
+      return;
+    }
+    broadcastEvent('truck-bid:new', out.bid);
+    broadcastEvent('truck-bid:message', out.msg);
+    broadcastEvent('notification:new', out.notif);
+    res.status(201).json({ bid: out.bid, message: out.msg });
+  });
+
+  app.post('/api/partner-truck-bids/:id/counter', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
+    const amountPaise = Math.round(Number(req.body?.amountPaise));
+    const advParsed = parseAdvancePercent(req.body?.advancePercent, 15);
+    const valParsed = parseValidityHours(req.body?.validityHours, 6);
+    const detParsed = parseDetentionPaise(req.body?.detentionRatePerDayPaise, 250000);
+    const freeParsed = parseFreeLoadingHours(req.body?.freeLoadingHours, 24);
+    const termsChecklist = normalizeTermsChecklist(req.body?.termsChecklist);
+    const note = String(req.body?.note || '').trim();
+
+    if (!Number.isInteger(amountPaise) || amountPaise <= 0) {
+      res.status(400).json({ message: 'Positive integer paise counteroffer amount is required.' });
+      return;
+    }
+
+    const out = db.transaction((state) => {
+      if (!Array.isArray(state.partnerTruckBids)) state.partnerTruckBids = [];
+      if (!Array.isArray(state.partnerTruckBidMessages)) state.partnerTruckBidMessages = [];
+      sweepPartnerTruckBidExpiries(state);
+
+      const prev = state.partnerTruckBids.find((b) => b.id === req.params.id);
+      if (!prev) return { status: 404, message: 'Partner truck bid not found.' };
+      if (
+        req.auth!.role !== 'ADMIN' &&
+        prev.requesterCompanyId !== req.auth!.companyId &&
+        prev.ownerCompanyId !== req.auth!.companyId
+      ) {
+        return { status: 403, message: 'Forbidden.' };
+      }
+      if (prev.status === 'ACCEPTED' || prev.status === 'REJECTED') {
+        return { status: 409, message: 'This partner truck negotiation is already finalized.' };
+      }
+
+      prev.status = 'COUNTERED';
+      const isOwner = req.auth!.companyId === prev.ownerCompanyId;
+      const actor = state.users.find((u) => u.id === req.auth!.sub);
+      const comp = state.companies.find((c) => c.id === req.auth!.companyId);
+      const now = new Date().toISOString();
+      const nextValidity = valParsed.ok ? valParsed.value : prev.validityHours;
+      const expiresAt = new Date(Date.now() + nextValidity * 3600000).toISOString();
+
+      const counter: PartnerTruckBid = {
+        ...prev,
+        id: `ptb-${crypto.randomUUID().slice(0, 8)}`,
+        proposedByCompanyId: req.auth!.companyId,
+        proposedByRole: isOwner ? 'OWNER' : 'REQUESTER',
+        amountPaise,
+        advancePercent: advParsed.ok ? advParsed.value : prev.advancePercent,
+        freeLoadingHours: freeParsed.ok ? freeParsed.value : prev.freeLoadingHours,
+        detentionRatePerDayPaise: detParsed.ok ? detParsed.value : prev.detentionRatePerDayPaise,
+        validityHours: nextValidity,
+        expiresAt,
+        termsChecklist: termsChecklist.length > 0 ? termsChecklist : prev.termsChecklist,
+        note: note || undefined,
+        status: 'PENDING',
+        parentBidId: prev.id,
+        createdAt: now,
+      };
+      state.partnerTruckBids.unshift(counter);
+
+      const msg: PartnerTruckBidMessage = {
+        id: `ptm-${crypto.randomUUID().slice(0, 8)}`,
+        threadKey: partnerBidThreadKey(prev.vehicleId, prev.requesterCompanyId, prev.loadId),
+        vehicleId: prev.vehicleId,
+        loadId: prev.loadId,
+        requesterCompanyId: prev.requesterCompanyId,
+        ownerCompanyId: prev.ownerCompanyId,
+        senderId: req.auth!.sub,
+        senderName: actor?.name ?? comp?.name ?? 'Partner',
+        senderCompanyId: req.auth!.companyId,
+        kind: 'OFFER_EVENT',
+        text:
+          note ||
+          `Counteroffer ₹${Math.round(counter.amountPaise / 100).toLocaleString('en-IN')} (${counter.advancePercent}% adv · ${counter.freeLoadingHours}h free · ₹${Math.round(counter.detentionRatePerDayPaise / 100).toLocaleString('en-IN')}/day det).`,
+        amountPaise: counter.amountPaise,
+        advancePercent: counter.advancePercent,
+        freeLoadingHours: counter.freeLoadingHours,
+        detentionRatePerDayPaise: counter.detentionRatePerDayPaise,
+        termsChecklist: counter.termsChecklist,
+        createdAt: now,
+      };
+      state.partnerTruckBidMessages.push(msg);
+
+      const recipientCompanyId = isOwner ? prev.requesterCompanyId : prev.ownerCompanyId;
+      const notif = pushNotification(state, {
+        role: 'TRANSPORTER',
+        companyId: recipientCompanyId,
+        title: `Counteroffer on ${prev.vehicleRegNo}`,
+        body: `${comp?.name ?? 'Partner'} countered at ₹${Math.round(counter.amountPaise / 100).toLocaleString('en-IN')} for ${prev.originCity} → ${prev.destCity}.`,
+        category: 'BID',
+        targetUrl: '/transporter?tab=bids',
+      });
+
+      return { status: 201, bid: counter, msg, notif };
+    });
+
+    if ('message' in out) {
+      res.status(out.status).json({ message: out.message });
+      return;
+    }
+    broadcastEvent('truck-bid:new', out.bid);
+    broadcastEvent('truck-bid:message', out.msg);
+    broadcastEvent('notification:new', out.notif);
+    res.status(201).json({ bid: out.bid, message: out.msg });
+  });
+
+  app.post('/api/partner-truck-bids/:id/accept', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
+    const out = db.transaction((state) => {
+      if (!Array.isArray(state.partnerTruckBids)) state.partnerTruckBids = [];
+      if (!Array.isArray(state.partnerTruckBidMessages)) state.partnerTruckBidMessages = [];
+      sweepPartnerTruckBidExpiries(state);
+
+      const bid = state.partnerTruckBids.find((b) => b.id === req.params.id);
+      if (!bid) return { status: 404, message: 'Partner truck bid not found.' };
+      if (
+        req.auth!.role !== 'ADMIN' &&
+        bid.requesterCompanyId !== req.auth!.companyId &&
+        bid.ownerCompanyId !== req.auth!.companyId
+      ) {
+        return { status: 403, message: 'Forbidden.' };
+      }
+      if (bid.proposedByCompanyId === req.auth!.companyId && req.auth!.role !== 'ADMIN') {
+        return { status: 400, message: 'Waiting for the counterparty to review or accept your offer.' };
+      }
+      if (bid.status === 'EXPIRED') {
+        return { status: 409, message: 'This offer has expired. Send a fresh counteroffer.' };
+      }
+      if (bid.status === 'ACCEPTED') {
+        return { status: 200, bid };
+      }
+
+      bid.status = 'ACCEPTED';
+      const now = new Date().toISOString();
+      const actor = state.users.find((u) => u.id === req.auth!.sub);
+      const comp = state.companies.find((c) => c.id === req.auth!.companyId);
+
+      const msg: PartnerTruckBidMessage = {
+        id: `ptm-${crypto.randomUUID().slice(0, 8)}`,
+        threadKey: partnerBidThreadKey(bid.vehicleId, bid.requesterCompanyId, bid.loadId),
+        vehicleId: bid.vehicleId,
+        loadId: bid.loadId,
+        requesterCompanyId: bid.requesterCompanyId,
+        ownerCompanyId: bid.ownerCompanyId,
+        senderId: req.auth!.sub,
+        senderName: actor?.name ?? comp?.name ?? 'Partner',
+        senderCompanyId: req.auth!.companyId,
+        kind: 'OFFER_EVENT',
+        text: `Accepted partner truck dispatch at ₹${Math.round(bid.amountPaise / 100).toLocaleString('en-IN')} (${bid.advancePercent}% adv) for ${bid.vehicleRegNo}.`,
+        amountPaise: bid.amountPaise,
+        advancePercent: bid.advancePercent,
+        freeLoadingHours: bid.freeLoadingHours,
+        detentionRatePerDayPaise: bid.detentionRatePerDayPaise,
+        termsChecklist: bid.termsChecklist,
+        createdAt: now,
+      };
+      state.partnerTruckBidMessages.push(msg);
+
+      const counterpartyId =
+        req.auth!.companyId === bid.ownerCompanyId ? bid.requesterCompanyId : bid.ownerCompanyId;
+      const notif = pushNotification(state, {
+        role: 'TRANSPORTER',
+        companyId: counterpartyId,
+        title: `Partner Truck Agreement Confirmed · ${bid.vehicleRegNo}`,
+        body: `${comp?.name ?? 'Counterparty'} accepted ₹${Math.round(bid.amountPaise / 100).toLocaleString('en-IN')} for ${bid.originCity} → ${bid.destCity}.`,
+        category: 'BID',
+        targetUrl: '/transporter?tab=bids',
+      });
+
+      return { status: 200, bid, msg, notif };
+    });
+
+    if ('message' in out) {
+      res.status(out.status).json({ message: out.message });
+      return;
+    }
+    broadcastEvent('truck-bid:accepted', out.bid);
+    if (out.msg) broadcastEvent('truck-bid:message', out.msg);
+    if (out.notif) broadcastEvent('notification:new', out.notif);
+    res.json({ bid: out.bid, message: out.msg });
+  });
+
+  app.post('/api/partner-truck-bids/:id/messages', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
+    const text = String(req.body?.text || '').trim().slice(0, 600);
+    if (!text) {
+      res.status(400).json({ message: 'Message text is required.' });
+      return;
+    }
+
+    const out = db.transaction((state) => {
+      if (!Array.isArray(state.partnerTruckBids)) state.partnerTruckBids = [];
+      if (!Array.isArray(state.partnerTruckBidMessages)) state.partnerTruckBidMessages = [];
+
+      const bid = state.partnerTruckBids.find((b) => b.id === req.params.id);
+      if (!bid) return { status: 404, message: 'Partner truck bid not found.' };
+      if (
+        req.auth!.role !== 'ADMIN' &&
+        bid.requesterCompanyId !== req.auth!.companyId &&
+        bid.ownerCompanyId !== req.auth!.companyId
+      ) {
+        return { status: 403, message: 'Forbidden.' };
+      }
+
+      const actor = state.users.find((u) => u.id === req.auth!.sub);
+      const comp = state.companies.find((c) => c.id === req.auth!.companyId);
+      const now = new Date().toISOString();
+
+      const msg: PartnerTruckBidMessage = {
+        id: `ptm-${crypto.randomUUID().slice(0, 8)}`,
+        threadKey: partnerBidThreadKey(bid.vehicleId, bid.requesterCompanyId, bid.loadId),
+        vehicleId: bid.vehicleId,
+        loadId: bid.loadId,
+        requesterCompanyId: bid.requesterCompanyId,
+        ownerCompanyId: bid.ownerCompanyId,
+        senderId: req.auth!.sub,
+        senderName: actor?.name ?? comp?.name ?? 'Partner',
+        senderCompanyId: req.auth!.companyId,
+        kind: 'CHAT',
+        text,
+        createdAt: now,
+      };
+      state.partnerTruckBidMessages.push(msg);
+
+      const counterpartyId =
+        req.auth!.companyId === bid.ownerCompanyId ? bid.requesterCompanyId : bid.ownerCompanyId;
+      const notif = pushNotification(state, {
+        role: 'TRANSPORTER',
+        companyId: counterpartyId,
+        title: `Message on ${bid.vehicleRegNo}`,
+        body: `${actor?.name ?? 'Partner'}: ${text.slice(0, 90)}`,
+        category: 'BID',
+        targetUrl: '/transporter?tab=bids',
+      });
+
+      return { status: 201, msg, notif };
+    });
+
+    if ('message' in out) {
+      res.status(out.status).json({ message: out.message });
+      return;
+    }
+    broadcastEvent('truck-bid:message', out.msg);
+    broadcastEvent('notification:new', out.notif);
+    res.status(201).json(out.msg);
   });
 
   // HELP CENTER CHATBOT (SERVER-SIDE GEMINI API)

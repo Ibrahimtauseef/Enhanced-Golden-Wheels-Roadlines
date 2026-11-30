@@ -75,6 +75,12 @@ export interface TripInvoiceData {
     escrowNetPaidPaise: number;
     amountInWords: string;
   };
+  commercialTerms?: {
+    detentionRatePerDayPaise: number;
+    freeLoadingHours: number;
+    termsChecklist: string[];
+    ownerConditionsNote?: string;
+  };
 }
 
 const GST_STATE_CODES: Record<string, string> = {
@@ -362,6 +368,12 @@ export function compileTripInvoice(
         hasOpenDispute: openDisputes.length > 0,
         escrowNetPaidPaise,
         amountInWords: paiseToWordsInr(grandTotalPaise),
+      },
+      commercialTerms: {
+        detentionRatePerDayPaise: booking.detentionRatePerDayPaise ?? 250000,
+        freeLoadingHours: booking.freeLoadingHours ?? 24,
+        termsChecklist: booking.termsChecklist ?? [],
+        ownerConditionsNote: booking.ownerConditionsNote,
       },
     },
   };
@@ -693,9 +705,9 @@ export function renderTripInvoicePdf(inv: TripInvoiceData): Buffer {
   setFillRgb(0 / 255, 22 / 255, 51 / 255);
   drawText(inv.financials.amountInWords, L + 10, wordsTop - 22, 8.5, 'F2');
 
-  // 5. Escrow Settlement & Tax Note Box
+  // 5. Escrow Settlement, Commercial Clauses & Tax Note Box
   const escTop = wordsTop - 42;
-  const escH = 92;
+  const escH = 118;
   setFillRgb(1, 1, 1);
   fillRect(L, escTop - escH, W, escH);
   setStrokeRgb(196 / 255, 198 / 255, 207 / 255);
@@ -705,7 +717,7 @@ export function renderTripInvoicePdf(inv: TripInvoiceData): Buffer {
   drawLine(L, escTop - 20, R, escTop - 20, 0.6);
 
   setFillRgb(0 / 255, 22 / 255, 51 / 255);
-  drawText('ESCROW SETTLEMENT & TAXATION SUMMARY', L + 10, escTop - 13, 8, 'F2');
+  drawText('ESCROW SETTLEMENT, DETENTION CLAUSES & TAXATION SUMMARY', L + 10, escTop - 13, 8, 'F2');
   drawText(inv.taxMechanism, R - 10, escTop - 13, 7.5, 'F1', 'right');
 
   const advStatus = inv.financials.advancePaid
@@ -721,22 +733,38 @@ export function renderTripInvoicePdf(inv: TripInvoiceData): Buffer {
   drawText(`${inv.financials.advancePercent}% Escrow Advance Deposit:`, L + 10, escTop - 36, 8.5, 'F2');
   drawText(`${formatInrPdf(inv.financials.advancePaise)}  -  ${advStatus}`, L + 165, escTop - 36, 8.5, 'F1');
 
-  drawText(`${inv.financials.balancePercent}% Escrow Balance Freight:`, L + 10, escTop - 52, 8.5, 'F2');
-  drawText(`${formatInrPdf(inv.financials.balancePaise)}  -  ${balStatus}`, L + 165, escTop - 52, 8.5, 'F1');
+  drawText(`${inv.financials.balancePercent}% Escrow Balance Freight:`, L + 10, escTop - 51, 8.5, 'F2');
+  drawText(`${formatInrPdf(inv.financials.balancePaise)}  -  ${balStatus}`, L + 165, escTop - 51, 8.5, 'F1');
 
-  drawText('Net Contract Freight Settled:', L + 10, escTop - 68, 8.5, 'F2');
-  drawText(formatInrPdf(inv.financials.escrowNetPaidPaise), L + 165, escTop - 68, 8.5, 'F2');
+  drawText('Net Contract Freight Settled:', L + 10, escTop - 66, 8.5, 'F2');
+  drawText(formatInrPdf(inv.financials.escrowNetPaidPaise), L + 165, escTop - 66, 8.5, 'F2');
 
-  drawText('Total GST Liability (5.0%):', L + 10, escTop - 83, 8.5, 'F2');
+  drawText('Total GST Liability (5.0%):', L + 10, escTop - 81, 8.5, 'F2');
   drawText(
     `${formatInrPdf(inv.financials.totalTaxPaise)} (${
       inv.supplyType === 'INTRA_STATE' ? 'CGST 2.5% + SGST 2.5%' : 'IGST 5.0%'
     })`,
     L + 165,
-    escTop - 83,
+    escTop - 81,
     8.5,
     'F1'
   );
+
+  const detPaise = inv.commercialTerms?.detentionRatePerDayPaise ?? 250000;
+  const freeHrs = inv.commercialTerms?.freeLoadingHours ?? 24;
+  const standList = inv.commercialTerms?.termsChecklist?.length
+    ? inv.commercialTerms.termsChecklist.join(', ')
+    : 'Standard Roadlines Terms';
+  drawText('Agreed Stand & Detention:', L + 10, escTop - 96, 8.5, 'F2');
+  drawText(
+    `${freeHrs}h Free Loading/Unloading  |  Detention ${formatInrPdf(detPaise)}/day`,
+    L + 165,
+    escTop - 96,
+    8.5,
+    'F2'
+  );
+  drawText('Commercial Clauses:', L + 10, escTop - 110, 8, 'F2');
+  drawText(wrapText(standList, 68, 1)[0] || standList, L + 165, escTop - 110, 7.8, 'F1');
 
   // 6. Declaration & Signatory Footer
   const footY = 128;

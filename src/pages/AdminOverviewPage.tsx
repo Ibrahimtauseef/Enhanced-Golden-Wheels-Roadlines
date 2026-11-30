@@ -33,6 +33,7 @@ import {
 } from '../components/Skeleton';
 import { StatCard } from '../components/StatCard';
 import { StatusBadge } from '../components/StatusBadge';
+import { TripAnalyticsPanel } from '../components/TripAnalyticsPanel';
 import { useToast } from '../components/ToastContext';
 import {
   getDefaultPassingMt,
@@ -958,6 +959,17 @@ export function AdminOverviewPage() {
             ))}
         </div>
       </section>
+
+      {/* Platform-Wide Trip Analytics */}
+      {data && (
+        <div className="mb-6">
+          <TripAnalyticsPanel
+            title="Platform Trip Telemetry & Freight Analytics"
+            subtitle="Aggregated corridor freight throughput, average ₹/km unit pricing, SLA adherence & dispute incidence."
+            refreshSignal={data.operations?.liveTripsCount ?? 0}
+          />
+        </div>
+      )}
 
       {/* Live Marketplace & Support Monitor */}
       {data && (

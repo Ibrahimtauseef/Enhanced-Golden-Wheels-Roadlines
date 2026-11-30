@@ -10,6 +10,7 @@ import {
   FileCheck,
   Phone,
   RefreshCw,
+  ScanLine,
   ShieldCheck,
   Trash2,
   Upload,
@@ -19,6 +20,7 @@ import { DashboardShell } from '../components/AppShell';
 import { ChassisRubViewer } from '../components/ChassisRubViewer';
 import { CitySelect } from '../components/CitySelect';
 import { ConsentVerificationModal } from '../components/ConsentVerificationModal';
+import { DocumentScanOverlay, type ScanDocType } from '../components/DocumentScanOverlay';
 import { PaginationBar } from '../components/PaginationBar';
 import { SplitDetailSkeleton } from '../components/Skeleton';
 import { StatusBadge, VerifiedStamp } from '../components/StatusBadge';
@@ -37,6 +39,7 @@ import {
   type DocumentRecord,
   type ParivahanVehicleVerifyResult,
   type Vehicle,
+  type VehicleOperationalStatus,
 } from '../types';
 
 export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
@@ -58,8 +61,8 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
   const [docExpiresAt, setDocExpiresAt] = useState('');
   const [uploading, setUploading] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<DocumentRecord | null>(null);
+  const [scanOverlayOpen, setScanOverlayOpen] = useState(false);
   const detailFileInputRef = useRef<HTMLInputElement | null>(null);
-  const detailCameraInputRef = useRef<HTMLInputElement | null>(null);
 
   // Vahan RC Consent stepped workflow state
   const [vahanModalOpen, setVahanModalOpen] = useState(false);
@@ -78,6 +81,8 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
 
   // Availability scheduling state
   const [isAvailable, setIsAvailable] = useState(false);
+  const [operationalStatus, setOperationalStatus] = useState<VehicleOperationalStatus>('AVAILABLE');
+  const [operationalStatusNote, setOperationalStatusNote] = useState('');
   const [availableCity, setAvailableCity] = useState('Mumbai');
   const [preferredDest, setPreferredDest] = useState('Pune');
   const [availableFrom, setAvailableFrom] = useState(() => new Date().toISOString().slice(0, 10));
@@ -100,6 +105,15 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
       setDriverPhone(res.vehicle.driverPhone || '');
       setGpsLocationLabel(res.vehicle.currentLocationLabel || '');
       setIsAvailable(Boolean(res.vehicle.isAvailable));
+      setOperationalStatus(
+        res.vehicle.operationalStatus ||
+          (res.vehicle.engagedBookingId
+            ? 'IN_TRANSIT'
+            : res.vehicle.isAvailable
+            ? 'AVAILABLE'
+            : 'MAINTENANCE')
+      );
+      setOperationalStatusNote(res.vehicle.operationalStatusNote || '');
       setAvailableCity(res.vehicle.availableCity || 'Mumbai');
       setPreferredDest(res.vehicle.preferredDest || 'Pune');
       setAvailableFrom(
@@ -289,7 +303,9 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
       const updated = await api<Vehicle>(`/vehicles/${vehicle.id}/availability`, {
         method: 'PATCH',
         body: JSON.stringify({
-          isAvailable,
+          isAvailable: operationalStatus === 'AVAILABLE' ? isAvailable : false,
+          operationalStatus,
+          operationalStatusNote: operationalStatusNote.trim(),
           availableCity,
           preferredDest,
           availableFrom: new Date(`${availableFrom}T06:00:00.000Z`).toISOString(),
@@ -297,10 +313,11 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
         }),
       });
       setVehicle(updated);
+      setIsAvailable(Boolean(updated.isAvailable));
       pushToast(
         updated.isAvailable
-          ? 'Truck published to Consignor Find Trucks directory.'
-          : 'Truck availability schedule saved (unlisted).',
+          ? 'Truck marked AVAILABLE and published for load & truck recommendations.'
+          : `Truck condition saved as ${(updated.operationalStatus || operationalStatus).replace(/_/g, ' ')} (excluded from search).`,
         'success'
       );
     } catch (err) {
@@ -813,23 +830,77 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
                 </div>
               )}
 
-              <label className="flex items-center justify-between gap-3 p-3 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6] cursor-pointer">
+              <div className="space-y-2.5">
                 <div>
-                  <div className="text-sm font-semibold text-[#001633]">
-                    List Truck as Available
-                  </div>
-                  <div className="text-xs text-[#44474e]">
-                    Visible to verified consignors searching corridors
-                  </div>
+                  <label
+                    htmlFor="veh-op-status"
+                    className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1"
+                  >
+                    Truck Operational Condition at Source
+                  </label>
+                  <select
+                    id="veh-op-status"
+                    value={operationalStatus}
+                    disabled={Boolean(vehicle.engagedBookingId)}
+                    onChange={(e) => {
+                      const next = e.target.value as VehicleOperationalStatus;
+                      setOperationalStatus(next);
+                      if (next !== 'AVAILABLE') {
+                        setIsAvailable(false);
+                      } else if (vehicle.kyc === 'APPROVED' && !vehicle.engagedBookingId) {
+                        setIsAvailable(true);
+                      }
+                    }}
+                    className="w-full h-10 px-3 rounded border border-[#c4c6cf] bg-white text-sm font-medium text-[#001633]"
+                  >
+                    <option value="AVAILABLE">Available (Ready at Source)</option>
+                    <option value="UNLOADING">Unloading (Excluded from search)</option>
+                    <option value="UNDER_REPAIR">Under Repair (Excluded from search)</option>
+                    <option value="MAINTENANCE">Scheduled Maintenance (Excluded from search)</option>
+                  </select>
                 </div>
-                <input
-                  type="checkbox"
-                  checked={isAvailable}
-                  disabled={vehicle.kyc !== 'APPROVED' || Boolean(vehicle.engagedBookingId)}
-                  onChange={(e) => setIsAvailable(e.target.checked)}
-                  className="w-4 h-4"
-                />
-              </label>
+
+                {operationalStatus !== 'AVAILABLE' && (
+                  <div>
+                    <label
+                      htmlFor="veh-op-note"
+                      className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1"
+                    >
+                      Condition / ETA Note
+                    </label>
+                    <input
+                      id="veh-op-note"
+                      type="text"
+                      value={operationalStatusNote}
+                      onChange={(e) => setOperationalStatusNote(e.target.value)}
+                      placeholder="e.g. Unloading at Chakan bay 2; Axle brake service till 6 PM"
+                      className="w-full h-10 px-3 rounded border border-[#c4c6cf] text-xs"
+                    />
+                  </div>
+                )}
+
+                <label className="flex items-center justify-between gap-3 p-3 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6] cursor-pointer">
+                  <div>
+                    <div className="text-sm font-semibold text-[#001633]">
+                      List Truck as Available
+                    </div>
+                    <div className="text-xs text-[#44474e]">
+                      Visible to verified consignors &amp; partner transporters when status is Available
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={isAvailable}
+                    disabled={
+                      vehicle.kyc !== 'APPROVED' ||
+                      Boolean(vehicle.engagedBookingId) ||
+                      operationalStatus !== 'AVAILABLE'
+                    }
+                    onChange={(e) => setIsAvailable(e.target.checked)}
+                    className="w-4 h-4"
+                  />
+                </label>
+              </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <CitySelect
@@ -950,18 +1021,6 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
                     e.target.value = '';
                   }}
                 />
-                <input
-                  ref={detailCameraInputRef}
-                  type="file"
-                  accept="image/*"
-                  capture={docType === 'DRIVER_PHOTO' ? 'user' : 'environment'}
-                  className="hidden"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    void handlePickDetailFile(file);
-                    e.target.value = '';
-                  }}
-                />
 
                 <div className="flex flex-wrap gap-2">
                   <button
@@ -976,11 +1035,21 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
                   <button
                     type="button"
                     disabled={processingUploadFile}
-                    onClick={() => detailCameraInputRef.current?.click()}
-                    className="flex-1 min-w-[120px] inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-lg bg-[#3e608b] hover:bg-[#001633] text-white text-xs font-semibold cursor-pointer"
+                    onClick={() => setScanOverlayOpen(true)}
+                    className="flex-1 min-w-[120px] inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer"
                   >
-                    <Camera className="w-3.5 h-3.5" />
-                    <span>{docType === 'DRIVER_PHOTO' ? 'Driver Camera' : 'Take Photo'}</span>
+                    {docType === 'DRIVER_PHOTO' || docType === 'TRUCK_PHOTO' ? (
+                      <Camera className="w-3.5 h-3.5" />
+                    ) : (
+                      <ScanLine className="w-3.5 h-3.5 text-[#a7dec0]" />
+                    )}
+                    <span>
+                      {docType === 'DRIVER_PHOTO'
+                        ? 'Driver Camera'
+                        : docType === 'TRUCK_PHOTO'
+                        ? 'Truck Camera'
+                        : 'Document Scan'}
+                    </span>
                   </button>
                 </div>
 
@@ -1124,6 +1193,24 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
           </div>
         </div>
       )}
+      <DocumentScanOverlay
+        open={scanOverlayOpen}
+        docType={(docType as ScanDocType) || 'RC'}
+        allowSwitchDocType={docType === 'RC' || docType === 'DL'}
+        subjectLabel={vehicle?.regNo}
+        onClose={() => setScanOverlayOpen(false)}
+        onCaptured={(result) => {
+          setDocType(result.docType);
+          setSelectedFilePayload({
+            fileName: result.fileName,
+            mimeType: result.mimeType,
+            previewDataUrl: result.previewDataUrl,
+            sizeLabel: result.sizeLabel,
+          });
+          setFileKey(result.fileName);
+          pushToast(`${result.docType} scan captured (${result.sizeLabel}). Ready to submit.`, 'success');
+        }}
+      />
     </DashboardShell>
   );
 }

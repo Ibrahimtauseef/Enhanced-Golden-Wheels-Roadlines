@@ -64,7 +64,7 @@ export function LoginPage() {
     <div className="min-h-screen flex flex-col bg-[#f7f9fc]">
       <PublicHeader />
 
-      <main className="flex-1 max-w-[1040px] mx-auto w-full px-4 sm:px-8 py-10 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+      <main className="flex-1 max-w-[1040px] mx-auto w-full px-4 sm:px-8 py-4 sm:py-10 pb-28 sm:pb-10 grid grid-cols-1 lg:grid-cols-12 gap-6 sm:gap-8 items-start">
         {/* OTP Sign-In & Registration Panel */}
         <div className="lg:col-span-7">
           <OtpAuthCard

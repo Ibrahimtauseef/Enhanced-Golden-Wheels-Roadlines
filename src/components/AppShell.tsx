@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Archive,
   BadgeCheck,
@@ -26,12 +26,14 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../context/I18nContext';
 import { Link, useRouter } from '../lib/router';
+import type { NotificationItem } from '../types';
 import { BrandMark } from './BrandMark';
 import { GlobalSearch } from './GlobalSearch';
 import { HelpCenterModal } from './HelpCenterModal';
 import { NotificationBell } from './NotificationBell';
 import { OtpVerificationModal } from './OtpVerificationModal';
 import { RoleSwitcher } from './RoleSwitcher';
+import { useToast } from './ToastContext';
 import { TransporterRouteAlertBar } from './TransporterRouteAlertBar';
 
 interface NavItem {
@@ -209,9 +211,37 @@ export function DashboardShell({
   const { user, logout } = useAuth();
   const { path } = useRouter();
   const { t } = useI18n();
+  const { pushToast } = useToast();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [otpVerifyOpen, setOtpVerifyOpen] = useState(false);
+  const seenNotifIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!user) return;
+    const es = new EventSource('/api/events');
+    es.addEventListener('notification:new', (evt) => {
+      try {
+        const notif = JSON.parse((evt as MessageEvent).data) as NotificationItem;
+        if (!notif || !notif.id) return;
+        if (notif.role !== user.role) return;
+        if (notif.companyId && user.companyId && notif.companyId !== user.companyId) return;
+        // Skip MATCH here because TransporterRouteAlertBar displays real-time route match banners directly
+        if (notif.category === 'MATCH') return;
+        if (seenNotifIdsRef.current.has(notif.id)) return;
+        seenNotifIdsRef.current.add(notif.id);
+        if (seenNotifIdsRef.current.size > 120) {
+          const oldest = seenNotifIdsRef.current.values().next().value;
+          if (oldest) seenNotifIdsRef.current.delete(oldest);
+        }
+        const tone = notif.category === 'ESCROW' ? 'success' : 'info';
+        pushToast(`${notif.title} — ${notif.body}`, tone);
+      } catch {
+        // Ignore malformed notification events
+      }
+    });
+    return () => es.close();
+  }, [user, pushToast]);
 
   if (!user) return <>{children}</>;
   const navItems = getNavForRole(user.role, t);

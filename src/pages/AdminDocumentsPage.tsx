@@ -5,6 +5,7 @@ import {
   Eye,
   FileText,
   RefreshCw,
+  ScanLine,
   Search,
   ShieldCheck,
   Truck,
@@ -12,6 +13,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { AdminQuickScanModal } from '../components/AdminQuickScanModal';
 import { DashboardShell } from '../components/AppShell';
 import { PaginationBar } from '../components/PaginationBar';
 import { KpiStripSkeleton, TableSkeleton } from '../components/Skeleton';
@@ -82,6 +84,7 @@ export function AdminDocumentsPage() {
   const [inspectDoc, setInspectDoc] = useState<EnrichedDocument | null>(null);
   const [rejectTarget, setRejectTarget] = useState<EnrichedDocument | null>(null);
   const [rejectReason, setRejectReason] = useState('');
+  const [scanModalOpen, setScanModalOpen] = useState(false);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -254,6 +257,15 @@ export function AdminDocumentsPage() {
               Document Management
             </Link>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setScanModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <ScanLine className="w-3.5 h-3.5 text-[#a7dec0]" />
+            <span>Document Scan</span>
+          </button>
 
           <button
             type="button"
@@ -888,6 +900,12 @@ export function AdminDocumentsPage() {
           </div>
         </div>
       )}
+
+      <AdminQuickScanModal
+        open={scanModalOpen}
+        onClose={() => setScanModalOpen(false)}
+        onUploaded={() => void fetchDocuments()}
+      />
     </DashboardShell>
   );
 }

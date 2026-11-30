@@ -13,6 +13,7 @@ process.env.RAZORPAY_WEBHOOK_SECRET = 'gw_test_webhook_secret_12345';
 process.env.JWT_SECRET = 'gw_test_jwt_secret_12345';
 
 const { registerRoutes } = await import('../server/routes');
+const { db } = await import('../server/store');
 
 let server: ReturnType<express.Express['listen']>;
 let baseUrl = '';
@@ -1372,4 +1373,937 @@ describe('Golden Wheels Roadlines API & Core Workflows', () => {
     assert.ok(nagpurCell.searchIntentCount >= 1);
     assert.ok(typeof nagpurCell.positioningAdvice === 'string' && nagpurCell.positioningAdvice.length > 0);
   });
+
+  it('enforces quote expiry timers, releases soft truck holds on expiry, and blocks accepting expired bids with 409', async () => {
+    const createAccount = async (phone: string, role: 'CONSIGNOR' | 'TRANSPORTER', name: string, companyName: string) => {
+      const otp = await apiReq('/auth/otp/request', {
+        method: 'POST',
+        body: JSON.stringify({ phone, mode: 'register', role }),
+      });
+      assert.equal(otp.status, 200);
+      const ver = await apiReq('/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          phone,
+          code: otp.data.sandboxHint,
+          mode: 'register',
+          role,
+          name,
+          companyName,
+          city: 'Pune',
+        }),
+      });
+      assert.equal(ver.status, 200);
+      return ver.data as { token: string; user: { id: string; companyId: string }; company: { id: string } };
+    };
+
+    const con = await createAccount('9877700101', 'CONSIGNOR', 'HoldTest Consignor', 'HoldTest Traders');
+    const tr = await createAccount('9877700102', 'TRANSPORTER', 'HoldTest Carrier', 'HoldTest Carriers');
+
+    const vehRes = await apiReq(
+      '/vehicles',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          regNo: 'MH 14 HT 4455',
+          category: '32ft Closed Container',
+          capacityMt: 18,
+          ownerCompanyId: tr.company.id,
+          ownerContactName: 'HoldTest Carrier',
+          ownerPhone: '9877700102',
+          driverName: 'Manoj Patil',
+          driverPhone: '9877700109',
+          availableCity: 'Pune',
+          preferredDest: 'Ahmedabad',
+          approveNow: true,
+          listAvailable: true,
+          verifyWithParivahan: false,
+        }),
+      },
+      adminToken
+    );
+    assert.equal(vehRes.status, 201);
+    const vehicleId = vehRes.data.id as string;
+
+    const loadRes = await apiReq(
+      '/loads',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          originCity: 'Pune',
+          originAddress: 'Ranjangaon MIDC, Pune',
+          destCity: 'Ahmedabad',
+          destAddress: 'Sanand Industrial Estate, Ahmedabad',
+          distanceKm: 655,
+          material: 'Consumer Appliances',
+          hsn: '8516',
+          weightMt: 15,
+          vehicleType: '32ft Closed Container',
+          budgetPaise: 7800000,
+          loadingAt: new Date(Date.now() + 86_400_000).toISOString(),
+        }),
+      },
+      con.token
+    );
+    assert.equal(loadRes.status, 201);
+    const loadId = loadRes.data.id as string;
+    const loadCode = loadRes.data.code as string;
+    assert.equal((await apiReq(`/loads/${loadId}/publish`, { method: 'POST' }, con.token)).status, 200);
+
+    const bidRes = await apiReq(
+      `/loads/${loadId}/bids`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          amountPaise: 7600000,
+          advancePercent: 20,
+          vehicleId,
+          validityHours: 2,
+          holdVehicle: true,
+          freeLoadingHours: 36,
+          detentionRatePerDayPaise: 350000,
+          note: 'Soft-holding truck MH 14 HT 4455 for 2 hours',
+        }),
+      },
+      tr.token
+    );
+    assert.equal(bidRes.status, 201);
+    const bidId = bidRes.data.id as string;
+    assert.equal(bidRes.data.validityHours, 2);
+    assert.equal(bidRes.data.holdVehicle, true);
+    assert.equal(bidRes.data.freeLoadingHours, 36);
+    assert.equal(bidRes.data.detentionRatePerDayPaise, 350000);
+    assert.ok(bidRes.data.expiresAt);
+
+    // Truck should show heldBidId and heldLoadCode while bid is active
+    const vehListBefore = await apiReq('/vehicles', {}, tr.token);
+    assert.equal(vehListBefore.status, 200);
+    const heldVeh = (vehListBefore.data as any[]).find((v) => v.id === vehicleId);
+    assert.ok(heldVeh);
+    assert.equal(heldVeh.heldBidId, bidId);
+    assert.equal(heldVeh.heldLoadCode, loadCode);
+    assert.ok(heldVeh.heldUntil);
+
+    // Move bid expiresAt into the past in the store to simulate TTL expiry
+    db.transaction((state) => {
+      const b = state.bids.find((item) => item.id === bidId);
+      if (b) {
+        b.expiresAt = new Date(Date.now() - 120_000).toISOString();
+      }
+      return true;
+    });
+
+    // Fetching load sweeps stale bids -> status EXPIRED
+    const loadDetailAfterExpiry = await apiReq(`/loads/${loadId}`, {}, con.token);
+    assert.equal(loadDetailAfterExpiry.status, 200);
+    const sweptBid = (loadDetailAfterExpiry.data.bids as any[]).find((b) => b.id === bidId);
+    assert.ok(sweptBid);
+    assert.equal(sweptBid.status, 'EXPIRED');
+    assert.ok(sweptBid.expiredAt);
+
+    // Accepting expired bid returns 409 Conflict
+    const acceptExpired = await apiReq(`/bids/${bidId}/accept`, { method: 'POST' }, con.token);
+    assert.equal(acceptExpired.status, 409);
+
+    // Soft truck hold must be released
+    const vehListAfter = await apiReq('/vehicles', {}, tr.token);
+    assert.equal(vehListAfter.status, 200);
+    const releasedVeh = (vehListAfter.data as any[]).find((v) => v.id === vehicleId);
+    assert.ok(releasedVeh);
+    assert.equal(releasedVeh.heldBidId, undefined);
+    assert.equal(releasedVeh.heldLoadCode, undefined);
+  });
+
+  it('supports symmetric 2-way bid acceptance (transporter accepting consignor counteroffer) and carries structured detention clauses into booking & GST PDF invoice', async () => {
+    const createAccount = async (phone: string, role: 'CONSIGNOR' | 'TRANSPORTER', name: string, companyName: string) => {
+      const otp = await apiReq('/auth/otp/request', {
+        method: 'POST',
+        body: JSON.stringify({ phone, mode: 'register', role }),
+      });
+      assert.equal(otp.status, 200);
+      const ver = await apiReq('/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          phone,
+          code: otp.data.sandboxHint,
+          mode: 'register',
+          role,
+          name,
+          companyName,
+          city: 'Pune',
+        }),
+      });
+      assert.equal(ver.status, 200);
+      return ver.data as { token: string; user: { id: string; companyId: string }; company: { id: string } };
+    };
+
+    const con = await createAccount('9877700201', 'CONSIGNOR', 'Symmetric Consignor', 'Symmetric Agro Pvt Ltd');
+    const tr = await createAccount('9877700202', 'TRANSPORTER', 'Symmetric Fleet', 'Symmetric Freight Lines');
+
+    const vehRes = await apiReq(
+      '/vehicles',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          regNo: 'MH 12 SY 9900',
+          category: '32ft Closed Container',
+          capacityMt: 18,
+          ownerCompanyId: tr.company.id,
+          ownerContactName: 'Symmetric Fleet',
+          ownerPhone: '9877700202',
+          driverName: 'Santosh More',
+          driverPhone: '9877700209',
+          availableCity: 'Pune',
+          preferredDest: 'Bengaluru',
+          approveNow: true,
+          listAvailable: true,
+          verifyWithParivahan: false,
+        }),
+      },
+      adminToken
+    );
+    assert.equal(vehRes.status, 201);
+    const vehicleId = vehRes.data.id as string;
+
+    const loadRes = await apiReq(
+      '/loads',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          originCity: 'Pune',
+          originAddress: 'Bhosari MIDC, Pune',
+          destCity: 'Bengaluru',
+          destAddress: 'Peenya Industrial Area, Bengaluru',
+          distanceKm: 840,
+          material: 'Precision Machinery',
+          hsn: '8479',
+          weightMt: 16,
+          vehicleType: '32ft Closed Container',
+          budgetPaise: 9500000,
+          loadingAt: new Date(Date.now() + 86_400_000).toISOString(),
+        }),
+      },
+      con.token
+    );
+    assert.equal(loadRes.status, 201);
+    const loadId = loadRes.data.id as string;
+    assert.equal((await apiReq(`/loads/${loadId}/publish`, { method: 'POST' }, con.token)).status, 200);
+
+    // Transporter places initial bid
+    const bidRes = await apiReq(
+      `/loads/${loadId}/bids`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          amountPaise: 9800000,
+          advancePercent: 15,
+          vehicleId,
+          freeLoadingHours: 24,
+          detentionRatePerDayPaise: 250000,
+          note: 'Initial offer for Peenya drop',
+        }),
+      },
+      tr.token
+    );
+    assert.equal(bidRes.status, 201);
+
+    // Consignor counters with higher detention protection & custom terms
+    const counterRes = await apiReq(
+      `/bids/${bidRes.data.id}/counter`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          amountPaise: 9450000,
+          advancePercent: 20,
+          freeLoadingHours: 36,
+          detentionRatePerDayPaise: 400000,
+          validityHours: 6,
+          termsChecklist: ['Toll & Weighbridge Inclusive', 'GPS Live Tracking Mandatory'],
+          note: 'Agreed at 94.5k with 36h free stand and ₹4,000/day detention',
+        }),
+      },
+      con.token
+    );
+    assert.equal(counterRes.status, 201);
+    assert.equal(counterRes.data.proposedByRole, 'CONSIGNOR');
+    assert.equal(counterRes.data.freeLoadingHours, 36);
+    assert.equal(counterRes.data.detentionRatePerDayPaise, 400000);
+
+    // Transporter directly accepts the Consignor's counteroffer (2-way symmetric close)
+    const acceptRes = await apiReq(
+      `/bids/${counterRes.data.id}/accept`,
+      { method: 'POST', body: JSON.stringify({ conditionsNote: 'Accepted Peenya gate timings & detention slab.' }) },
+      tr.token
+    );
+    assert.equal(acceptRes.status, 201);
+    const booking = acceptRes.data.booking;
+    assert.equal(booking.agreedPaise, 9450000);
+    assert.equal(booking.advancePercent, 20);
+    assert.equal(booking.ownerAccepted, true);
+    assert.equal(booking.freeLoadingHours, 36);
+    assert.equal(booking.detentionRatePerDayPaise, 400000);
+    assert.deepEqual(booking.termsChecklist, ['Toll & Weighbridge Inclusive', 'GPS Live Tracking Mandatory']);
+
+    // Capture escrow advance to spawn trip
+    const payOrder = await apiReq(`/bookings/${booking.id}/pay`, { method: 'POST' }, con.token);
+    assert.equal(payOrder.status, 200);
+    const captureRes = await apiReq(`/bookings/${booking.id}/test-capture`, { method: 'POST', body: '{}' }, con.token);
+    assert.equal(captureRes.status, 200);
+
+    const bkDetail = await apiReq(`/bookings/${booking.id}`, {}, tr.token);
+    assert.equal(bkDetail.status, 200);
+    const tripId = bkDetail.data.trip?.id as string;
+    assert.ok(tripId);
+
+    // Deliver trip with POD so GST invoice & PDF include structured stand terms
+    const deliverRes = await apiReq(
+      `/trips/${tripId}/deliver`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ receiverName: 'Peenya Plant Supervisor', podFileKey: 'pod-peenya-9900.pdf' }),
+      },
+      tr.token
+    );
+    assert.equal(deliverRes.status, 200);
+
+    const invRes = await apiReq(`/trips/${tripId}/invoice`, {}, con.token);
+    assert.equal(invRes.status, 200);
+    assert.equal(invRes.data.commercialTerms?.freeLoadingHours, 36);
+    assert.equal(invRes.data.commercialTerms?.detentionRatePerDayPaise, 400000);
+    assert.deepEqual(invRes.data.commercialTerms?.termsChecklist, [
+      'Toll & Weighbridge Inclusive',
+      'GPS Live Tracking Mandatory',
+    ]);
+
+    const pdfHttpRes = await fetch(`${baseUrl}/api/trips/${tripId}/invoice.pdf`, {
+      headers: { Authorization: `Bearer ${con.token}` },
+    });
+    assert.equal(pdfHttpRes.status, 200);
+    assert.equal(pdfHttpRes.headers.get('content-type'), 'application/pdf');
+    const pdfBuf = Buffer.from(await pdfHttpRes.arrayBuffer());
+    assert.equal(pdfBuf.subarray(0, 5).toString('ascii'), '%PDF-');
+  });
+
+  it('computes AI fairness guardrails on loads and guards /smart-bid-suggestion cleanly without GEMINI_API_KEY', async () => {
+    const loadRes = await apiReq(
+      '/loads',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          originCity: 'Pune',
+          originAddress: 'Chakan MIDC Phase III, Pune',
+          destCity: 'Surat',
+          destAddress: 'Sachin GIDC, Surat',
+          distanceKm: 410,
+          material: 'Industrial Fasteners',
+          hsn: '7318',
+          weightMt: 18,
+          vehicleType: '32ft Closed Container',
+          budgetPaise: 5800000,
+          loadingAt: new Date(Date.now() + 86_400_000).toISOString(),
+        }),
+      },
+      consignorToken
+    );
+    assert.equal(loadRes.status, 201);
+    const loadId = loadRes.data.id as string;
+    assert.equal((await apiReq(`/loads/${loadId}/publish`, { method: 'POST' }, consignorToken)).status, 200);
+
+    const detail = await apiReq(`/loads/${loadId}`, {}, transporterToken);
+    assert.equal(detail.status, 200);
+    const fg = detail.data.load.fairnessGuardrail;
+    assert.ok(fg);
+    assert.ok(fg.floorPaise < fg.fairMidPaise && fg.fairMidPaise < fg.ceilingPaise);
+    assert.ok(fg.suggestedWinWinLowPaise <= fg.suggestedWinWinHighPaise);
+    assert.ok(typeof fg.dieselRefInrPerLitre === 'number' && fg.dieselRefInrPerLitre > 50);
+    assert.ok(typeof fg.loadToTruckRatio === 'number' && fg.loadToTruckRatio >= 0);
+
+    // Without GEMINI_API_KEY, /smart-bid-suggestion returns honest 503 instead of mocking AI
+    const prevKey = process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    try {
+      const aiRes = await apiReq(
+        `/loads/${loadId}/smart-bid-suggestion`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            proposedAmountPaise: 5900000,
+            freeLoadingHours: 24,
+            detentionRatePerDayPaise: 250000,
+          }),
+        },
+        transporterToken
+      );
+      assert.equal(aiRes.status, 503);
+      assert.match(String(aiRes.data.message || ''), /GEMINI_API_KEY/i);
+    } finally {
+      if (prevKey !== undefined) {
+        process.env.GEMINI_API_KEY = prevKey;
+      }
+    }
+  });
+
+  it('supports Consignor unassigned load-to-truck matching and interactive 2-way quote/counter cycle (Part A)', async () => {
+    const createAccount = async (phone: string, role: 'CONSIGNOR' | 'TRANSPORTER', name: string, companyName: string) => {
+      const otp = await apiReq('/auth/otp/request', {
+        method: 'POST',
+        body: JSON.stringify({ phone, mode: 'register', role }),
+      });
+      assert.equal(otp.status, 200);
+      const ver = await apiReq('/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          phone,
+          code: otp.data.sandboxHint,
+          mode: 'register',
+          role,
+          name,
+          companyName,
+          city: 'Mumbai',
+        }),
+      });
+      assert.equal(ver.status, 200);
+      return ver.data as { token: string; user: { id: string; companyId: string }; company: { id: string } };
+    };
+
+    const con = await createAccount('9877700301', 'CONSIGNOR', 'Unassigned Load Consignor', 'Kalamboli Steel Mart');
+    const tr = await createAccount('9877700302', 'TRANSPORTER', 'Matched Fleet Transporter', 'Sahyadri Freight Co');
+
+    const vehRes = await apiReq(
+      '/vehicles',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          regNo: 'MH 46 UA 1122',
+          category: '32ft Multi-Axle Open',
+          wheelsLabel: '12-Wheeler',
+          capacityMt: 25,
+          ownerCompanyId: tr.company.id,
+          ownerContactName: 'Matched Fleet Transporter',
+          ownerPhone: '9877700302',
+          driverName: 'Prakash Jadhav',
+          driverPhone: '9877700309',
+          availableCity: 'Mumbai',
+          preferredDest: 'Pune',
+          operationalStatus: 'AVAILABLE',
+          approveNow: true,
+          listAvailable: true,
+          verifyWithParivahan: false,
+        }),
+      },
+      adminToken
+    );
+    assert.equal(vehRes.status, 201);
+    const vehicleId = vehRes.data.id as string;
+
+    const loadRes = await apiReq(
+      '/loads',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          originCity: 'Mumbai',
+          originAddress: 'Kalamboli Steel Market, Navi Mumbai',
+          destCity: 'Pune',
+          destAddress: 'Chakan MIDC, Pune',
+          distanceKm: 152,
+          material: 'HR Coils',
+          hsn: '7208',
+          weightMt: 20,
+          vehicleType: '32ft Multi-Axle Open',
+          budgetPaise: 5200000,
+          loadingAt: new Date(Date.now() + 86_400_000).toISOString(),
+        }),
+      },
+      con.token
+    );
+    assert.equal(loadRes.status, 201);
+    const loadId = loadRes.data.id as string;
+    assert.equal((await apiReq(`/loads/${loadId}/publish`, { method: 'POST' }, con.token)).status, 200);
+
+    // Unassigned matches must include our newly registered Mumbai->Pune AVAILABLE truck
+    const matchesRes = await apiReq<any[]>('/consignor/unassigned-load-matches', {}, con.token);
+    assert.equal(matchesRes.status, 200);
+    const matchEntry = matchesRes.data.find((m) => m.load.id === loadId);
+    assert.ok(matchEntry);
+    const matchedTruck = matchEntry.matchedTrucks.find((t: any) => t.id === vehicleId);
+    assert.ok(matchedTruck);
+    assert.equal(matchedTruck.operationalStatus, 'AVAILABLE');
+
+    // Consignor initiates direct 2-way quote to matched truck
+    const quoteRes = await apiReq(
+      `/loads/${loadId}/quote-truck`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          vehicleId,
+          amountPaise: 5150000,
+          advancePercent: 20,
+          freeLoadingHours: 24,
+          detentionRatePerDayPaise: 250000,
+          validityHours: 6,
+          termsChecklist: ['GPS Live Tracking Mandatory'],
+          note: 'Kalamboli weighbridge & crane ready at 10 AM.',
+        }),
+      },
+      con.token
+    );
+    assert.equal(quoteRes.status, 201);
+    assert.equal(quoteRes.data.bid.proposedByRole, 'CONSIGNOR');
+    assert.equal(quoteRes.data.bid.proposedVehicleId, vehicleId);
+
+    // Transporter counters with updated freight & stand
+    const trCounterRes = await apiReq(
+      `/bids/${quoteRes.data.bid.id}/counter`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          amountPaise: 5300000,
+          advancePercent: 25,
+          freeLoadingHours: 18,
+          detentionRatePerDayPaise: 300000,
+          validityHours: 6,
+          vehicleId,
+          termsChecklist: ['GPS Live Tracking Mandatory', 'Toll & Weighbridge Inclusive'],
+          note: 'Countering for Chakan evening unload priority.',
+        }),
+      },
+      tr.token
+    );
+    assert.equal(trCounterRes.status, 201);
+    assert.equal(trCounterRes.data.proposedByRole, 'TRANSPORTER');
+
+    // Unassigned match now surfaces transporter counteroffer ready for Consignor Counter / Accept
+    const refreshedMatches = await apiReq<any[]>('/consignor/unassigned-load-matches', {}, con.token);
+    assert.equal(refreshedMatches.status, 200);
+    const updatedEntry = refreshedMatches.data.find((m) => m.load.id === loadId);
+    assert.ok(updatedEntry);
+    const updatedTruck = updatedEntry.matchedTrucks.find((t: any) => t.id === vehicleId);
+    assert.ok(updatedTruck);
+    assert.equal(updatedTruck.existingBidId, trCounterRes.data.id);
+    assert.equal(updatedTruck.existingProposedByRole, 'TRANSPORTER');
+
+    // Consignor counters back and transporter accepts
+    const conCounterRes = await apiReq(
+      `/bids/${trCounterRes.data.id}/counter`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          amountPaise: 5225000,
+          advancePercent: 20,
+          freeLoadingHours: 24,
+          detentionRatePerDayPaise: 300000,
+          validityHours: 6,
+          termsChecklist: ['GPS Live Tracking Mandatory', 'Toll & Weighbridge Inclusive'],
+          note: 'Final agreed ₹52,250 all-inclusive.',
+        }),
+      },
+      con.token
+    );
+    assert.equal(conCounterRes.status, 201);
+    assert.equal(conCounterRes.data.proposedByRole, 'CONSIGNOR');
+
+    const trAcceptRes = await apiReq(`/bids/${conCounterRes.data.id}/accept`, { method: 'POST' }, tr.token);
+    assert.equal(trAcceptRes.status, 201);
+    assert.equal(trAcceptRes.data.booking.agreedPaise, 5225000);
+  });
+
+  it('enforces truck operational condition filtering, wheels/axle matching, dual fleet recommendations, and Partner Truck 2-way bidding (Part B)', async () => {
+    const createTransporter = async (phone: string, name: string, companyName: string) => {
+      const otp = await apiReq('/auth/otp/request', {
+        method: 'POST',
+        body: JSON.stringify({ phone, mode: 'register', role: 'TRANSPORTER' }),
+      });
+      assert.equal(otp.status, 200);
+      const ver = await apiReq('/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          phone,
+          code: otp.data.sandboxHint,
+          mode: 'register',
+          role: 'TRANSPORTER',
+          name,
+          companyName,
+          city: 'Mumbai',
+        }),
+      });
+      assert.equal(ver.status, 200);
+      return ver.data as { token: string; user: { id: string; companyId: string }; company: { id: string } };
+    };
+
+    const reqTr = await createTransporter('9877700401', 'Requester Fleet Ops', 'Requester Logistics Pvt Ltd');
+
+    // Register own 12-Wheeler truck on Mumbai -> Pune
+    const ownVehRes = await apiReq(
+      '/vehicles',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          regNo: 'MH 04 OW 8812',
+          category: '32ft Multi-Axle Open',
+          wheelsLabel: '12-Wheeler',
+          capacityMt: 25,
+          ownerCompanyId: reqTr.company.id,
+          ownerContactName: 'Requester Fleet Ops',
+          ownerPhone: '9877700401',
+          driverName: 'Ramesh Shinde',
+          driverPhone: '9877700408',
+          availableCity: 'Mumbai',
+          preferredDest: 'Pune',
+          operationalStatus: 'AVAILABLE',
+          approveNow: true,
+          listAvailable: true,
+          verifyWithParivahan: false,
+        }),
+      },
+      adminToken
+    );
+    assert.equal(ownVehRes.status, 201);
+    const ownVehId = ownVehRes.data.id as string;
+
+    // Ensure at least one OPEN Mumbai->Pune 32ft Multi-Axle Open load exists
+    const testLoadRes = await apiReq(
+      '/loads',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          originCity: 'Mumbai',
+          originAddress: 'Taloja MIDC, Navi Mumbai',
+          destCity: 'Pune',
+          destAddress: 'Ranjangaon MIDC, Pune',
+          distanceKm: 168,
+          material: 'MS Structural Steel',
+          hsn: '7216',
+          weightMt: 20,
+          vehicleType: '32ft Multi-Axle Open',
+          budgetPaise: 5400000,
+          loadingAt: new Date(Date.now() + 86_400_000).toISOString(),
+        }),
+      },
+      consignorToken
+    );
+    assert.equal(testLoadRes.status, 201);
+    assert.equal((await apiReq(`/loads/${testLoadRes.data.id}/publish`, { method: 'POST' }, consignorToken)).status, 200);
+
+    // Seeded outside partner vehicle `veh-partner-1` (comp-transporter-3, Mumbai -> Pune, 12-Wheeler, AVAILABLE)
+    // and `veh-partner-7` (UNDER_REPAIR) must be reflected accurately in find-loads & trucks/nearby.
+    const findLoadsInitial = await apiReq<any>(
+      '/transporter/find-loads?originCity=Mumbai&destCity=Pune&vehicleType=32ft%20Multi-Axle%20Open&wheels=12-Wheeler&netWeightMt=25',
+      {},
+      reqTr.token
+    );
+    assert.equal(findLoadsInitial.status, 200);
+    assert.ok(Array.isArray(findLoadsInitial.data.items) && findLoadsInitial.data.items.length >= 1);
+    const summary = findLoadsInitial.data.matchedTrucksSummary;
+    assert.ok(summary && Array.isArray(summary.ownFleet) && Array.isArray(summary.partnerFleet));
+    assert.ok(summary.ownFleet.some((t: any) => t.id === ownVehId && t.isOwnFleet === true));
+    assert.ok(summary.partnerFleet.some((t: any) => t.id === 'veh-partner-1' && t.isOwnFleet === false));
+    assert.ok(!summary.partnerFleet.some((t: any) => t.id === 'veh-partner-7'));
+    assert.ok(summary.underRepairCount >= 1);
+
+    // Every recommended load should also expose both Own Fleet and Outside Partner Fleet options with 12-Wheeler filter
+    const firstMatchedLoad = findLoadsInitial.data.items[0];
+    assert.ok(Array.isArray(firstMatchedLoad.recommendedTrucks));
+    assert.ok(firstMatchedLoad.recommendedTrucks.some((t: any) => t.isOwnFleet === true));
+    assert.ok(firstMatchedLoad.recommendedTrucks.some((t: any) => t.isOwnFleet === false));
+
+    // Toggle own vehicle to UNDER_REPAIR -> must be marked unavailable & excluded from trucks/nearby and find-loads
+    const repairPatch = await apiReq(
+      `/vehicles/${ownVehId}/availability`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          operationalStatus: 'UNDER_REPAIR',
+          operationalStatusNote: 'Rear axle differential overhaul at Kalamboli workshop',
+        }),
+      },
+      reqTr.token
+    );
+    assert.equal(repairPatch.status, 200);
+    assert.equal(repairPatch.data.operationalStatus, 'UNDER_REPAIR');
+    assert.equal(repairPatch.data.isAvailable, false);
+
+    const nearbyRepair = await apiReq<any>(
+      '/trucks/nearby?originCity=Mumbai&destCity=Pune&wheels=12-Wheeler',
+      {},
+      reqTr.token
+    );
+    assert.equal(nearbyRepair.status, 200);
+    assert.ok(!nearbyRepair.data.trucks.some((t: any) => t.id === ownVehId));
+    assert.ok(nearbyRepair.data.trucks.some((t: any) => t.id === 'veh-partner-1'));
+    assert.ok(nearbyRepair.data.underRepairCount >= 1);
+
+    // Toggle own vehicle to UNLOADING -> excluded & increments unloadingCount
+    const unloadPatch = await apiReq(
+      `/vehicles/${ownVehId}/availability`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          operationalStatus: 'UNLOADING',
+          operationalStatusNote: 'Unloading steel coils at JNPT berth 3',
+        }),
+      },
+      reqTr.token
+    );
+    assert.equal(unloadPatch.status, 200);
+    assert.equal(unloadPatch.data.operationalStatus, 'UNLOADING');
+    assert.equal(unloadPatch.data.isAvailable, false);
+
+    const findWhileUnloading = await apiReq<any>(
+      '/transporter/find-loads?originCity=Mumbai&destCity=Pune&vehicleType=32ft%20Multi-Axle%20Open&wheels=12-Wheeler',
+      {},
+      reqTr.token
+    );
+    assert.equal(findWhileUnloading.status, 200);
+    assert.ok(!findWhileUnloading.data.matchedTrucksSummary.ownFleet.some((t: any) => t.id === ownVehId));
+    assert.ok(findWhileUnloading.data.matchedTrucksSummary.unloadingCount >= 1);
+
+    // Restore own vehicle back to AVAILABLE
+    const availPatch = await apiReq(
+      `/vehicles/${ownVehId}/availability`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          isAvailable: true,
+          operationalStatus: 'AVAILABLE',
+          operationalStatusNote: 'Ready at Kalamboli',
+        }),
+      },
+      reqTr.token
+    );
+    assert.equal(availPatch.status, 200);
+    assert.equal(availPatch.data.operationalStatus, 'AVAILABLE');
+    assert.equal(availPatch.data.isAvailable, true);
+
+    // Partner Truck 2-Way Bidding between reqTr and veh-partner-1 owner (comp-transporter-3, phone 9824488990)
+    const partnerOtp = await apiReq('/auth/otp/request', {
+      method: 'POST',
+      body: JSON.stringify({ phone: '9824488990' }),
+    });
+    assert.equal(partnerOtp.status, 200);
+    const partnerVer = await apiReq('/auth/otp/verify', {
+      method: 'POST',
+      body: JSON.stringify({ phone: '9824488990', code: partnerOtp.data.sandboxHint }),
+    });
+    assert.equal(partnerVer.status, 200);
+    const partnerOwnerToken = partnerVer.data.token as string;
+
+    // Requesting transporter initiates partner truck bid on veh-partner-1
+    const ptBidRes = await apiReq<any>(
+      '/partner-truck-bids',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          vehicleId: 'veh-partner-1',
+          loadId: firstMatchedLoad.load.id,
+          amountPaise: 4850000,
+          advancePercent: 20,
+          freeLoadingHours: 24,
+          detentionRatePerDayPaise: 250000,
+          validityHours: 6,
+          termsChecklist: ['GPS Live Tracking Mandatory', 'Single-Point Loading'],
+          note: 'Need your 12-wheeler for Kalamboli to Chakan dispatch.',
+        }),
+      },
+      reqTr.token
+    );
+    assert.equal(ptBidRes.status, 201);
+    const initialBid = ptBidRes.data.bid;
+    assert.equal(initialBid.vehicleId, 'veh-partner-1');
+    assert.equal(initialBid.proposedByRole, 'REQUESTER');
+    assert.equal(initialBid.status, 'PENDING');
+
+    // Requester cannot self-accept their own pending proposal
+    const selfAcceptErr = await apiReq(`/partner-truck-bids/${initialBid.id}/accept`, { method: 'POST' }, reqTr.token);
+    assert.equal(selfAcceptErr.status, 400);
+
+    // Thread endpoint exposes active bid and offer event message
+    const threadRes = await apiReq<any>(
+      `/partner-truck-bids/thread?vehicleId=veh-partner-1&loadId=${encodeURIComponent(firstMatchedLoad.load.id)}`,
+      {},
+      reqTr.token
+    );
+    assert.equal(threadRes.status, 200);
+    assert.equal(threadRes.data.latestBid?.id, initialBid.id);
+    assert.ok(Array.isArray(threadRes.data.messages) && threadRes.data.messages.length >= 1);
+
+    // Partner owner counters with revised rate and terms
+    const ownerCounterRes = await apiReq<any>(
+      `/partner-truck-bids/${initialBid.id}/counter`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          amountPaise: 5050000,
+          advancePercent: 25,
+          freeLoadingHours: 18,
+          detentionRatePerDayPaise: 300000,
+          validityHours: 6,
+          termsChecklist: ['GPS Live Tracking Mandatory', 'Toll & Weighbridge Inclusive'],
+          note: 'Toll inclusive at ₹50,500 with 25% loading advance.',
+        }),
+      },
+      partnerOwnerToken
+    );
+    assert.equal(ownerCounterRes.status, 201);
+    const counterBid = ownerCounterRes.data.bid;
+    assert.equal(counterBid.proposedByRole, 'OWNER');
+    assert.equal(counterBid.amountPaise, 5050000);
+
+    // Live 2-way chat message in the partner truck thread
+    const chatRes = await apiReq<any>(
+      `/partner-truck-bids/${counterBid.id}/messages`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ text: 'Vehicle is parked at Panvel Truck Terminal, 20 mins from gate.' }),
+      },
+      partnerOwnerToken
+    );
+    assert.equal(chatRes.status, 201);
+    assert.equal(chatRes.data.kind, 'CHAT');
+
+    // Requesting transporter accepts partner owner's counteroffer
+    const acceptPtRes = await apiReq<any>(
+      `/partner-truck-bids/${counterBid.id}/accept`,
+      { method: 'POST' },
+      reqTr.token
+    );
+    assert.equal(acceptPtRes.status, 200);
+    assert.equal(acceptPtRes.data.bid.status, 'ACCEPTED');
+    assert.equal(acceptPtRes.data.bid.amountPaise, 5050000);
+
+    // Both parties see the accepted bid in GET /api/partner-truck-bids
+    const reqList = await apiReq<any[]>('/partner-truck-bids', {}, reqTr.token);
+    assert.equal(reqList.status, 200);
+    assert.ok(reqList.data.some((b) => b.id === counterBid.id && b.status === 'ACCEPTED'));
+  });
+
+  it('serves role-scoped trip analytics with range switching, corridor breakdowns, and SLA metrics', async () => {
+    const unauth = await apiReq('/analytics/trips');
+    assert.equal(unauth.status, 401);
+
+    const adminAll = await apiReq<any>('/analytics/trips?range=all', {}, adminToken);
+    assert.equal(adminAll.status, 200);
+    assert.equal(adminAll.data.range, 'all');
+    assert.ok(typeof adminAll.data.totalAllTimeTrips === 'number' && adminAll.data.totalAllTimeTrips >= 1);
+    assert.ok(adminAll.data.summary.totalTrips >= 1);
+    assert.ok(adminAll.data.summary.totalFreightPaise >= 0);
+    assert.ok(Array.isArray(adminAll.data.corridors));
+    assert.ok(Array.isArray(adminAll.data.statusBreakdown) && adminAll.data.statusBreakdown.length === 3);
+    assert.ok(Array.isArray(adminAll.data.recentTrips));
+
+    const admin7d = await apiReq<any>('/analytics/trips?range=7d', {}, adminToken);
+    assert.equal(admin7d.status, 200);
+    assert.equal(admin7d.data.range, '7d');
+    assert.ok(admin7d.data.summary.totalTrips <= adminAll.data.totalAllTimeTrips);
+
+    const trAnalytics = await apiReq<any>('/analytics/trips?range=all', {}, transporterToken);
+    assert.equal(trAnalytics.status, 200);
+    assert.ok(trAnalytics.data.summary.totalTrips <= adminAll.data.summary.totalTrips);
+
+    const conAnalytics = await apiReq<any>('/analytics/trips?range=all', {}, consignorToken);
+    assert.equal(conAnalytics.status, 200);
+    assert.ok(conAnalytics.data.summary.totalTrips <= adminAll.data.summary.totalTrips);
+  });
+
+  it('supports enhanced load filtering (budget, distance, maxWeightMt, bidFilter) and new sort modes on find-loads', async () => {
+    const baseline = await apiReq<any>('/transporter/find-loads?sort=highest_per_km', {}, transporterToken);
+    assert.equal(baseline.status, 200);
+    const items: any[] = baseline.data.items;
+    assert.ok(items.length >= 2);
+
+    // Verify highest_per_km ordering
+    for (let i = 1; i < items.length; i += 1) {
+      const prevRate = items[i - 1].load.distanceKm > 0 ? items[i - 1].load.budgetPaise / items[i - 1].load.distanceKm : 0;
+      const curRate = items[i].load.distanceKm > 0 ? items[i].load.budgetPaise / items[i].load.distanceKm : 0;
+      assert.ok(prevRate >= curRate - 0.0001);
+    }
+
+    // Verify lowest sort ordering
+    const lowestRes = await apiReq<any>('/transporter/find-loads?sort=lowest', {}, transporterToken);
+    assert.equal(lowestRes.status, 200);
+    const lowestItems: any[] = lowestRes.data.items;
+    for (let i = 1; i < lowestItems.length; i += 1) {
+      assert.ok(lowestItems[i - 1].load.budgetPaise <= lowestItems[i].load.budgetPaise);
+    }
+
+    // Verify soonest_loading sort ordering
+    const soonestRes = await apiReq<any>('/transporter/find-loads?sort=soonest_loading', {}, transporterToken);
+    assert.equal(soonestRes.status, 200);
+    const soonItems: any[] = soonestRes.data.items;
+    for (let i = 1; i < soonItems.length; i += 1) {
+      assert.ok(soonItems[i - 1].load.loadingAt.localeCompare(soonItems[i].load.loadingAt) <= 0);
+    }
+
+    // Filter by budget band, distance band, and maxWeightMt
+    const sample = items[0].load;
+    const bandRes = await apiReq<any>(
+      `/transporter/find-loads?minBudgetPaise=${sample.budgetPaise}&maxBudgetPaise=${sample.budgetPaise}&minDistanceKm=${sample.distanceKm}&maxDistanceKm=${sample.distanceKm}&maxWeightMt=${sample.weightMt}`,
+      {},
+      transporterToken
+    );
+    assert.equal(bandRes.status, 200);
+    assert.ok(bandRes.data.items.some((x: any) => x.load.id === sample.id));
+    for (const x of bandRes.data.items) {
+      assert.equal(x.load.budgetPaise, sample.budgetPaise);
+      assert.equal(x.load.distanceKm, sample.distanceKm);
+      assert.ok(x.load.weightMt <= sample.weightMt);
+    }
+
+    // Filter by bidFilter=bidded and bidFilter=unbid
+    const biddedRes = await apiReq<any>('/transporter/find-loads?bidFilter=bidded', {}, transporterToken);
+    assert.equal(biddedRes.status, 200);
+    for (const x of biddedRes.data.items) {
+      assert.ok(x.load.myLatestBid);
+    }
+
+    const unbidRes = await apiReq<any>('/transporter/find-loads?bidFilter=unbid', {}, transporterToken);
+    assert.equal(unbidRes.status, 200);
+    for (const x of unbidRes.data.items) {
+      assert.equal(x.load.myLatestBid, undefined);
+    }
+  });
+
+  it('onboards a driver with both DL and driver photo documents queued for KYC verification', async () => {
+    const tinyPngDataUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+
+    const createRes = await apiReq<any>(
+      '/drivers',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Vikram Singh Rathore',
+          phone: '9829055441',
+          dlNumber: 'RJ1420190088123',
+          authorizedClasses: ['TRANS', 'HMV'],
+          dlValidUntil: new Date(Date.now() + 400 * 86400000).toISOString().slice(0, 10),
+          consentAccepted: true,
+          dlDocument: {
+            title: 'Sarathi DL · Vikram Singh Rathore',
+            fileName: 'vikram-dl.png',
+            mimeType: 'image/png',
+            previewDataUrl: tinyPngDataUrl,
+          },
+          driverPhotoDocument: {
+            title: 'Driver Photo · Vikram Singh Rathore',
+            fileName: 'vikram-photo.png',
+            mimeType: 'image/png',
+            previewDataUrl: tinyPngDataUrl,
+          },
+        }),
+      },
+      transporterToken
+    );
+
+    assert.equal(createRes.status, 201);
+    const createdDriver = createRes.data;
+    assert.equal(createdDriver.name, 'Vikram Singh Rathore');
+    assert.equal(createdDriver.status, 'VERIFIED');
+
+    const docsRes = await apiReq<any>('/admin/documents?entityType=DRIVER&q=Vikram&pageSize=20', {}, adminToken);
+    assert.equal(docsRes.status, 200);
+    const driverDocs: any[] = docsRes.data.items.filter((d: any) => d.driverId === createdDriver.id);
+    assert.ok(driverDocs.some((d) => d.type === 'DL' && d.status === 'IN_REVIEW'));
+    assert.ok(driverDocs.some((d) => d.type === 'DRIVER_PHOTO' && d.status === 'IN_REVIEW'));
+  });
 });
+

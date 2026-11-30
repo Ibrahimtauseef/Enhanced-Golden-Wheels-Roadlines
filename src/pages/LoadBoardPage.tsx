@@ -1,9 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowUpDown, BellRing, Calendar, Check, Download, Filter, Gavel, MapPin, Radio, RotateCcw, X } from 'lucide-react';
+import { ArrowUpDown, BellRing, Bookmark, Calendar, Check, Download, Filter, Gavel, MapPin, Radio, RotateCcw, Sparkles, Trash2, X } from 'lucide-react';
 import { DashboardShell } from '../components/AppShell';
 import { CitySelect } from '../components/CitySelect';
 import { PlaceBidModal } from '../components/FreightBidPanel';
 import { PaginationBar } from '../components/PaginationBar';
+import {
+  PartnerTruckBidModal,
+  truckToPartnerTarget,
+  type PartnerTruckTarget,
+} from '../components/PartnerTruckBidModal';
 import { RatingStars } from '../components/RatingStars';
 import { SkeletonBlock } from '../components/Skeleton';
 import { StatusBadge } from '../components/StatusBadge';
@@ -14,6 +19,7 @@ import {
   RecommendedTrucksInline,
   TRUCK_LENGTH_OPTIONS,
   TransporterLoadFinder,
+  WHEELS_OPTIONS,
   type IntelligentLoadSearchCriteria,
 } from '../components/TransporterLoadFinder';
 import { ROUTE_PREFS_UPDATED_EVENT, emitRoutePrefsUpdated } from '../components/TransporterRouteAlertBar';
@@ -27,6 +33,7 @@ import {
   formatDateIN,
   formatINR,
   type Load,
+  type LoadRecommendedTruck,
   type RoutePreference,
   type SavedFrequentRoute,
   type TransporterLoadSearchItem,
@@ -69,12 +76,21 @@ export function LoadBoardPage() {
   const [truckLengthFilter, setTruckLengthFilter] = useState(() =>
     readParam('truckLength', '')
   );
+  const [wheelsFilter, setWheelsFilter] = useState(() => readParam('wheels', ''));
   const [includeReturnFilter, setIncludeReturnFilter] = useState(true);
   const [materialFilter, setMaterialFilter] = useState(() => readParam('material', ''));
   const [minWeight, setMinWeight] = useState(0);
+  const [maxWeightMt, setMaxWeightMt] = useState(0);
+  const [minBudgetRupees, setMinBudgetRupees] = useState('');
+  const [maxBudgetRupees, setMaxBudgetRupees] = useState('');
+  const [distanceBand, setDistanceBand] = useState<'all' | 'short' | 'regional' | 'long'>('all');
+  const [maxDistanceKm, setMaxDistanceKm] = useState('');
+  const [bidFilter, setBidFilter] = useState<'all' | 'unbid' | 'bidded'>('all');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
-  const [sort, setSort] = useState<'best_match' | 'newest' | 'highest' | 'closest'>('best_match');
+  const [sort, setSort] = useState<
+    'best_match' | 'newest' | 'highest' | 'lowest' | 'highest_per_km' | 'soonest_loading' | 'closest'
+  >('best_match');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [newLoadFlag, setNewLoadFlag] = useState(false);
@@ -82,8 +98,43 @@ export function LoadBoardPage() {
   const [savedRoutes, setSavedRoutes] = useState<SavedFrequentRoute[]>([]);
   const [togglingRouteAlert, setTogglingRouteAlert] = useState(false);
   const [suggestionsRefreshSignal, setSuggestionsRefreshSignal] = useState(0);
+  const [matchedTrucksSummary, setMatchedTrucksSummary] =
+    useState<TransporterLoadSearchResponse['matchedTrucksSummary'] | null>(null);
 
   const [bidLoad, setBidLoad] = useState<Load | null>(null);
+  const [bidDefaultVehicleId, setBidDefaultVehicleId] = useState<string | undefined>(undefined);
+  const [partnerBidTarget, setPartnerBidTarget] = useState<{
+    truck: PartnerTruckTarget;
+    load?: Load | null;
+  } | null>(null);
+
+  interface SavedFilterPreset {
+    id: string;
+    name: string;
+    originFilter: string;
+    destFilter: string;
+    vehicleTypeFilter: string;
+    wheelsFilter: string;
+    minWeight: number;
+    maxWeightMt: number;
+    minBudgetRupees: string;
+    maxBudgetRupees: string;
+    distanceBand: 'all' | 'short' | 'regional' | 'long';
+    maxDistanceKm: string;
+    bidFilter: 'all' | 'unbid' | 'bidded';
+    sort: 'best_match' | 'newest' | 'highest' | 'lowest' | 'highest_per_km' | 'soonest_loading' | 'closest';
+  }
+  const presetStorageKey = `gwr_load_filter_presets_${user?.companyId || 'default'}`;
+  const [savedPresets, setSavedPresets] = useState<SavedFilterPreset[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(`gwr_load_filter_presets_${user?.companyId || 'default'}`);
+      return raw ? (JSON.parse(raw) as SavedFilterPreset[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [savingPresetOpen, setSavingPresetOpen] = useState(false);
+  const [presetNameInput, setPresetNameInput] = useState('');
 
   useEffect(() => {
     if (!user || user.role !== 'TRANSPORTER') return;
@@ -122,18 +173,40 @@ export function LoadBoardPage() {
         sort,
       });
       if (netWeightMt > 0) qs.set('netWeightMt', String(netWeightMt));
+      if (maxWeightMt > 0) qs.set('maxWeightMt', String(maxWeightMt));
       if (functionalityFilter && functionalityFilter !== 'any') {
         qs.set('functionality', functionalityFilter);
       }
       if (truckLengthFilter) qs.set('truckLength', truckLengthFilter);
+      if (wheelsFilter) qs.set('wheels', wheelsFilter);
       if (dateFrom) qs.set('dateFrom', dateFrom);
       if (dateTo) qs.set('dateTo', dateTo);
+      const minBudgetNum = Number(minBudgetRupees || 0);
+      const maxBudgetNum = Number(maxBudgetRupees || 0);
+      if (minBudgetNum > 0) qs.set('minBudgetPaise', String(Math.round(minBudgetNum * 100)));
+      if (maxBudgetNum > 0) qs.set('maxBudgetPaise', String(Math.round(maxBudgetNum * 100)));
+      const bandMinDist =
+        distanceBand === 'regional' ? 300 : distanceBand === 'long' ? 801 : 0;
+      const bandMaxDist =
+        distanceBand === 'short' ? 299 : distanceBand === 'regional' ? 800 : 0;
+      const customMaxDist = Number(maxDistanceKm || 0);
+      const effectiveMaxDist =
+        customMaxDist > 0
+          ? bandMaxDist > 0
+            ? Math.min(customMaxDist, bandMaxDist)
+            : customMaxDist
+          : bandMaxDist;
+      if (bandMinDist > 0) qs.set('minDistanceKm', String(bandMinDist));
+      if (effectiveMaxDist > 0) qs.set('maxDistanceKm', String(effectiveMaxDist));
+      if (bidFilter !== 'all') qs.set('bidFilter', bidFilter);
+
       const data = await api<TransporterLoadSearchResponse>(
         `/transporter/find-loads?${qs.toString()}`
       );
       setItems(data.items);
       setFallbackUsed(Boolean(data.fallbackUsed));
       setOverweightExcludedCount(Number(data.overweightExcludedCount || 0));
+      setMatchedTrucksSummary(data.matchedTrucksSummary ?? null);
       setPage(1);
     } catch (err) {
       pushToast((err as Error).message, 'error');
@@ -147,9 +220,16 @@ export function LoadBoardPage() {
     netWeightMt,
     functionalityFilter,
     truckLengthFilter,
+    wheelsFilter,
     includeReturnFilter,
     materialFilter,
     minWeight,
+    maxWeightMt,
+    minBudgetRupees,
+    maxBudgetRupees,
+    distanceBand,
+    maxDistanceKm,
+    bidFilter,
     dateFrom,
     dateTo,
     sort,
@@ -180,6 +260,12 @@ export function LoadBoardPage() {
       setSuggestionsRefreshSignal((n) => n + 1);
       void fetchLoads();
     });
+    es.addEventListener('truck-bid:new', () => {
+      void fetchLoads();
+    });
+    es.addEventListener('truck-bid:accepted', () => {
+      void fetchLoads();
+    });
     return () => es.close();
   }, [fetchLoads]);
 
@@ -197,9 +283,16 @@ export function LoadBoardPage() {
     setNetWeightMt(0);
     setFunctionalityFilter('any');
     setTruckLengthFilter('');
+    setWheelsFilter('');
     setIncludeReturnFilter(true);
     setMaterialFilter('');
     setMinWeight(0);
+    setMaxWeightMt(0);
+    setMinBudgetRupees('');
+    setMaxBudgetRupees('');
+    setDistanceBand('all');
+    setMaxDistanceKm('');
+    setBidFilter('all');
     setDateFrom('');
     setDateTo('');
     setSort('best_match');
@@ -213,6 +306,7 @@ export function LoadBoardPage() {
     setNetWeightMt(c.netWeightMt);
     setFunctionalityFilter(c.functionality);
     setTruckLengthFilter(c.truckLength);
+    setWheelsFilter(c.wheels || '');
     setMaterialFilter(c.material);
     setIncludeReturnFilter(c.includeReturn);
     setSort('best_match');
@@ -245,14 +339,180 @@ export function LoadBoardPage() {
     netWeightMt > 0,
     functionalityFilter !== 'any',
     Boolean(truckLengthFilter),
+    Boolean(wheelsFilter),
     Boolean(materialFilter.trim()),
     minWeight > 0,
+    maxWeightMt > 0,
+    Number(minBudgetRupees || 0) > 0,
+    Number(maxBudgetRupees || 0) > 0,
+    distanceBand !== 'all',
+    Number(maxDistanceKm || 0) > 0,
+    bidFilter !== 'all',
     Boolean(dateFrom),
     Boolean(dateTo),
   ].filter(Boolean).length;
 
-  const openBidModal = (load: Load) => {
+  const activeFilterChips: Array<{ id: string; label: string; clear: () => void }> = [];
+  if (originFilter) activeFilterChips.push({ id: 'origin', label: `From: ${originFilter}`, clear: () => setOriginFilter('') });
+  if (destFilter) activeFilterChips.push({ id: 'dest', label: `To: ${destFilter}`, clear: () => setDestFilter('') });
+  if (vehicleTypeFilter !== 'all') activeFilterChips.push({ id: 'veh', label: `Body: ${vehicleTypeFilter}`, clear: () => setVehicleTypeFilter('all') });
+  if (wheelsFilter) activeFilterChips.push({ id: 'wheels', label: `Axle: ${wheelsFilter}`, clear: () => setWheelsFilter('') });
+  if (netWeightMt > 0) activeFilterChips.push({ id: 'netWt', label: `Truck Cap ≤ ${netWeightMt} MT`, clear: () => setNetWeightMt(0) });
+  if (minWeight > 0 || maxWeightMt > 0) {
+    activeFilterChips.push({
+      id: 'wtRange',
+      label: `Payload: ${minWeight || 0}–${maxWeightMt || '∞'} MT`,
+      clear: () => {
+        setMinWeight(0);
+        setMaxWeightMt(0);
+      },
+    });
+  }
+  if (Number(minBudgetRupees || 0) > 0 || Number(maxBudgetRupees || 0) > 0) {
+    activeFilterChips.push({
+      id: 'budget',
+      label: `Budget: ₹${minBudgetRupees || '0'}–${maxBudgetRupees || '∞'}`,
+      clear: () => {
+        setMinBudgetRupees('');
+        setMaxBudgetRupees('');
+      },
+    });
+  }
+  if (distanceBand !== 'all' || Number(maxDistanceKm || 0) > 0) {
+    activeFilterChips.push({
+      id: 'dist',
+      label:
+        distanceBand === 'short'
+          ? 'Short Haul (< 300 km)'
+          : distanceBand === 'regional'
+          ? 'Regional (300–800 km)'
+          : distanceBand === 'long'
+          ? 'Long Haul (> 800 km)'
+          : `Max ${maxDistanceKm} km`,
+      clear: () => {
+        setDistanceBand('all');
+        setMaxDistanceKm('');
+      },
+    });
+  }
+  if (bidFilter !== 'all') {
+    activeFilterChips.push({
+      id: 'bidFilter',
+      label: bidFilter === 'unbid' ? 'Not Yet Bid' : 'My Active Bids',
+      clear: () => setBidFilter('all'),
+    });
+  }
+  if (functionalityFilter !== 'any') {
+    activeFilterChips.push({
+      id: 'func',
+      label:
+        FUNCTIONALITY_OPTIONS.find((f) => f.value === functionalityFilter)?.label.split('(')[0].trim() ||
+        functionalityFilter,
+      clear: () => setFunctionalityFilter('any'),
+    });
+  }
+  if (truckLengthFilter) {
+    activeFilterChips.push({
+      id: 'len',
+      label:
+        TRUCK_LENGTH_OPTIONS.find((o) => o.value === truckLengthFilter)?.label.split('(')[0].trim() ||
+        truckLengthFilter,
+      clear: () => setTruckLengthFilter(''),
+    });
+  }
+  if (materialFilter.trim()) {
+    activeFilterChips.push({
+      id: 'mat',
+      label: `Cargo: ${materialFilter.trim()}`,
+      clear: () => setMaterialFilter(''),
+    });
+  }
+  if (dateFrom || dateTo) {
+    activeFilterChips.push({
+      id: 'dates',
+      label: `Dates: ${dateFrom || 'Any'} → ${dateTo || 'Any'}`,
+      clear: () => applyDatePreset('all'),
+    });
+  }
+
+  const handleSaveCurrentPreset = (e: React.FormEvent) => {
+    e.preventDefault();
+    const label = presetNameInput.trim();
+    if (!label) return;
+    const next: SavedFilterPreset = {
+      id: `preset-${Date.now()}`,
+      name: label,
+      originFilter,
+      destFilter,
+      vehicleTypeFilter,
+      wheelsFilter,
+      minWeight,
+      maxWeightMt,
+      minBudgetRupees,
+      maxBudgetRupees,
+      distanceBand,
+      maxDistanceKm,
+      bidFilter,
+      sort,
+    };
+    const updated = [next, ...savedPresets].slice(0, 6);
+    setSavedPresets(updated);
+    try {
+      window.localStorage.setItem(presetStorageKey, JSON.stringify(updated));
+    } catch {
+      // ignore storage quota errors
+    }
+    setPresetNameInput('');
+    setSavingPresetOpen(false);
+    pushToast(`Saved load filter preset "${label}".`, 'success');
+  };
+
+  const applySavedPreset = (p: SavedFilterPreset) => {
+    setOriginFilter(p.originFilter);
+    setDestFilter(p.destFilter);
+    setVehicleTypeFilter(p.vehicleTypeFilter);
+    setWheelsFilter(p.wheelsFilter);
+    setMinWeight(p.minWeight);
+    setMaxWeightMt(p.maxWeightMt);
+    setMinBudgetRupees(p.minBudgetRupees);
+    setMaxBudgetRupees(p.maxBudgetRupees);
+    setDistanceBand(p.distanceBand);
+    setMaxDistanceKm(p.maxDistanceKm);
+    setBidFilter(p.bidFilter);
+    setSort(p.sort);
+    setPage(1);
+    pushToast(`Applied filter preset "${p.name}".`, 'info');
+  };
+
+  const deleteSavedPreset = (id: string) => {
+    const updated = savedPresets.filter((p) => p.id !== id);
+    setSavedPresets(updated);
+    try {
+      window.localStorage.setItem(presetStorageKey, JSON.stringify(updated));
+    } catch {
+      // ignore
+    }
+  };
+
+  const openBidModal = (load: Load, vehicleId?: string) => {
+    setBidDefaultVehicleId(vehicleId);
     setBidLoad(load);
+  };
+
+  const handleBidOwnRecommendedTruck = (truck: LoadRecommendedTruck, targetLoad?: Load) => {
+    const resolvedLoad = targetLoad ?? loads[0] ?? null;
+    if (resolvedLoad) {
+      openBidModal(resolvedLoad, truck.id);
+    } else {
+      pushToast(`Selected ${truck.regNo}. Pick an open load to place a bid.`, 'info');
+    }
+  };
+
+  const handleBidPartnerRecommendedTruck = (truck: LoadRecommendedTruck, targetLoad?: Load) => {
+    setPartnerBidTarget({
+      truck: truckToPartnerTarget(truck),
+      load: targetLoad ?? loads[0] ?? null,
+    });
   };
 
   const renderFilterFields = () => (
@@ -351,6 +611,28 @@ export function LoadBoardPage() {
         </select>
       </div>
 
+      {/* Wheels / Axle Filter */}
+      <div>
+        <label
+          htmlFor="board-wheels-filter"
+          className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1"
+        >
+          Wheels / Axle Configuration
+        </label>
+        <select
+          id="board-wheels-filter"
+          value={wheelsFilter}
+          onChange={(e) => setWheelsFilter(e.target.value)}
+          className="w-full h-10 px-2.5 rounded border border-[#c4c6cf] bg-white text-sm text-[#191c1e] focus:outline-none focus:ring-2 focus:ring-[#3e608b]"
+        >
+          {WHEELS_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+      </div>
+
       {/* Exact Vehicle Type */}
       <VehicleCategorySelect
         id="board-vehicle-filter"
@@ -428,19 +710,166 @@ export function LoadBoardPage() {
         )}
       </div>
 
-      {/* Minimum Payload */}
-      <div className="pt-2 border-t border-[#e0e3e6]">
-        <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
-          Minimum Payload (MT)
-        </label>
+      {/* Freight Budget Range (INR) */}
+      <div className="pt-2 border-t border-[#e0e3e6] space-y-2">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+            Freight Budget (₹)
+          </span>
+          {(minBudgetRupees || maxBudgetRupees) && (
+            <button
+              type="button"
+              onClick={() => {
+                setMinBudgetRupees('');
+                setMaxBudgetRupees('');
+              }}
+              className="text-[11px] text-[#3e608b] hover:underline cursor-pointer"
+            >
+              Clear
+            </button>
+          )}
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <input
+            type="number"
+            min={0}
+            step={1000}
+            value={minBudgetRupees}
+            onChange={(e) => setMinBudgetRupees(e.target.value)}
+            placeholder="Min ₹"
+            aria-label="Minimum freight budget in rupees"
+            className="w-full h-9 px-2.5 rounded border border-[#c4c6cf] text-xs tabular-nums bg-white"
+          />
+          <input
+            type="number"
+            min={0}
+            step={1000}
+            value={maxBudgetRupees}
+            onChange={(e) => setMaxBudgetRupees(e.target.value)}
+            placeholder="Max ₹"
+            aria-label="Maximum freight budget in rupees"
+            className="w-full h-9 px-2.5 rounded border border-[#c4c6cf] text-xs tabular-nums bg-white"
+          />
+        </div>
+        <div className="grid grid-cols-3 gap-1.5">
+          {[
+            { label: '₹25k+', min: '25000' },
+            { label: '₹50k+', min: '50000' },
+            { label: '₹80k+', min: '80000' },
+          ].map((b) => (
+            <button
+              key={b.min}
+              type="button"
+              onClick={() => setMinBudgetRupees(minBudgetRupees === b.min ? '' : b.min)}
+              className={`py-1 px-2 rounded border text-[11px] font-semibold tabular-nums cursor-pointer ${
+                minBudgetRupees === b.min
+                  ? 'bg-[#001633] border-[#001633] text-white'
+                  : 'bg-[#f7f9fc] border-[#c4c6cf] text-[#191c1e]'
+              }`}
+            >
+              {b.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Haul Distance Corridor Band */}
+      <div className="pt-2 border-t border-[#e0e3e6] space-y-2">
+        <span className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+          Haul Distance (km)
+        </span>
+        <div className="grid grid-cols-2 gap-1.5">
+          {(
+            [
+              { id: 'all', label: 'Any Haul' },
+              { id: 'short', label: '< 300 km' },
+              { id: 'regional', label: '300–800 km' },
+              { id: 'long', label: '> 800 km' },
+            ] as const
+          ).map((band) => (
+            <button
+              key={band.id}
+              type="button"
+              onClick={() => setDistanceBand(band.id)}
+              className={`py-1.5 px-2 rounded border text-[11px] font-semibold tabular-nums cursor-pointer ${
+                distanceBand === band.id
+                  ? 'bg-[#001633] border-[#001633] text-white'
+                  : 'bg-[#f7f9fc] border-[#c4c6cf] text-[#191c1e]'
+              }`}
+            >
+              {band.label}
+            </button>
+          ))}
+        </div>
         <input
           type="number"
-          min={0}
-          max={40}
-          value={minWeight}
-          onChange={(e) => setMinWeight(Number(e.target.value) || 0)}
-          className="w-full h-10 px-3 rounded border border-[#c4c6cf] text-sm tabular-nums"
+          min={50}
+          max={4000}
+          step={50}
+          value={maxDistanceKm}
+          onChange={(e) => setMaxDistanceKm(e.target.value)}
+          placeholder="Custom Max Distance (km)"
+          aria-label="Custom maximum distance in km"
+          className="w-full h-9 px-2.5 rounded border border-[#c4c6cf] text-xs tabular-nums bg-white"
         />
+      </div>
+
+      {/* My Bidding Status */}
+      <div className="pt-2 border-t border-[#e0e3e6] space-y-2">
+        <span className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+          Bidding Status
+        </span>
+        <div className="grid grid-cols-3 gap-1.5">
+          {(
+            [
+              { id: 'all', label: 'All' },
+              { id: 'unbid', label: 'Not Bid' },
+              { id: 'bidded', label: 'My Bids' },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => setBidFilter(opt.id)}
+              className={`py-1.5 px-2 rounded border text-[11px] font-semibold cursor-pointer ${
+                bidFilter === opt.id
+                  ? 'bg-[#001633] border-[#001633] text-white'
+                  : 'bg-[#f7f9fc] border-[#c4c6cf] text-[#191c1e]'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Payload Weight Range */}
+      <div className="pt-2 border-t border-[#e0e3e6] space-y-2">
+        <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+          Payload Weight Range (MT)
+        </label>
+        <div className="grid grid-cols-2 gap-2">
+          <input
+            type="number"
+            min={0}
+            max={60}
+            value={minWeight || ''}
+            onChange={(e) => setMinWeight(Number(e.target.value) || 0)}
+            placeholder="Min MT"
+            aria-label="Minimum payload in MT"
+            className="w-full h-9 px-2.5 rounded border border-[#c4c6cf] text-xs tabular-nums bg-white"
+          />
+          <input
+            type="number"
+            min={0}
+            max={60}
+            value={maxWeightMt || ''}
+            onChange={(e) => setMaxWeightMt(Number(e.target.value) || 0)}
+            placeholder="Max MT"
+            aria-label="Maximum payload in MT"
+            className="w-full h-9 px-2.5 rounded border border-[#c4c6cf] text-xs tabular-nums bg-white"
+          />
+        </div>
       </div>
     </div>
   );
@@ -513,15 +942,27 @@ export function LoadBoardPage() {
           <select
             value={sort}
             onChange={(e) =>
-              setSort(e.target.value as 'best_match' | 'newest' | 'highest' | 'closest')
+              setSort(
+                e.target.value as
+                  | 'best_match'
+                  | 'newest'
+                  | 'highest'
+                  | 'lowest'
+                  | 'highest_per_km'
+                  | 'soonest_loading'
+                  | 'closest'
+              )
             }
             aria-label="Sort loads"
             className="h-9 px-3 rounded border border-[#c4c6cf] bg-white text-xs font-semibold text-[#001633]"
           >
             <option value="best_match">Sort: Best Route &amp; Fleet Match</option>
-            <option value="newest">Sort: Newest</option>
-            <option value="highest">Sort: Highest Budget</option>
-            <option value="closest">Sort: Shortest Distance</option>
+            <option value="highest">Sort: Highest Budget (₹)</option>
+            <option value="highest_per_km">Sort: Highest ₹/km Rate</option>
+            <option value="soonest_loading">Sort: Soonest Loading Date</option>
+            <option value="closest">Sort: Shortest Distance (km)</option>
+            <option value="lowest">Sort: Lowest Budget (₹)</option>
+            <option value="newest">Sort: Newest Posted</option>
           </select>
         </div>
       }
@@ -538,6 +979,7 @@ export function LoadBoardPage() {
           netWeightMt,
           functionality: functionalityFilter,
           truckLength: truckLengthFilter,
+          wheels: wheelsFilter,
           material: materialFilter,
           includeReturn: includeReturnFilter,
         }}
@@ -559,129 +1001,261 @@ export function LoadBoardPage() {
 
         {/* Main Load Cards */}
         <div className="lg:col-span-9 space-y-4">
-          {/* Active Filter Summary Strip */}
-          <div className="bg-white border border-[#e0e3e6] rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="text-[#44474e] tabular-nums">
-              Showing <strong className="text-[#001633]">{loads.length}</strong> open load(s)
-              {fallbackUsed && ' (showing nearby corridor alternatives)'}
-              {activeFilterCount > 0 && (
-                <span>
-                  {' '}
-                  · Active:{' '}
-                  {[
-                    originFilter && `From ${originFilter}`,
-                    destFilter && `To ${destFilter}`,
-                    vehicleTypeFilter !== 'all' && vehicleTypeFilter,
-                    netWeightMt > 0 && `Max ${netWeightMt} MT`,
-                    functionalityFilter !== 'any' &&
-                      (FUNCTIONALITY_OPTIONS.find((f) => f.value === functionalityFilter)?.label.split('(')[0].trim() ||
-                        functionalityFilter),
-                    truckLengthFilter &&
-                      (TRUCK_LENGTH_OPTIONS.find((tOpt) => tOpt.value === truckLengthFilter)?.label.split('(')[0].trim() ||
-                        truckLengthFilter),
-                    materialFilter.trim() && `Material: ${materialFilter.trim()}`,
-                    (dateFrom || dateTo) &&
-                      `${dateFrom || 'Any'} to ${dateTo || 'Any'}`,
-                    minWeight > 0 && `≥ ${minWeight} MT`,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
+          {/* Quick Smart Presets + Saved Filter Presets Strip */}
+          <div className="bg-white border border-[#e0e3e6] rounded-lg px-4 py-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-[0.06em] text-[#44474e] mr-1">
+                  <Sparkles className="w-3.5 h-3.5 text-[#da7912]" />
+                  <span>Quick Presets:</span>
                 </span>
-              )}
-            </div>
-            <div className="flex items-center gap-3 shrink-0">
-              {user?.role === 'TRANSPORTER' &&
-                originFilter.trim() &&
-                destFilter.trim() &&
-                originFilter.trim().toLowerCase() !== destFilter.trim().toLowerCase() && (() => {
-                  const existingMatch = savedRoutes.find(
-                    (r) =>
-                      r.originCity.trim().toLowerCase() === originFilter.trim().toLowerCase() &&
-                      r.destCity.trim().toLowerCase() === destFilter.trim().toLowerCase()
-                  );
-                  const isAlertActive = Boolean(existingMatch?.alertsEnabled);
-                  const toggleAlert = async () => {
-                    setTogglingRouteAlert(true);
-                    try {
-                      if (existingMatch && isAlertActive) {
-                        const updated = await api<RoutePreference>(
-                          `/transporter/saved-routes/${existingMatch.id}`,
-                          { method: 'DELETE' }
-                        );
-                        setSavedRoutes(updated.savedRoutes ?? []);
-                        emitRoutePrefsUpdated(updated);
-                        pushToast(
-                          `Removed alert for ${originFilter.trim()} → ${destFilter.trim()}.`,
-                          'info'
-                        );
-                      } else {
-                        const res = await api<{ pref: RoutePreference; route: SavedFrequentRoute }>(
-                          '/transporter/saved-routes',
-                          {
-                            method: 'POST',
-                            body: JSON.stringify({
-                              originCity: originFilter.trim(),
-                              destCity: destFilter.trim(),
-                              alertsEnabled: true,
-                              pushEnabled: true,
-                              includeReturnRoute: true,
-                              vehicleTypes: vehicleTypeFilter !== 'all' ? [vehicleTypeFilter] : [],
-                              minWeightMt: minWeight > 0 ? minWeight : undefined,
-                            }),
-                          }
-                        );
-                        setSavedRoutes(res.pref.savedRoutes ?? []);
-                        emitRoutePrefsUpdated(res.pref);
-                        if (
-                          typeof window !== 'undefined' &&
-                          'Notification' in window &&
-                          Notification.permission === 'default'
-                        ) {
-                          void Notification.requestPermission().catch(() => {});
-                        }
-                        pushToast(
-                          `Alerts enabled for ${originFilter.trim()} → ${destFilter.trim()}.`,
-                          'success'
-                        );
-                      }
-                    } catch (err) {
-                      pushToast((err as Error).message, 'error');
-                    } finally {
-                      setTogglingRouteAlert(false);
-                    }
-                  };
-                  return (
-                    <button
-                      type="button"
-                      disabled={togglingRouteAlert}
-                      onClick={() => void toggleAlert()}
-                      className={`h-8 px-3 rounded border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 ${
-                        isAlertActive
-                          ? 'bg-[#e6f4ec] border-[#218653]/40 text-[#218653]'
-                          : 'bg-[#f7f9fc] border-[#c4c6cf] hover:border-[#001633] text-[#001633]'
-                      }`}
-                    >
-                      {isAlertActive ? (
-                        <Check className="w-3.5 h-3.5" />
-                      ) : (
-                        <BellRing className="w-3.5 h-3.5 text-[#da7912]" />
-                      )}
-                      <span>
-                        {isAlertActive ? 'Route Alert Saved' : 'Alert Me on This Route'}
-                      </span>
-                    </button>
-                  );
-                })()}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMinBudgetRupees(minBudgetRupees === '50000' ? '' : '50000');
+                    setSort('highest');
+                  }}
+                  className={`px-2.5 h-7 rounded-md border text-xs font-semibold cursor-pointer ${
+                    minBudgetRupees === '50000'
+                      ? 'bg-[#001633] border-[#001633] text-white'
+                      : 'bg-[#f7f9fc] border-[#c4c6cf] hover:border-[#001633] text-[#191c1e]'
+                  }`}
+                >
+                  High Budget (₹50k+)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBidFilter((prev) => (prev === 'unbid' ? 'all' : 'unbid'))}
+                  className={`px-2.5 h-7 rounded-md border text-xs font-semibold cursor-pointer ${
+                    bidFilter === 'unbid'
+                      ? 'bg-[#001633] border-[#001633] text-white'
+                      : 'bg-[#f7f9fc] border-[#c4c6cf] hover:border-[#001633] text-[#191c1e]'
+                  }`}
+                >
+                  Not Yet Bid
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDistanceBand((prev) => (prev === 'short' ? 'all' : 'short'))}
+                  className={`px-2.5 h-7 rounded-md border text-xs font-semibold cursor-pointer ${
+                    distanceBand === 'short'
+                      ? 'bg-[#001633] border-[#001633] text-white'
+                      : 'bg-[#f7f9fc] border-[#c4c6cf] hover:border-[#001633] text-[#191c1e]'
+                  }`}
+                >
+                  Short Haul (&lt;300 km)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMinWeight((prev) => (prev === 20 ? 0 : 20))}
+                  className={`px-2.5 h-7 rounded-md border text-xs font-semibold cursor-pointer ${
+                    minWeight === 20
+                      ? 'bg-[#001633] border-[#001633] text-white'
+                      : 'bg-[#f7f9fc] border-[#c4c6cf] hover:border-[#001633] text-[#191c1e]'
+                  }`}
+                >
+                  Heavy (≥20 MT)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyDatePreset(dateFrom === toInputDate(0) ? 'all' : 'today')}
+                  className={`px-2.5 h-7 rounded-md border text-xs font-semibold cursor-pointer ${
+                    dateFrom === toInputDate(0) && dateTo === toInputDate(0)
+                      ? 'bg-[#001633] border-[#001633] text-white'
+                      : 'bg-[#f7f9fc] border-[#c4c6cf] hover:border-[#001633] text-[#191c1e]'
+                  }`}
+                >
+                  Dispatch Today
+                </button>
+              </div>
+
               {activeFilterCount > 0 && (
                 <button
                   type="button"
-                  onClick={resetFilters}
-                  className="text-xs font-semibold text-[#3e608b] hover:underline cursor-pointer whitespace-nowrap"
+                  onClick={() => setSavingPresetOpen((v) => !v)}
+                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md border border-[#3e608b] bg-[#f4f8ff] text-xs font-semibold text-[#001633] cursor-pointer whitespace-nowrap"
                 >
-                  Clear All Filters
+                  <Bookmark className="w-3 h-3 text-[#3e608b]" />
+                  <span>Save Preset</span>
                 </button>
               )}
             </div>
+
+            {savingPresetOpen && (
+              <form
+                onSubmit={handleSaveCurrentPreset}
+                className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#e0e3e6]"
+              >
+                <input
+                  type="text"
+                  required
+                  value={presetNameInput}
+                  onChange={(e) => setPresetNameInput(e.target.value)}
+                  placeholder="Name this filter preset (e.g. Mumbai Closed >50k)"
+                  className="flex-1 min-w-[200px] h-8 px-2.5 rounded border border-[#c4c6cf] text-xs"
+                />
+                <button
+                  type="submit"
+                  className="h-8 px-3 rounded bg-[#001633] text-white text-xs font-semibold cursor-pointer"
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSavingPresetOpen(false)}
+                  className="h-8 px-2.5 rounded border border-[#c4c6cf] text-xs font-semibold text-[#44474e] cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </form>
+            )}
+
+            {savedPresets.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#e0e3e6] text-xs">
+                <span className="text-[11px] font-semibold text-[#74777f] mr-1">Saved:</span>
+                {savedPresets.map((p) => (
+                  <span
+                    key={p.id}
+                    className="inline-flex items-center gap-1 pl-2.5 pr-1 h-7 rounded-md bg-[#f2f4f7] border border-[#c4c6cf] text-[#001633] font-semibold"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => applySavedPreset(p)}
+                      className="hover:underline cursor-pointer"
+                    >
+                      {p.name}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteSavedPreset(p.id)}
+                      aria-label={`Delete preset ${p.name}`}
+                      className="p-0.5 text-[#74777f] hover:text-[#ba1a1a] cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Active Filter Summary Strip & Removable Filter Chips */}
+          <div className="bg-white border border-[#e0e3e6] rounded-lg px-4 py-2.5 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[#44474e] tabular-nums">
+                Showing <strong className="text-[#001633]">{loads.length}</strong> open load(s)
+                {fallbackUsed && ' (showing nearby corridor alternatives)'}
+              </div>
+              <div className="flex items-center gap-3 shrink-0">
+                {user?.role === 'TRANSPORTER' &&
+                  originFilter.trim() &&
+                  destFilter.trim() &&
+                  originFilter.trim().toLowerCase() !== destFilter.trim().toLowerCase() && (() => {
+                    const existingMatch = savedRoutes.find(
+                      (r) =>
+                        r.originCity.trim().toLowerCase() === originFilter.trim().toLowerCase() &&
+                        r.destCity.trim().toLowerCase() === destFilter.trim().toLowerCase()
+                    );
+                    const isAlertActive = Boolean(existingMatch?.alertsEnabled);
+                    const toggleAlert = async () => {
+                      setTogglingRouteAlert(true);
+                      try {
+                        if (existingMatch && isAlertActive) {
+                          const updated = await api<RoutePreference>(
+                            `/transporter/saved-routes/${existingMatch.id}`,
+                            { method: 'DELETE' }
+                          );
+                          setSavedRoutes(updated.savedRoutes ?? []);
+                          emitRoutePrefsUpdated(updated);
+                          pushToast(
+                            `Removed alert for ${originFilter.trim()} → ${destFilter.trim()}.`,
+                            'info'
+                          );
+                        } else {
+                          const res = await api<{ pref: RoutePreference; route: SavedFrequentRoute }>(
+                            '/transporter/saved-routes',
+                            {
+                              method: 'POST',
+                              body: JSON.stringify({
+                                originCity: originFilter.trim(),
+                                destCity: destFilter.trim(),
+                                alertsEnabled: true,
+                                pushEnabled: true,
+                                includeReturnRoute: true,
+                                vehicleTypes: vehicleTypeFilter !== 'all' ? [vehicleTypeFilter] : [],
+                                minWeightMt: minWeight > 0 ? minWeight : undefined,
+                              }),
+                            }
+                          );
+                          setSavedRoutes(res.pref.savedRoutes ?? []);
+                          emitRoutePrefsUpdated(res.pref);
+                          if (
+                            typeof window !== 'undefined' &&
+                            'Notification' in window &&
+                            Notification.permission === 'default'
+                          ) {
+                            void Notification.requestPermission().catch(() => {});
+                          }
+                          pushToast(
+                            `Alerts enabled for ${originFilter.trim()} → ${destFilter.trim()}.`,
+                            'success'
+                          );
+                        }
+                      } catch (err) {
+                        pushToast((err as Error).message, 'error');
+                      } finally {
+                        setTogglingRouteAlert(false);
+                      }
+                    };
+                    return (
+                      <button
+                        type="button"
+                        disabled={togglingRouteAlert}
+                        onClick={() => void toggleAlert()}
+                        className={`h-8 px-3 rounded border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap disabled:opacity-60 ${
+                          isAlertActive
+                            ? 'bg-[#e6f4ec] border-[#218653]/40 text-[#218653]'
+                            : 'bg-[#f7f9fc] border-[#c4c6cf] hover:border-[#001633] text-[#001633]'
+                        }`}
+                      >
+                        {isAlertActive ? (
+                          <Check className="w-3.5 h-3.5" />
+                        ) : (
+                          <BellRing className="w-3.5 h-3.5 text-[#da7912]" />
+                        )}
+                        <span>
+                          {isAlertActive ? 'Route Alert Saved' : 'Alert Me on This Route'}
+                        </span>
+                      </button>
+                    );
+                  })()}
+                {activeFilterCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={resetFilters}
+                    className="text-xs font-semibold text-[#3e608b] hover:underline cursor-pointer whitespace-nowrap"
+                  >
+                    Clear All Filters
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {activeFilterChips.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#eef0f3]">
+                {activeFilterChips.map((chip) => (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    onClick={chip.clear}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#f4f8ff] border border-[#3e608b]/40 text-[#001633] text-[11px] font-semibold hover:bg-[#e8f0fe] cursor-pointer"
+                  >
+                    <span>{chip.label}</span>
+                    <X className="w-3 h-3 text-[#3e608b]" />
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {loading ? (
@@ -822,6 +1396,10 @@ export function LoadBoardPage() {
                     trucks={item.recommendedTrucks}
                     recommendedBodySummary={item.recommendedBodySummary}
                     originCity={load.originCity}
+                    load={load}
+                    onBidOwnTruck={handleBidOwnRecommendedTruck}
+                    onBidPartnerTruck={handleBidPartnerRecommendedTruck}
+                    onOpenLoadRoom={(ld) => navigate(`/loads/${ld.id}/negotiate`)}
                   />
                 </div>
                 );
@@ -840,6 +1418,43 @@ export function LoadBoardPage() {
                   itemLabel="spot loads"
                 />
               </div>
+
+              {matchedTrucksSummary &&
+                (matchedTrucksSummary.ownFleet.length > 0 ||
+                  matchedTrucksSummary.partnerFleet.length > 0 ||
+                  matchedTrucksSummary.excludedUnavailableCount > 0) && (
+                  <div className="bg-white border border-[#e0e3e6] rounded-lg p-5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#e0e3e6]">
+                      <div>
+                        <h3 className="font-display text-sm font-bold text-[#001633]">
+                          Available Trucks at Source Matching Specs
+                          {originFilter ? ` · ${originFilter}` : ''}
+                        </h3>
+                        <p className="text-xs text-[#44474e]">
+                          Only verified AVAILABLE trucks ready at origin are listed for 2-way bidding.
+                        </p>
+                      </div>
+                      {matchedTrucksSummary.excludedUnavailableCount > 0 && (
+                        <span className="text-[11px] text-[#74777f] tabular-nums">
+                          {matchedTrucksSummary.excludedUnavailableCount} excluded (
+                          {matchedTrucksSummary.unloadingCount} unloading ·{' '}
+                          {matchedTrucksSummary.underRepairCount} under repair)
+                        </span>
+                      )}
+                    </div>
+                    <RecommendedTrucksInline
+                      trucks={[
+                        ...matchedTrucksSummary.ownFleet,
+                        ...matchedTrucksSummary.partnerFleet,
+                      ]}
+                      originCity={originFilter || 'Source'}
+                      load={loads[0]}
+                      onBidOwnTruck={handleBidOwnRecommendedTruck}
+                      onBidPartnerTruck={handleBidPartnerRecommendedTruck}
+                      onOpenLoadRoom={(ld) => navigate(`/loads/${ld.id}/negotiate`)}
+                    />
+                  </div>
+                )}
             </div>
           )}
         </div>
@@ -885,8 +1500,23 @@ export function LoadBoardPage() {
       <PlaceBidModal
         load={bidLoad}
         open={Boolean(bidLoad)}
-        onClose={() => setBidLoad(null)}
+        defaultVehicleId={bidDefaultVehicleId}
+        onClose={() => {
+          setBidLoad(null);
+          setBidDefaultVehicleId(undefined);
+        }}
         onSubmitted={() => {
+          setSuggestionsRefreshSignal((n) => n + 1);
+          void fetchLoads();
+        }}
+      />
+
+      <PartnerTruckBidModal
+        open={Boolean(partnerBidTarget)}
+        truck={partnerBidTarget?.truck ?? null}
+        load={partnerBidTarget?.load ?? null}
+        onClose={() => setPartnerBidTarget(null)}
+        onUpdated={() => {
           setSuggestionsRefreshSignal((n) => n + 1);
           void fetchLoads();
         }}

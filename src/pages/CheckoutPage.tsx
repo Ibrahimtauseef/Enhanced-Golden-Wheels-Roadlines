@@ -164,7 +164,25 @@ export function CheckoutPage({ bookingId }: { bookingId: string }) {
                     </div>
                   )}
                 </div>
+                <div>
+                  <div className="text-xs text-[#74777f]">Agreed Free Stand Time</div>
+                  <div className="font-semibold text-[#191c1e] tabular-nums">
+                    {booking.freeLoadingHours ?? 24} hrs Loading / Unloading
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-[#74777f]">Detention Clause</div>
+                  <div className="font-semibold text-[#191c1e] tabular-nums">
+                    {formatINR(booking.detentionRatePerDayPaise ?? 250000)} / day beyond stand
+                  </div>
+                </div>
               </div>
+              {booking.termsChecklist && booking.termsChecklist.length > 0 && (
+                <div className="pt-2 border-t border-[#e0e3e6] text-xs text-[#3e608b]">
+                  <span className="font-semibold text-[#001633]">Agreed Clauses:</span>{' '}
+                  {booking.termsChecklist.join(' · ')}
+                </div>
+              )}
             </div>
 
             {/* Payment Selector or Confirmation */}

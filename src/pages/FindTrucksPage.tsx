@@ -12,7 +12,9 @@ import {
   Compass,
   Crosshair,
   Filter,
+  Gavel,
   MapPin,
+  MessageSquare,
   Phone,
   RotateCcw,
   Route,
@@ -24,10 +26,15 @@ import {
 import { DashboardShell } from '../components/AppShell';
 import { LocationPicker } from '../components/LocationPicker';
 import { PaginationBar } from '../components/PaginationBar';
+import {
+  PartnerTruckBidModal,
+  truckToPartnerTarget,
+} from '../components/PartnerTruckBidModal';
 import { RatingStars } from '../components/RatingStars';
 import { SkeletonBlock } from '../components/Skeleton';
 import { StatusBadge, VerifiedStamp } from '../components/StatusBadge';
 import { useToast } from '../components/ToastContext';
+import { WHEELS_OPTIONS } from '../components/TransporterLoadFinder';
 import { VehicleCategorySelect } from '../components/VehicleCategorySelect';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
@@ -63,6 +70,9 @@ export function FindTrucksPage() {
     radiusKm: number;
     withinRadiusCount: number;
     routeMatchedCount?: number;
+    excludedUnavailableCount?: number;
+    unloadingCount?: number;
+    underRepairCount?: number;
     fallbackUsed: boolean;
   } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -76,6 +86,7 @@ export function FindTrucksPage() {
   const [city, setCity] = useState(initialCity);
   const [dest, setDest] = useState(initialDest);
   const [vehicleType, setVehicleType] = useState('all');
+  const [wheels, setWheels] = useState('');
   const [minCapacity, setMinCapacity] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
@@ -84,6 +95,7 @@ export function FindTrucksPage() {
   const [pageSize, setPageSize] = useState(10);
   const [selectedTruck, setSelectedTruck] = useState<TruckDirectoryItem | null>(null);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [partnerBidTruck, setPartnerBidTruck] = useState<TruckDirectoryItem | null>(null);
 
   const [myOpenLoads, setMyOpenLoads] = useState<Load[]>([]);
   const [quoteTruck, setQuoteTruck] = useState<TruckDirectoryItem | null>(null);
@@ -143,6 +155,7 @@ export function FindTrucksPage() {
           qs.set('lng', String(customCoords.lng));
         }
         if (vehicleType && vehicleType !== 'all') qs.set('vehicleType', vehicleType);
+        if (wheels) qs.set('wheels', wheels);
         if (minCapacity && Number(minCapacity) > 0) qs.set('minCapacity', minCapacity);
 
         const res = await api<{
@@ -153,6 +166,9 @@ export function FindTrucksPage() {
           radiusKm: number;
           withinRadiusCount: number;
           routeMatchedCount?: number;
+          excludedUnavailableCount?: number;
+          unloadingCount?: number;
+          underRepairCount?: number;
           trucks: TruckDirectoryItem[];
           fallbackUsed: boolean;
         }>(`/trucks/nearby?${qs.toString()}`);
@@ -166,6 +182,9 @@ export function FindTrucksPage() {
           radiusKm: res.radiusKm,
           withinRadiusCount: res.withinRadiusCount,
           routeMatchedCount: res.routeMatchedCount,
+          excludedUnavailableCount: res.excludedUnavailableCount,
+          unloadingCount: res.unloadingCount,
+          underRepairCount: res.underRepairCount,
           fallbackUsed: res.fallbackUsed,
         });
         setPage(1);
@@ -174,6 +193,7 @@ export function FindTrucksPage() {
         if (city.trim()) qs.set('city', city.trim());
         if (dest.trim()) qs.set('dest', dest.trim());
         if (vehicleType && vehicleType !== 'all') qs.set('vehicleType', vehicleType);
+        if (wheels) qs.set('wheels', wheels);
         if (minCapacity && Number(minCapacity) > 0) qs.set('minCapacity', minCapacity);
         if (dateFrom) qs.set('dateFrom', dateFrom);
         if (dateTo) qs.set('dateTo', dateTo);
@@ -197,6 +217,7 @@ export function FindTrucksPage() {
     city,
     dest,
     vehicleType,
+    wheels,
     minCapacity,
     dateFrom,
     dateTo,
@@ -215,6 +236,8 @@ export function FindTrucksPage() {
     const es = new EventSource('/api/events');
     es.addEventListener('booking:updated', () => void loadTrucks());
     es.addEventListener('load:engaged', () => void loadTrucks());
+    es.addEventListener('truck-bid:new', () => void loadTrucks());
+    es.addEventListener('truck-bid:accepted', () => void loadTrucks());
     return () => es.close();
   }, [loadTrucks]);
 
@@ -245,6 +268,7 @@ export function FindTrucksPage() {
     setCity('');
     setDest('');
     setVehicleType('all');
+    setWheels('');
     setMinCapacity('');
     setDateFrom('');
     setDateTo('');
@@ -252,7 +276,7 @@ export function FindTrucksPage() {
   };
 
   const hasFilters = Boolean(
-    city.trim() || dest.trim() || vehicleType !== 'all' || minCapacity || dateFrom || dateTo
+    city.trim() || dest.trim() || vehicleType !== 'all' || wheels || minCapacity || dateFrom || dateTo
   );
 
   const pagedTrucks = useMemo(() => {
@@ -372,6 +396,23 @@ export function FindTrucksPage() {
 
       <div>
         <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+          Wheels / Axle
+        </label>
+        <select
+          value={wheels}
+          onChange={(e) => setWheels(e.target.value)}
+          className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm bg-white"
+        >
+          {WHEELS_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <div>
+        <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
           Min Capacity (MT)
         </label>
         <input
@@ -488,10 +529,19 @@ export function FindTrucksPage() {
                 <span>Source → Destination GPS Route Proximity Search</span>
               </div>
               {nearbyMeta && (
-                <span className="text-xs font-semibold text-[#218653] tabular-nums">
-                  {nearbyMeta.routeMatchedCount ?? nearbyMeta.withinRadiusCount} route-matched truck(s) within{' '}
-                  {nearbyMeta.radiusKm} km ({nearbyMeta.originCity} → {nearbyMeta.destCity || 'Any'})
-                </span>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs tabular-nums">
+                  <span className="font-semibold text-[#218653]">
+                    {nearbyMeta.routeMatchedCount ?? nearbyMeta.withinRadiusCount} route-matched truck(s) within{' '}
+                    {nearbyMeta.radiusKm} km ({nearbyMeta.originCity} → {nearbyMeta.destCity || 'Any'})
+                  </span>
+                  {Boolean(nearbyMeta.excludedUnavailableCount) && (
+                    <span className="text-[#74777f]">
+                      · {nearbyMeta.excludedUnavailableCount} excluded (
+                      {nearbyMeta.unloadingCount ?? 0} unloading ·{' '}
+                      {nearbyMeta.underRepairCount ?? 0} under repair)
+                    </span>
+                  )}
+                </div>
               )}
             </div>
 
@@ -567,6 +617,23 @@ export function FindTrucksPage() {
 
               <div>
                 <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+                  Wheels / Axle
+                </label>
+                <select
+                  value={wheels}
+                  onChange={(e) => setWheels(e.target.value)}
+                  className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm bg-white"
+                >
+                  {WHEELS_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
                   Min Capacity (MT)
                 </label>
                 <input
@@ -583,7 +650,7 @@ export function FindTrucksPage() {
               <button
                 type="button"
                 onClick={detectBrowserGps}
-                className="h-11 px-3.5 rounded-lg border border-[#001633] bg-[#f7f9fc] hover:bg-[#d5e3ff]/40 text-xs font-semibold text-[#001633] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                className="h-11 px-3.5 rounded-lg border border-[#001633] bg-[#f7f9fc] hover:bg-[#d5e3ff]/40 text-xs font-semibold text-[#001633] inline-flex items-center justify-center gap-1.5 cursor-pointer sm:col-span-2 lg:col-span-6"
               >
                 <Crosshair className="w-4 h-4 text-[#da7912]" />
                 <span>{customCoords ? 'GPS Locked' : 'Use My Live GPS'}</span>
@@ -793,7 +860,12 @@ export function FindTrucksPage() {
                       {t.currentLocationLabel || t.availableCity} → {t.preferredDest}
                     </span>
                     <span className="text-[#44474e] tabular-nums">
-                      {t.category} · <strong>{t.capacityMt} MT</strong>
+                      {t.category}
+                      {t.wheelsLabel ? ` · ${t.wheelsLabel}` : ''} ·{' '}
+                      <strong>{t.capacityMt} MT</strong> ·{' '}
+                      <span className="text-[#218653] font-semibold">
+                        {(t.operationalStatus || 'AVAILABLE').replace(/_/g, ' ')}
+                      </span>
                     </span>
                     <span className="text-xs text-[#44474e] inline-flex items-center gap-1 tabular-nums">
                       <Calendar className="w-3.5 h-3.5 text-[#3e608b]" aria-hidden="true" />
@@ -847,7 +919,7 @@ export function FindTrucksPage() {
                   </div>
                 </div>
 
-                <div className="flex flex-col sm:flex-row lg:flex-col items-start sm:items-center lg:items-end justify-between gap-3 shrink-0">
+                <div className="flex flex-col sm:flex-row lg:flex-col items-stretch sm:items-center lg:items-end justify-between gap-3 w-full lg:w-auto shrink-0">
                   <div className="text-left lg:text-right">
                     <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#74777f]">
                       Indicative Quote
@@ -856,21 +928,41 @@ export function FindTrucksPage() {
                       {formatINR(t.indicativeRatePaise)}
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 w-full sm:w-auto">
+                  <div className="flex flex-col-reverse sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 w-full sm:w-auto">
                     <button
                       type="button"
                       onClick={() => setSelectedTruck(t)}
-                      className="flex-1 sm:flex-initial h-11 sm:h-10 px-3.5 rounded-lg border border-[#c4c6cf] bg-white hover:bg-[#f2f4f7] text-xs font-semibold text-[#001633] cursor-pointer whitespace-nowrap"
+                      className="w-full sm:w-auto inline-flex items-center justify-center h-11 sm:h-10 px-4 rounded-lg border border-[#c4c6cf] bg-white hover:bg-[#f2f4f7] text-xs font-semibold text-[#001633] cursor-pointer whitespace-nowrap"
                     >
                       Compliance Details
                     </button>
-                    {user?.role !== 'TRANSPORTER' && (
+                    {user?.role === 'TRANSPORTER' ? (
+                      t.ownerId === user.companyId ? (
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/transporter/loads?origin=${encodeURIComponent(t.availableCity)}`)}
+                          className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-11 sm:h-10 px-4 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                        >
+                          <Gavel className="w-3.5 h-3.5 shrink-0" />
+                          <span>Bid Loads (Your Fleet)</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setPartnerBidTruck(t)}
+                          className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-11 sm:h-10 px-4 rounded-lg border border-[#3e608b] bg-[#f4f8ff] hover:bg-[#e8f0fe] text-[#001633] text-xs font-semibold cursor-pointer whitespace-nowrap"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5 shrink-0 text-[#3e608b]" />
+                          <span>Bid Partner Truck (2-Way)</span>
+                        </button>
+                      )
+                    ) : (
                       <button
                         type="button"
                         onClick={() => openQuoteModal(t)}
-                        className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 h-11 sm:h-10 px-4 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                        className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 h-11 sm:h-10 px-4 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
                       >
-                        <Send className="w-3.5 h-3.5" />
+                        <Send className="w-3.5 h-3.5 shrink-0" />
                         <span>
                           {myOpenLoads.length > 0 ? 'Send Bid Quotation' : 'Book / Post Load'}
                         </span>
@@ -906,7 +998,7 @@ export function FindTrucksPage() {
         >
           <form
             onSubmit={submitQuotation}
-            className="bg-white border border-[#e0e3e6] rounded-xl max-w-md w-full p-5 space-y-4 shadow-2xl"
+            className="bg-white border border-[#e0e3e6] rounded-xl max-w-md w-full max-h-[90vh] overflow-y-auto p-5 space-y-4 shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-[#e0e3e6] pb-3">
               <div>
@@ -1045,18 +1137,18 @@ export function FindTrucksPage() {
               />
             </div>
 
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5 pt-2">
               <button
                 type="button"
                 onClick={() => setQuoteTruck(null)}
-                className="px-4 h-10 rounded-lg border border-[#c4c6cf] text-xs font-semibold cursor-pointer"
+                className="w-full sm:w-auto px-4 h-11 sm:h-10 rounded-lg border border-[#c4c6cf] text-xs font-semibold text-[#191c1e] cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={sendingQuote}
-                className="px-4 h-10 rounded-lg bg-[#001633] text-white text-xs font-semibold cursor-pointer"
+                className="w-full sm:w-auto px-4 h-11 sm:h-10 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer"
               >
                 {sendingQuote ? 'Sending...' : 'Send Quotation'}
               </button>
@@ -1207,11 +1299,11 @@ export function FindTrucksPage() {
               </div>
             </dl>
 
-            <div className="flex flex-col sm:flex-row justify-end gap-2.5 pt-2">
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5 pt-2">
               <button
                 type="button"
                 onClick={() => setSelectedTruck(null)}
-                className="h-11 px-4 rounded-lg border border-[#c4c6cf] text-sm font-semibold text-[#191c1e] cursor-pointer"
+                className="w-full sm:w-auto h-11 px-4 rounded-lg border border-[#c4c6cf] text-sm font-semibold text-[#191c1e] cursor-pointer"
               >
                 Close
               </button>
@@ -1220,11 +1312,23 @@ export function FindTrucksPage() {
                 onClick={() => {
                   const t = selectedTruck;
                   setSelectedTruck(null);
-                  openQuoteModal(t);
+                  if (user?.role === 'TRANSPORTER') {
+                    if (t.ownerId === user.companyId) {
+                      navigate(`/transporter/vehicles/${t.id}`);
+                    } else {
+                      setPartnerBidTruck(t);
+                    }
+                  } else {
+                    openQuoteModal(t);
+                  }
                 }}
-                className="h-11 px-5 rounded-lg bg-[#001633] text-white text-sm font-semibold cursor-pointer"
+                className="w-full sm:w-auto h-11 px-5 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-sm font-semibold cursor-pointer"
               >
-                {myOpenLoads.length > 0
+                {user?.role === 'TRANSPORTER'
+                  ? selectedTruck.ownerId === user.companyId
+                    ? 'Manage Your Fleet Truck'
+                    : 'Bid Partner Truck (2-Way)'
+                  : myOpenLoads.length > 0
                   ? 'Send Bid Quotation'
                   : `Post Load for ${selectedTruck.availableCity}`}
               </button>
@@ -1232,6 +1336,13 @@ export function FindTrucksPage() {
           </div>
         </div>
       )}
+
+      <PartnerTruckBidModal
+        open={Boolean(partnerBidTruck)}
+        truck={partnerBidTruck ? truckToPartnerTarget(partnerBidTruck) : null}
+        onClose={() => setPartnerBidTruck(null)}
+        onUpdated={() => void loadTrucks()}
+      />
     </DashboardShell>
   );
 }

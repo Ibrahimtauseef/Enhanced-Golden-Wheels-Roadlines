@@ -295,12 +295,20 @@ export function FleetPage() {
                           {v.engagedRoute ? ` (${v.engagedRoute})` : ''} · Hidden from search
                         </span>
                       </div>
+                    ) : v.operationalStatus && v.operationalStatus !== 'AVAILABLE' ? (
+                      <div className="pt-1 flex items-center gap-1.5 text-xs font-semibold text-[#b55f06]">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">
+                          {v.operationalStatus.replace(/_/g, ' ')}
+                          {v.operationalStatusNote ? ` · ${v.operationalStatusNote}` : ''} · Excluded from search
+                        </span>
+                      </div>
                     ) : (
                       v.isAvailable && (
                         <div className="pt-1 flex items-center gap-1.5 text-xs font-medium text-[#218653] tabular-nums">
                           <MapPin className="w-3.5 h-3.5 shrink-0" />
                           <span className="truncate">
-                            Listed: {v.availableCity} → {v.preferredDest || 'Any Corridor'}
+                            AVAILABLE · {v.availableCity} → {v.preferredDest || 'Any Corridor'}
                             {v.indicativeRatePaise ? ` · ${formatINR(v.indicativeRatePaise)}` : ''}
                           </span>
                         </div>

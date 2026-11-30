@@ -44,6 +44,15 @@ export function OtpVerificationModal({
     return () => clearTimeout(t);
   }, [countdown]);
 
+  useEffect(() => {
+    if (open && step === 'OTP') {
+      const raf = requestAnimationFrame(() => {
+        document.getElementById(`${uid}-slot-0`)?.focus();
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [open, step, uid]);
+
   if (!user) return null;
 
   const requestSessionOtp = async () => {
@@ -224,14 +233,16 @@ export function OtpVerificationModal({
                   id={`${uid}-slot-${i}`}
                   type="text"
                   inputMode="numeric"
+                  pattern="[0-9]*"
                   autoComplete={i === 0 ? 'one-time-code' : 'off'}
-                  maxLength={1}
+                  maxLength={i === 0 ? 6 : 1}
                   value={digit}
                   onChange={(e) => handleDigitChange(i, e.target.value)}
                   onKeyDown={(e) => handleKeyDown(i, e)}
                   onPaste={handlePaste}
                   aria-label={`Session OTP digit ${i + 1}`}
-                  className="w-full h-11 text-center font-mono text-lg font-bold border border-[#c4c6cf] rounded bg-white focus:outline-none focus:ring-2 focus:ring-[#3e608b]"
+                  placeholder="·"
+                  className="w-full h-12 text-center font-mono text-lg font-bold border border-[#9fa3ab] rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-[#3e608b] focus:border-[#001633]"
                 />
               ))}
             </div>

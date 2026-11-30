@@ -36,6 +36,11 @@ import {
 } from '../types';
 import { PlaceBidModal } from './FreightBidPanel';
 import { LocationPicker } from './LocationPicker';
+import {
+  PartnerTruckBidModal,
+  truckToPartnerTarget,
+  type PartnerTruckTarget,
+} from './PartnerTruckBidModal';
 import { useToast } from './ToastContext';
 import { ROUTE_PREFS_UPDATED_EVENT, emitRoutePrefsUpdated } from './TransporterRouteAlertBar';
 
@@ -99,6 +104,17 @@ export const TRUCK_LENGTH_OPTIONS = [
   { value: '40ft', label: '40 ft (High-Bed / Low-Bed Trailer)' },
 ];
 
+export const WHEELS_OPTIONS = [
+  { value: '', label: 'Any Wheels / Axle (Optional)' },
+  { value: '6-Wheeler', label: '6-Wheeler (9–12 MT)' },
+  { value: '10-Wheeler', label: '10-Wheeler (16–19 MT)' },
+  { value: '12-Wheeler', label: '12-Wheeler (25 MT)' },
+  { value: '14-Wheeler', label: '14-Wheeler (30 MT)' },
+  { value: '16-Wheeler', label: '16-Wheeler (35 MT)' },
+  { value: '18-Wheeler', label: '18-Wheeler (40–45 MT)' },
+  { value: '22-Wheeler', label: '22-Wheeler (50 MT Heavy)' },
+];
+
 export const WEIGHT_PRESETS_MT = [9, 16, 18, 25, 32, 40];
 
 export interface IntelligentLoadSearchCriteria {
@@ -108,6 +124,7 @@ export interface IntelligentLoadSearchCriteria {
   netWeightMt: number;
   functionality: string;
   truckLength: string;
+  wheels?: string;
   material: string;
   includeReturn: boolean;
 }
@@ -116,11 +133,21 @@ export function RecommendedTrucksInline({
   trucks,
   recommendedBodySummary,
   originCity,
+  load,
+  onBidOwnTruck,
+  onBidPartnerTruck,
+  onOpenLoadRoom,
 }: {
   trucks?: LoadRecommendedTruck[];
   recommendedBodySummary?: string;
   originCity: string;
+  load?: Load;
+  onBidOwnTruck?: (truck: LoadRecommendedTruck, load?: Load) => void;
+  onBidPartnerTruck?: (truck: LoadRecommendedTruck, load?: Load) => void;
+  onOpenLoadRoom?: (load: Load) => void;
 }) {
+  const { navigate } = useRouter();
+
   if (!trucks || trucks.length === 0) {
     return (
       <div className="mt-3 pt-3 border-t border-[#e0e3e6] text-xs text-[#44474e]">
@@ -130,51 +157,128 @@ export function RecommendedTrucksInline({
     );
   }
 
+  const ownFleet = trucks.filter((t) => t.isOwnFleet);
+  const partnerFleet = trucks.filter((t) => !t.isOwnFleet);
+
+  const renderTruckRow = (tr: LoadRecommendedTruck) => (
+    <div
+      key={tr.id}
+      className="py-2.5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2 text-xs"
+    >
+      <div className="space-y-0.5 min-w-0">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+          <span className="font-mono font-bold text-[#001633]">{tr.regNo}</span>
+          <span aria-hidden="true" className="text-[#9fa3ab]">·</span>
+          <span className="font-medium text-[#191c1e]">{tr.category}</span>
+          {tr.wheelsLabel && (
+            <>
+              <span aria-hidden="true" className="text-[#9fa3ab]">·</span>
+              <span className="text-[#44474e]">{tr.wheelsLabel}</span>
+            </>
+          )}
+          <span aria-hidden="true" className="text-[#9fa3ab]">·</span>
+          <span className="tabular-nums text-[#44474e]">{tr.capacityMt} MT</span>
+          <span aria-hidden="true" className="text-[#9fa3ab]">·</span>
+          <span className={tr.isOwnFleet ? 'font-semibold text-[#218653]' : 'font-semibold text-[#3e608b]'}>
+            {tr.isOwnFleet ? 'Your Registered Fleet' : tr.ownerName}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#44474e]">
+          <span>
+            {tr.fitReasons.join(' · ') ||
+              `${tr.availableCity}${
+                typeof tr.distanceFromSourceKm === 'number'
+                  ? ` (${tr.distanceFromSourceKm.toFixed(1)} km from ${originCity})`
+                  : ''
+              }`}
+          </span>
+          <span aria-hidden="true" className="text-[#9fa3ab]">·</span>
+          <span className="font-semibold text-[#218653] tabular-nums">{tr.fitScore}% fit</span>
+          {!tr.isOwnFleet && tr.existingPartnerBidAmountPaise && (
+            <>
+              <span aria-hidden="true" className="text-[#9fa3ab]">·</span>
+              <span className="font-semibold text-[#001633] tabular-nums">
+                2-Way Offer: {formatINR(tr.existingPartnerBidAmountPaise)} ({tr.existingPartnerBidStatus})
+              </span>
+            </>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 shrink-0">
+        {tr.isOwnFleet ? (
+          <>
+            {load && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenLoadRoom ? onOpenLoadRoom(load) : navigate(`/loads/${load.id}/negotiate`)
+                }
+                className="h-8 px-2.5 rounded border border-[#c4c6cf] bg-white hover:bg-[#f2f4f7] text-[#001633] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <MessageSquare className="w-3 h-3 text-[#3e608b]" />
+                <span>2-Way Room</span>
+              </button>
+            )}
+            {onBidOwnTruck && (
+              <button
+                type="button"
+                onClick={() => onBidOwnTruck(tr, load)}
+                className="h-8 px-3 rounded bg-[#001633] hover:bg-[#102b4e] text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Gavel className="w-3 h-3" />
+                <span>Bid with This Truck</span>
+              </button>
+            )}
+          </>
+        ) : (
+          onBidPartnerTruck && (
+            <button
+              type="button"
+              onClick={() => onBidPartnerTruck(tr, load)}
+              className="h-8 px-3 rounded border border-[#3e608b] bg-[#f4f8ff] hover:bg-[#e8f0fe] text-[#001633] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+            >
+              <MessageSquare className="w-3 h-3 text-[#3e608b]" />
+              <span>
+                {tr.existingPartnerBidId ? 'Continue 2-Way Truck Bid' : 'Bid Partner Truck (2-Way)'}
+              </span>
+            </button>
+          )
+        )}
+      </div>
+    </div>
+  );
+
   return (
-    <div className="mt-3 pt-3 border-t border-[#e0e3e6] space-y-2">
+    <div className="mt-3 pt-3 border-t border-[#e0e3e6] space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <span className="inline-flex items-center gap-1.5 font-semibold text-[#001633]">
           <Truck className="w-3.5 h-3.5 text-[#3e608b]" />
-          <span>Recommended Trucks for This Load &amp; Route</span>
+          <span>Available Trucks at Source · 2-Way Bidding Ready</span>
         </span>
         {recommendedBodySummary && (
           <span className="text-[#44474e]">Required Fit: {recommendedBodySummary}</span>
         )}
       </div>
 
-      <div className="divide-y divide-[#eef0f3] bg-[#f7f9fc] rounded-md px-3">
-        {trucks.map((tr) => (
-          <div
-            key={tr.id}
-            className="py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 text-xs"
-          >
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
-              <span className="font-mono font-bold text-[#001633]">{tr.regNo}</span>
-              <span aria-hidden="true" className="text-[#9fa3ab]">·</span>
-              <span className="font-medium text-[#191c1e]">{tr.category}</span>
-              <span aria-hidden="true" className="text-[#9fa3ab]">·</span>
-              <span className="tabular-nums text-[#44474e]">{tr.capacityMt} MT</span>
-              <span aria-hidden="true" className="text-[#9fa3ab]">·</span>
-              <span className={tr.isOwnFleet ? 'font-semibold text-[#218653]' : 'text-[#3e608b]'}>
-                {tr.isOwnFleet ? 'Your Fleet' : tr.ownerName}
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#44474e] shrink-0">
-              <span>
-                {tr.fitReasons.join(' · ') ||
-                  `${tr.availableCity}${
-                    typeof tr.distanceFromSourceKm === 'number'
-                      ? ` (${tr.distanceFromSourceKm.toFixed(1)} km from ${originCity})`
-                      : ''
-                  }`}
-              </span>
-              <span aria-hidden="true" className="text-[#9fa3ab]">·</span>
-              <span className="font-semibold text-[#218653] tabular-nums">{tr.fitScore}% fit</span>
-            </div>
+      {ownFleet.length > 0 && (
+        <div className="bg-[#f7f9fc] rounded-md px-3 border border-[#e0e3e6]">
+          <div className="py-1.5 border-b border-[#e0e3e6] text-[11px] font-bold uppercase tracking-[0.06em] text-[#218653]">
+            Option 1 · Your Registered Fleet ({ownFleet.length})
           </div>
-        ))}
-      </div>
+          <div className="divide-y divide-[#eef0f3]">{ownFleet.map(renderTruckRow)}</div>
+        </div>
+      )}
+
+      {partnerFleet.length > 0 && (
+        <div className="bg-[#fcfdfe] rounded-md px-3 border border-[#e0e3e6]">
+          <div className="py-1.5 border-b border-[#e0e3e6] text-[11px] font-bold uppercase tracking-[0.06em] text-[#3e608b]">
+            Option 2 · Outside Partner Trucks at Source ({partnerFleet.length})
+          </div>
+          <div className="divide-y divide-[#eef0f3]">{partnerFleet.map(renderTruckRow)}</div>
+        </div>
+      )}
     </div>
   );
 }
@@ -261,6 +365,7 @@ export function TransporterLoadFinder({
   const [truckLength, setTruckLength] = useState(
     initialCriteria?.truckLength || ''
   );
+  const [wheels, setWheels] = useState(initialCriteria?.wheels || '');
   const [material, setMaterial] = useState(initialCriteria?.material || '');
   const [includeReturn, setIncludeReturn] = useState(
     initialCriteria?.includeReturn ?? true
@@ -269,6 +374,7 @@ export function TransporterLoadFinder({
     Boolean(
       (initialCriteria?.functionality && initialCriteria.functionality !== 'any') ||
         initialCriteria?.truckLength ||
+        initialCriteria?.wheels ||
         initialCriteria?.material
     )
   );
@@ -294,6 +400,13 @@ export function TransporterLoadFinder({
   const [suggestionsExpanded, setSuggestionsExpanded] = useState(true);
   const [showAllSuggestions, setShowAllSuggestions] = useState(false);
   const [internalBidLoad, setInternalBidLoad] = useState<Load | null>(null);
+  const [internalBidDefaultVehicleId, setInternalBidDefaultVehicleId] = useState<string | undefined>(
+    undefined
+  );
+  const [partnerBidTarget, setPartnerBidTarget] = useState<{
+    truck: PartnerTruckTarget;
+    load?: Load | null;
+  } | null>(null);
   const lastSearchedCriteriaRef = useRef<IntelligentLoadSearchCriteria | null>(null);
 
   const fetchSuggestions = useCallback(async () => {
@@ -370,6 +483,7 @@ export function TransporterLoadFinder({
     );
     setFunctionality(initialCriteria.functionality || 'any');
     setTruckLength(initialCriteria.truckLength || '');
+    setWheels(initialCriteria.wheels || '');
     setMaterial(initialCriteria.material || '');
     setIncludeReturn(initialCriteria.includeReturn ?? true);
   }, [
@@ -380,6 +494,7 @@ export function TransporterLoadFinder({
     initialCriteria?.netWeightMt,
     initialCriteria?.functionality,
     initialCriteria?.truckLength,
+    initialCriteria?.wheels,
     initialCriteria?.material,
     initialCriteria?.includeReturn,
   ]);
@@ -397,6 +512,7 @@ export function TransporterLoadFinder({
         if (c.netWeightMt > 0) qs.set('netWeightMt', String(c.netWeightMt));
         if (c.functionality && c.functionality !== 'any') qs.set('functionality', c.functionality);
         if (c.truckLength) qs.set('truckLength', c.truckLength);
+        if (c.wheels) qs.set('wheels', c.wheels);
         if (c.material.trim()) qs.set('material', c.material.trim());
         qs.set('includeReturn', String(c.includeReturn));
         const data = await api<TransporterLoadSearchResponse>(
@@ -423,6 +539,7 @@ export function TransporterLoadFinder({
       netWeightMt: 0,
       functionality: 'any',
       truckLength: '',
+      wheels: '',
       material: '',
       includeReturn: true,
     });
@@ -442,6 +559,8 @@ export function TransporterLoadFinder({
     es.addEventListener('load:engaged', refreshLive);
     es.addEventListener('booking:updated', refreshLive);
     es.addEventListener('bid:new', refreshLive);
+    es.addEventListener('truck-bid:new', refreshLive);
+    es.addEventListener('truck-bid:accepted', refreshLive);
     return () => es.close();
   }, [user, showInlineResults, fetchSuggestions, runSearch]);
 
@@ -474,6 +593,7 @@ export function TransporterLoadFinder({
       netWeightMt: parsedNetWeight,
       functionality,
       truckLength,
+      wheels,
       material: material.trim(),
       includeReturn,
     };
@@ -492,6 +612,7 @@ export function TransporterLoadFinder({
     setNetWeightStr('');
     setFunctionality('any');
     setTruckLength('');
+    setWheels('');
     setMaterial('');
     setIncludeReturn(true);
     setSelectedFleetId('');
@@ -507,6 +628,7 @@ export function TransporterLoadFinder({
         netWeightMt: 0,
         functionality: 'any',
         truckLength: '',
+        wheels: '',
         material: '',
         includeReturn: true,
       });
@@ -539,6 +661,7 @@ export function TransporterLoadFinder({
       netWeightMt: weight,
       functionality: 'any',
       truckLength: extractLengthOption(rec.fleetMatch?.category || load.vehicleType),
+      wheels: '',
       material: '',
       includeReturn: true,
     };
@@ -547,6 +670,7 @@ export function TransporterLoadFinder({
     setVehicleType(nextCriteria.vehicleType);
     setNetWeightStr(String(nextCriteria.netWeightMt));
     setTruckLength(nextCriteria.truckLength);
+    setWheels('');
     setValidationError(null);
     setTouchedSubmit(false);
     if (onApplyCriteria) {
@@ -570,6 +694,7 @@ export function TransporterLoadFinder({
   const optionalCount = [
     functionality !== 'any',
     Boolean(truckLength),
+    Boolean(wheels),
     Boolean(material.trim()),
     !includeReturn,
   ].filter(Boolean).length;
@@ -582,6 +707,7 @@ export function TransporterLoadFinder({
     if (parsedNetWeight > 0) qs.set('netWeightMt', String(parsedNetWeight));
     if (functionality && functionality !== 'any') qs.set('functionality', functionality);
     if (truckLength) qs.set('truckLength', truckLength);
+    if (wheels) qs.set('wheels', wheels);
     if (material.trim()) qs.set('material', material.trim());
     const str = qs.toString();
     return str ? `/transporter/loads?${str}` : '/transporter/loads';
@@ -928,7 +1054,7 @@ export function TransporterLoadFinder({
               <span className="inline-flex items-center gap-2">
                 <span>Optional Truck &amp; Cargo Requirements</span>
                 <span className="text-[11px] font-normal text-[#44474e]">
-                  Functionality · Truck Length (ft) · Cargo Material · Return Loads
+                  Wheels · Functionality · Truck Length (ft) · Cargo Material · Return Loads
                   {optionalCount > 0 ? ` (${optionalCount} set)` : ''}
                 </span>
               </span>
@@ -941,7 +1067,28 @@ export function TransporterLoadFinder({
 
             {optionalExpanded && (
               <div className="pt-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3.5 items-end">
-                <div className="lg:col-span-5">
+                <div className="lg:col-span-3">
+                  <label
+                    htmlFor="finder-wheels"
+                    className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1.5"
+                  >
+                    Wheels / Axle <span className="font-normal normal-case">(Optional)</span>
+                  </label>
+                  <select
+                    id="finder-wheels"
+                    value={wheels}
+                    onChange={(e) => setWheels(e.target.value)}
+                    className="w-full h-11 px-2.5 rounded border border-[#c4c6cf] bg-white text-sm text-[#191c1e] focus:outline-none focus:ring-2 focus:ring-[#3e608b]"
+                  >
+                    {WHEELS_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="lg:col-span-4">
                   <label
                     htmlFor="finder-functionality"
                     className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1.5"
@@ -962,12 +1109,12 @@ export function TransporterLoadFinder({
                   </select>
                 </div>
 
-                <div className="lg:col-span-3">
+                <div className="lg:col-span-2">
                   <label
                     htmlFor="finder-truck-length"
                     className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1.5"
                   >
-                    Truck Length <span className="font-normal normal-case">(Optional)</span>
+                    Truck Length <span className="font-normal normal-case">(Opt.)</span>
                   </label>
                   <select
                     id="finder-truck-length"
@@ -983,19 +1130,19 @@ export function TransporterLoadFinder({
                   </select>
                 </div>
 
-                <div className="lg:col-span-4">
+                <div className="lg:col-span-3">
                   <label
                     htmlFor="finder-material"
                     className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1.5"
                   >
-                    Required For / Cargo Material <span className="font-normal normal-case">(Optional)</span>
+                    Required For / Cargo <span className="font-normal normal-case">(Opt.)</span>
                   </label>
                   <input
                     id="finder-material"
                     type="text"
                     value={material}
                     onChange={(e) => setMaterial(e.target.value)}
-                    placeholder="Steel coils, FMCG, Cement, Sand..."
+                    placeholder="Steel coils, FMCG, Cement..."
                     className="w-full h-11 px-3 rounded border border-[#c4c6cf] bg-white text-sm text-[#191c1e] focus:outline-none focus:ring-2 focus:ring-[#3e608b]"
                   />
                 </div>
@@ -1035,23 +1182,23 @@ export function TransporterLoadFinder({
                 ? `Matches loads ≤ ${parsedNetWeight} MT ranked by payload utilization & route score.`
                 : 'Mandatory: Source, Destination & Truck Type · Net Weight (MT) optional.'}
             </div>
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-col-reverse sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 w-full sm:w-auto">
               {(originCity || destCity || vehicleType !== 'all' || netWeightStr || optionalCount > 0) && (
                 <button
                   type="button"
                   onClick={handleShowAllOpenLoads}
-                  className="h-11 sm:h-10 px-3.5 rounded-lg border border-[#c4c6cf] bg-white hover:bg-[#f2f4f7] text-xs font-semibold text-[#44474e] hover:text-[#001633] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                  className="w-full sm:w-auto h-11 sm:h-10 px-3.5 rounded-lg border border-[#c4c6cf] bg-white hover:bg-[#f2f4f7] text-xs font-semibold text-[#44474e] hover:text-[#001633] inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
                   <span>Browse All Loads</span>
                 </button>
               )}
               <button
                 type="submit"
                 disabled={isBusy}
-                className="flex-1 sm:flex-initial h-11 sm:h-10 px-5 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+                className="w-full sm:w-auto h-11 sm:h-10 px-4 sm:px-5 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap disabled:opacity-60"
               >
-                <Search className="w-4 h-4" />
+                <Search className="w-4 h-4 shrink-0" />
                 <span>{isBusy ? 'Matching Loads...' : 'Find Matching Loads'}</span>
               </button>
             </div>
@@ -1227,6 +1374,19 @@ export function TransporterLoadFinder({
                       trucks={item.recommendedTrucks}
                       recommendedBodySummary={item.recommendedBodySummary}
                       originCity={load.originCity}
+                      load={load}
+                      onBidOwnTruck={(tr, targetLoad) => {
+                        if (!targetLoad) return;
+                        setInternalBidDefaultVehicleId(tr.id);
+                        setInternalBidLoad(targetLoad);
+                      }}
+                      onBidPartnerTruck={(tr, targetLoad) => {
+                        setPartnerBidTarget({
+                          truck: truckToPartnerTarget(tr),
+                          load: targetLoad ?? null,
+                        });
+                      }}
+                      onOpenLoadRoom={(targetLoad) => navigate(`/loads/${targetLoad.id}/negotiate`)}
                     />
                   </div>
                 );
@@ -1247,6 +1407,72 @@ export function TransporterLoadFinder({
               )}
             </div>
           )}
+
+          {/* Bottom Search Summary: Available Trucks Ready at Source (Own Fleet + Outside Partner Trucks) */}
+          {result.matchedTrucksSummary &&
+            (result.matchedTrucksSummary.ownFleet.length > 0 ||
+              result.matchedTrucksSummary.partnerFleet.length > 0 ||
+              result.matchedTrucksSummary.excludedUnavailableCount > 0) && (
+              <div className="border-t border-[#e0e3e6] p-5 bg-[#f7f9fc] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-display text-sm font-bold text-[#001633] inline-flex items-center gap-1.5">
+                      <Truck className="w-4 h-4 text-[#3e608b]" />
+                      <span>
+                        Available Trucks at {result.originCity || 'Source'} Matching Specs
+                      </span>
+                    </h3>
+                    <p className="text-[11px] text-[#44474e]">
+                      Only operational &ldquo;Available&rdquo; trucks ready for loading are shown
+                      {result.matchedTrucksSummary.excludedUnavailableCount > 0
+                        ? ` · Excluded ${result.matchedTrucksSummary.excludedUnavailableCount} truck(s) currently unloading (${result.matchedTrucksSummary.unloadingCount}) or under repair (${result.matchedTrucksSummary.underRepairCount})`
+                        : ''}
+                      .
+                    </p>
+                  </div>
+                  <Link
+                    to={`/consignor/trucks${result.originCity ? `?city=${encodeURIComponent(result.originCity)}` : ''}`}
+                    className="text-xs font-semibold text-[#3e608b] hover:underline whitespace-nowrap"
+                  >
+                    Open Full Find Trucks Directory →
+                  </Link>
+                </div>
+
+                <RecommendedTrucksInline
+                  trucks={[
+                    ...result.matchedTrucksSummary.ownFleet,
+                    ...result.matchedTrucksSummary.partnerFleet,
+                  ]}
+                  recommendedBodySummary={
+                    [
+                      result.vehicleType && result.vehicleType !== 'all' ? result.vehicleType : null,
+                      result.wheels || null,
+                      result.netWeightMt ? `${result.netWeightMt} MT` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ') || 'Source-ready verified fleet'
+                  }
+                  originCity={result.originCity || 'Origin'}
+                  load={result.items[0]?.load}
+                  onBidOwnTruck={(tr) => {
+                    const topLoad = result.items[0]?.load;
+                    if (!topLoad) {
+                      navigate('/transporter/loads');
+                      return;
+                    }
+                    setInternalBidDefaultVehicleId(tr.id);
+                    setInternalBidLoad(topLoad);
+                  }}
+                  onBidPartnerTruck={(tr) => {
+                    setPartnerBidTarget({
+                      truck: truckToPartnerTarget(tr),
+                      load: result.items[0]?.load ?? null,
+                    });
+                  }}
+                  onOpenLoadRoom={(targetLoad) => navigate(`/loads/${targetLoad.id}/negotiate`)}
+                />
+              </div>
+            )}
         </div>
       )}
       {/* Intelligent Suggested for You Section (cross-referencing Fleet Types, Historical Route Preferences & Live Vehicle Location) */}
@@ -1473,7 +1699,7 @@ export function TransporterLoadFinder({
                         </div>
 
                         {/* Card Actions */}
-                        <div className="pt-2 border-t border-[#e0e3e6] flex items-center gap-2">
+                        <div className="pt-2 border-t border-[#e0e3e6] flex flex-wrap items-center gap-2">
                           <button
                             type="button"
                             onClick={() => applySuggestedToFinder(rec)}
@@ -1503,7 +1729,7 @@ export function TransporterLoadFinder({
                                 setInternalBidLoad(load);
                               }
                             }}
-                            className="flex-1 h-9 px-3 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                            className="flex-1 min-w-[110px] h-9 px-3 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                           >
                             <Gavel className="w-3.5 h-3.5" />
                             <span>{load.myLatestBid ? 'Update Bid' : 'Place Bid'}</span>
@@ -1522,11 +1748,26 @@ export function TransporterLoadFinder({
       <PlaceBidModal
         load={internalBidLoad}
         open={Boolean(internalBidLoad)}
-        onClose={() => setInternalBidLoad(null)}
+        onClose={() => {
+          setInternalBidLoad(null);
+          setInternalBidDefaultVehicleId(undefined);
+        }}
         fleetVehicles={fleetVehicles}
-        defaultVehicleId={selectedFleetId || undefined}
+        defaultVehicleId={internalBidDefaultVehicleId ?? (selectedFleetId || undefined)}
         onSubmitted={() => {
           void fetchSuggestions();
+          if (showInlineResults && lastSearchedCriteriaRef.current) {
+            void runSearch(lastSearchedCriteriaRef.current);
+          }
+        }}
+      />
+
+      <PartnerTruckBidModal
+        open={Boolean(partnerBidTarget)}
+        truck={partnerBidTarget?.truck ?? null}
+        load={partnerBidTarget?.load ?? null}
+        onClose={() => setPartnerBidTarget(null)}
+        onUpdated={() => {
           if (showInlineResults && lastSearchedCriteriaRef.current) {
             void runSearch(lastSearchedCriteriaRef.current);
           }

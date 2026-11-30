@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, MessageSquare, Truck } from 'lucide-react';
+import { AlertTriangle, Check, Clock, Lock, MessageSquare, ShieldCheck, Sparkles, Truck } from 'lucide-react';
 import { api } from '../lib/api';
 import { useRouter } from '../lib/router';
 import { formatINR, type Bid, type Load, type Vehicle } from '../types';
@@ -14,6 +14,10 @@ export const TERMS_STAND_OPTIONS = [
   'Watertight Seal / Lock',
   'GPS Live Tracking Mandatory',
 ] as const;
+
+export const VALIDITY_PRESETS = [2, 4, 6, 12, 24] as const;
+export const FREE_HOURS_PRESETS = [12, 24, 36, 48] as const;
+export const DETENTION_RUPEES_PRESETS = [1500, 2500, 3500, 5000] as const;
 
 interface FreightBidFormProps {
   load: Load;
@@ -43,6 +47,18 @@ export function FreightBidForm({
   const [bidAdvancePercent, setBidAdvancePercent] = useState(() =>
     String(load.myLatestBid?.advancePercent ?? 15)
   );
+  const [validityHours, setValidityHours] = useState(() =>
+    String(load.myLatestBid?.validityHours ?? 4)
+  );
+  const [freeLoadingHours, setFreeLoadingHours] = useState(() =>
+    String(load.myLatestBid?.freeLoadingHours ?? 24)
+  );
+  const [detentionRupees, setDetentionRupees] = useState(() =>
+    String(Math.round((load.myLatestBid?.detentionRatePerDayPaise ?? 250000) / 100))
+  );
+  const [holdVehicle, setHoldVehicle] = useState<boolean>(() =>
+    Boolean(load.myLatestBid?.holdVehicle)
+  );
   const [selectedVehicleId, setSelectedVehicleId] = useState(() =>
     defaultVehicleId || load.myLatestBid?.proposedVehicleId || ''
   );
@@ -55,6 +71,12 @@ export function FreightBidForm({
   useEffect(() => {
     setBidRupees(String(Math.round((load.myLatestBid?.amountPaise ?? load.budgetPaise) / 100)));
     setBidAdvancePercent(String(load.myLatestBid?.advancePercent ?? 15));
+    setValidityHours(String(load.myLatestBid?.validityHours ?? 4));
+    setFreeLoadingHours(String(load.myLatestBid?.freeLoadingHours ?? 24));
+    setDetentionRupees(
+      String(Math.round((load.myLatestBid?.detentionRatePerDayPaise ?? 250000) / 100))
+    );
+    setHoldVehicle(Boolean(load.myLatestBid?.holdVehicle));
     setSelectedVehicleId(defaultVehicleId || load.myLatestBid?.proposedVehicleId || '');
     setTermsChecklist(
       load.myLatestBid?.termsChecklist
@@ -100,6 +122,22 @@ export function FreightBidForm({
       pushToast('Escrow advance percentage must be a whole number between 1% and 100%.', 'error');
       return;
     }
+    const valHrs = Number(validityHours);
+    if (!Number.isInteger(valHrs) || valHrs < 1 || valHrs > 72) {
+      pushToast('Quote validity must be between 1 and 72 hours.', 'error');
+      return;
+    }
+    const freeHrs = Number(freeLoadingHours);
+    if (!Number.isInteger(freeHrs) || freeHrs < 2 || freeHrs > 168) {
+      pushToast('Free loading/unloading hours must be between 2 and 168 hours.', 'error');
+      return;
+    }
+    const detPaise = Math.round(Number(detentionRupees) * 100);
+    if (!Number.isFinite(detPaise) || detPaise < 0 || detPaise > 2500000) {
+      pushToast('Detention rate must be between ₹0 and ₹25,000 per day.', 'error');
+      return;
+    }
+
     setSubmitting(true);
     try {
       const created = await api<Bid>(`/loads/${load.id}/bids`, {
@@ -107,13 +145,17 @@ export function FreightBidForm({
         body: JSON.stringify({
           amountPaise: paise,
           advancePercent: advPct,
+          validityHours: valHrs,
+          freeLoadingHours: freeHrs,
+          detentionRatePerDayPaise: detPaise,
+          holdVehicle: Boolean(selectedVehicleId && holdVehicle),
           vehicleId: selectedVehicleId || undefined,
           termsChecklist,
           note: bidNote.trim() || undefined,
         }),
       });
       pushToast(
-        `Bid of ${formatINR(paise)} (${advPct}% advance) placed on ${load.code}.`,
+        `Bid of ${formatINR(paise)} (${advPct}% advance · ${valHrs}h valid) placed on ${load.code}.`,
         'success'
       );
       onSubmitted?.(created);
@@ -125,10 +167,42 @@ export function FreightBidForm({
   };
 
   const numRupees = Number(bidRupees) || 0;
+  const enteredPaise = Math.round(numRupees * 100);
   const numAdv = Number(bidAdvancePercent) || 0;
   const advValid = numRupees > 0 && numAdv >= 1 && numAdv <= 100;
   const advancePaise = advValid ? Math.round((numRupees * 100 * numAdv) / 100) : 0;
   const podPaise = advValid ? Math.round(numRupees * 100) - advancePaise : 0;
+
+  const guardrail = load.fairnessGuardrail;
+  const guardrailState = useMemo(() => {
+    if (!guardrail || enteredPaise <= 0) return null;
+    if (enteredPaise < guardrail.floorPaise) {
+      return {
+        tone: 'warn' as const,
+        label: 'Below Cost Floor',
+        message: `Your quote is below the estimated NHAI & HSD ₹${guardrail.dieselRefInrPerLitre}/L cost floor (${formatINR(guardrail.floorPaise)}).`,
+      };
+    }
+    if (enteredPaise > guardrail.ceilingPaise) {
+      return {
+        tone: 'warn' as const,
+        label: 'Above Corridor Ceiling',
+        message: `Quote exceeds the corridor ceiling (${formatINR(guardrail.ceilingPaise)}) for ${guardrail.loadToTruckRatio.toFixed(1)}x demand — consignor may decline.`,
+      };
+    }
+    if (enteredPaise > guardrail.fairHighPaise) {
+      return {
+        tone: 'amber' as const,
+        label: 'High-Demand Premium Band',
+        message: `Within ceiling (${guardrail.loadToTruckRatio.toFixed(1)}x demand). Win-win target is ${formatINR(guardrail.suggestedWinWinLowPaise)}–${formatINR(guardrail.suggestedWinWinHighPaise)}.`,
+      };
+    }
+    return {
+      tone: 'ok' as const,
+      label: 'Fair Market Band',
+      message: `Aligned with corridor win-win range (${formatINR(guardrail.suggestedWinWinLowPaise)}–${formatINR(guardrail.suggestedWinWinHighPaise)}).`,
+    };
+  }, [guardrail, enteredPaise]);
 
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
@@ -137,16 +211,29 @@ export function FreightBidForm({
           {load.originCity} → {load.destCity} ({load.weightMt} MT · {load.vehicleType})
         </div>
         <div className="text-[#44474e] tabular-nums">
-          Consignor Budget: {formatINR(load.budgetPaise)} · Indicative Market:{' '}
-          {formatINR(Math.round(load.budgetPaise * 0.96))} –{' '}
-          {formatINR(Math.round(load.budgetPaise * 1.06))}
+          Consignor Budget: {formatINR(load.budgetPaise)} ·{' '}
+          {guardrail
+            ? `Win-Win Band: ${formatINR(guardrail.suggestedWinWinLowPaise)} – ${formatINR(guardrail.suggestedWinWinHighPaise)}`
+            : `Indicative Market: ${formatINR(Math.round(load.budgetPaise * 0.96))} – ${formatINR(Math.round(load.budgetPaise * 1.06))}`}
         </div>
       </div>
 
       <div>
-        <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
-          Your Quote Amount (INR)
-        </label>
+        <div className="flex items-center justify-between gap-2 mb-1">
+          <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+            Your Quote Amount (INR)
+          </label>
+          {guardrail && (
+            <button
+              type="button"
+              onClick={() => setBidRupees(String(Math.round(guardrail.suggestedBidPaise / 100)))}
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#3e608b] hover:text-[#001633] cursor-pointer tabular-nums"
+            >
+              <Sparkles className="w-3 h-3 text-[#da7912]" />
+              <span>Apply Smart Rate ({formatINR(guardrail.suggestedBidPaise)})</span>
+            </button>
+          )}
+        </div>
         <div className="flex">
           <span className="inline-flex items-center px-3 h-11 rounded-l border border-r-0 border-[#c4c6cf] bg-[#f2f4f7] text-sm font-bold">
             ₹
@@ -160,10 +247,38 @@ export function FreightBidForm({
             className="flex-1 h-11 px-3 rounded-r border border-[#c4c6cf] text-sm font-semibold tabular-nums"
           />
         </div>
+
+        {guardrail && guardrailState && (
+          <div
+            className={`mt-2 p-2.5 rounded-lg border text-xs flex items-start gap-2 ${
+              guardrailState.tone === 'warn'
+                ? 'bg-[#fff3e6] border-[#ffb77d] text-[#8a4500]'
+                : guardrailState.tone === 'amber'
+                ? 'bg-[#f7f9fc] border-[#c4c6cf] text-[#001633]'
+                : 'bg-[#e6f4ec] border-[#a7dec0] text-[#196b41]'
+            }`}
+          >
+            {guardrailState.tone === 'ok' ? (
+              <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-[#218653]" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#da7912]" />
+            )}
+            <div className="space-y-0.5">
+              <div className="font-semibold flex flex-wrap items-center gap-2 tabular-nums">
+                <span>{guardrailState.label}</span>
+                <span className="text-[11px] font-normal opacity-80">
+                  · Load/Truck Ratio {guardrail.loadToTruckRatio.toFixed(1)}x ({guardrail.corridorDemandSignal.replace(/_/g, ' ')})
+                </span>
+              </div>
+              <div className="text-[11px] leading-snug">{guardrailState.message}</div>
+            </div>
+          </div>
+        )}
       </div>
 
+      {/* Escrow Advance % */}
       <div className="p-3.5 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6] space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
           <label className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#001633]">
             Escrow Advance % (Decided at Bidding)
           </label>
@@ -212,9 +327,109 @@ export function FreightBidForm({
         )}
       </div>
 
+      {/* Structured Stand: Free Loading Hours, Detention Rate & Quote Validity */}
+      <div className="p-3.5 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6] space-y-3">
+        <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#001633]">
+          Structured Detention &amp; Quote Validity Clauses
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-1">
+              <label className="text-[11px] font-semibold text-[#44474e]">
+                Free Loading/Unloading (hrs)
+              </label>
+              <div className="flex items-center gap-1">
+                {FREE_HOURS_PRESETS.map((hrs) => (
+                  <button
+                    key={hrs}
+                    type="button"
+                    onClick={() => setFreeLoadingHours(String(hrs))}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border cursor-pointer tabular-nums ${
+                      Number(freeLoadingHours) === hrs
+                        ? 'bg-[#001633] text-white border-[#001633]'
+                        : 'bg-white text-[#44474e] border-[#c4c6cf]'
+                    }`}
+                  >
+                    {hrs}h
+                  </button>
+                ))}
+              </div>
+            </div>
+            <input
+              type="number"
+              min={2}
+              max={168}
+              step={1}
+              required
+              value={freeLoadingHours}
+              onChange={(e) => setFreeLoadingHours(e.target.value)}
+              className="w-full h-9 px-2.5 rounded border border-[#c4c6cf] bg-white text-xs font-semibold text-[#001633] tabular-nums"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-1">
+              <label className="text-[11px] font-semibold text-[#44474e]">
+                Detention Rate (₹/day)
+              </label>
+              <div className="flex items-center gap-1">
+                {DETENTION_RUPEES_PRESETS.map((amt) => (
+                  <button
+                    key={amt}
+                    type="button"
+                    onClick={() => setDetentionRupees(String(amt))}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border cursor-pointer tabular-nums ${
+                      Number(detentionRupees) === amt
+                        ? 'bg-[#001633] text-white border-[#001633]'
+                        : 'bg-white text-[#44474e] border-[#c4c6cf]'
+                    }`}
+                  >
+                    ₹{(amt / 1000).toFixed(1)}k
+                  </button>
+                ))}
+              </div>
+            </div>
+            <input
+              type="number"
+              min={0}
+              max={25000}
+              step={100}
+              required
+              value={detentionRupees}
+              onChange={(e) => setDetentionRupees(e.target.value)}
+              className="w-full h-9 px-2.5 rounded border border-[#c4c6cf] bg-white text-xs font-semibold text-[#001633] tabular-nums"
+            />
+          </div>
+        </div>
+
+        <div className="pt-2 border-t border-[#e0e3e6] flex flex-wrap items-center justify-between gap-2">
+          <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#44474e]">
+            <Clock className="w-3.5 h-3.5 text-[#3e608b]" />
+            <span>Quote Expires In</span>
+          </label>
+          <div className="flex items-center gap-1">
+            {VALIDITY_PRESETS.map((hrs) => (
+              <button
+                key={hrs}
+                type="button"
+                onClick={() => setValidityHours(String(hrs))}
+                className={`px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer tabular-nums ${
+                  Number(validityHours) === hrs
+                    ? 'bg-[#001633] text-white border-[#001633]'
+                    : 'bg-white text-[#44474e] border-[#c4c6cf] hover:border-[#001633]'
+                }`}
+              >
+                {hrs}h
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
       {eligibleTrucks.length > 0 && (
-        <div>
-          <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+        <div className="space-y-2">
+          <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
             <span className="inline-flex items-center gap-1.5">
               <Truck className="w-3.5 h-3.5 text-[#3e608b]" />
               <span>Offer Truck from Your Fleet (Engaged on Payment)</span>
@@ -229,9 +444,30 @@ export function FreightBidForm({
             {eligibleTrucks.map((v) => (
               <option key={v.id} value={v.id}>
                 {v.regNo} · {v.capacityMt} MT · {v.category}
+                {v.heldBidId ? ` (Soft-held on ${v.heldLoadCode || 'quote'})` : ''}
               </option>
             ))}
           </select>
+
+          {selectedVehicleId && (
+            <label className="flex items-start gap-2.5 p-2.5 rounded border border-[#e0e3e6] bg-[#f7f9fc] text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                checked={holdVehicle}
+                onChange={(e) => setHoldVehicle(e.target.checked)}
+                className="mt-0.5 accent-[#001633]"
+              />
+              <span className="text-[#191c1e] leading-snug">
+                <span className="font-semibold inline-flex items-center gap-1 text-[#001633]">
+                  <Lock className="w-3 h-3 text-[#3e608b]" />
+                  Hold selected truck until quote expires ({validityHours}h)
+                </span>
+                <span className="block text-[11px] text-[#44474e]">
+                  Auto-releases if the consignor rejects or the timer expires.
+                </span>
+              </span>
+            </label>
+          )}
         </div>
       )}
 

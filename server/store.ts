@@ -19,6 +19,11 @@ function hoursAgo(hours: number): string {
   return d.toISOString();
 }
 
+function hoursFromNow(hours: number): string {
+  const d = new Date(Date.now() + hours * 3600000);
+  return d.toISOString();
+}
+
 function inferRequiredClass(category: string, capacityMt: number): VehicleClassCode {
   const cat = category.toLowerCase();
   if (
@@ -65,6 +70,21 @@ function createSeedState(): DatabaseState {
     const capacityMt = i % 2 === 0 ? 25 : 18;
     const pair = CORRIDOR_PAIRS[i % CORRIDOR_PAIRS.length];
     const isAvail = i <= 10;
+    const opStatus = isAvail
+      ? 'AVAILABLE'
+      : i % 3 === 1
+      ? 'UNLOADING'
+      : i % 3 === 2
+      ? 'UNDER_REPAIR'
+      : 'MAINTENANCE';
+    const opNote =
+      opStatus === 'UNLOADING'
+        ? 'Unloading cargo at destination dock — ETA ready in 3 hrs'
+        : opStatus === 'UNDER_REPAIR'
+        ? 'Brake & axle repair underway at workshop'
+        : opStatus === 'MAINTENANCE'
+        ? 'Scheduled periodic maintenance check'
+        : undefined;
     const latOffset = ((i % 5) - 2) * 0.014;
     const lngOffset = (((i * 3) % 5) - 2) * 0.014;
     batchVehicles.push({
@@ -95,6 +115,8 @@ function createSeedState(): DatabaseState {
       driverName: `Rajesh Kumar #${i}`,
       driverPhone: `+9198220${String(10000 + i).slice(-5)}`,
       isAvailable: isAvail,
+      operationalStatus: opStatus,
+      operationalStatusNote: opNote,
       availableCity: pair.city,
       preferredDest: pair.dest,
       availableFrom: daysFromNow(i % 4),
@@ -132,6 +154,14 @@ function createSeedState(): DatabaseState {
         role: 'TRANSPORTER',
         companyId: 'comp-transporter-2',
         createdAt: hoursAgo(200),
+      },
+      {
+        id: 'user-transporter-3',
+        phone: '+919824488990',
+        name: 'Rohan Kulkarni',
+        role: 'TRANSPORTER',
+        companyId: 'comp-transporter-3',
+        createdAt: hoursAgo(210),
       },
       {
         id: 'user-admin-1',
@@ -176,6 +206,19 @@ function createSeedState(): DatabaseState {
         reviewCount: 9,
         entityMismatchNote: 'GSTIN trade name "Vardhman Heavy Transport LLP" differs slightly from bank account title.',
         createdAt: hoursAgo(200),
+      },
+      {
+        id: 'comp-transporter-3',
+        name: 'Sahyadri Express Carriers',
+        gstin: '27AAACS6640L1Z3',
+        pan: 'AAACS6640L',
+        city: 'Pune',
+        primaryOriginCity: 'Mumbai',
+        primaryDestCity: 'Pune',
+        kyc: 'APPROVED',
+        rating: 4.7,
+        reviewCount: 19,
+        createdAt: hoursAgo(210),
       },
       {
         id: 'comp-admin-1',
@@ -297,6 +340,25 @@ function createSeedState(): DatabaseState {
         consentAccepted: false,
         createdAt: hoursAgo(8),
       },
+      {
+        id: 'drv-7',
+        name: 'Santosh Pawar',
+        phone: '+919824411220',
+        dlNumberNormalized: 'MH0420170044912',
+        dlNumberMasked: 'MH04••••4912',
+        companyId: 'comp-transporter-3',
+        companyName: 'Sahyadri Express Carriers',
+        authorizedClasses: ['TRANS', 'HMV', 'TRAILER'],
+        dlValidUntil: daysFromNow(540),
+        status: 'VERIFIED',
+        rating: 4.8,
+        reviewCount: 15,
+        consentAccepted: true,
+        consentAt: hoursAgo(120),
+        checkedAt: hoursAgo(119),
+        sourceLabel: 'Sarathi Parivahan DL Registry (Sandbox)',
+        createdAt: hoursAgo(150),
+      },
     ],
     vehicles: [
       {
@@ -327,6 +389,7 @@ function createSeedState(): DatabaseState {
         driverName: 'Ramesh Yadav',
         driverPhone: '+919822011220',
         isAvailable: true,
+        operationalStatus: 'AVAILABLE',
         availableCity: 'Mumbai',
         preferredDest: 'Pune',
         availableFrom: daysFromNow(0),
@@ -365,6 +428,7 @@ function createSeedState(): DatabaseState {
         driverName: 'Harpreet Gill',
         driverPhone: '+919822033441',
         isAvailable: true,
+        operationalStatus: 'AVAILABLE',
         availableCity: 'Chennai',
         preferredDest: 'Bengaluru',
         availableFrom: daysFromNow(1),
@@ -402,6 +466,8 @@ function createSeedState(): DatabaseState {
         driverName: 'Mahesh Solanki',
         driverPhone: '+919825099881',
         isAvailable: false,
+        operationalStatus: 'MAINTENANCE',
+        operationalStatusNote: 'Pending Vahan RC entity alignment & periodic inspection',
         availableCity: 'Ahmedabad',
         preferredDest: 'Mumbai',
         availableFrom: daysFromNow(2),
@@ -439,6 +505,8 @@ function createSeedState(): DatabaseState {
         driverName: 'Karthik Rajan',
         driverPhone: '+919840077661',
         isAvailable: false,
+        operationalStatus: 'UNDER_REPAIR',
+        operationalStatusNote: 'Suspension repair & chassis re-rub pending at Chennai yard',
         availableCity: 'Chennai',
         preferredDest: 'Hyderabad',
         availableFrom: daysFromNow(3),
@@ -477,6 +545,8 @@ function createSeedState(): DatabaseState {
         driverName: 'Prakash Gowda',
         driverPhone: '+919845055442',
         isAvailable: false,
+        operationalStatus: 'IN_TRANSIT',
+        operationalStatusNote: 'Engaged on booking BK-2026-0188 (Pune → Bengaluru)',
         availableCity: 'Bengaluru',
         preferredDest: 'Pune',
         availableFrom: daysFromNow(2),
@@ -515,6 +585,8 @@ function createSeedState(): DatabaseState {
         driverName: 'Imran Qureshi',
         driverPhone: '+919823066712',
         isAvailable: false,
+        operationalStatus: 'UNLOADING',
+        operationalStatusNote: 'Unloading steel coils at Bhosari MIDC',
         availableCity: 'Pune',
         preferredDest: 'Mumbai',
         availableFrom: daysFromNow(1),
@@ -524,6 +596,273 @@ function createSeedState(): DatabaseState {
         currentLocationLabel: 'Bhosari MIDC Parking, Pune',
         gpsUpdatedAt: hoursAgo(4),
         createdAt: hoursAgo(10),
+      },
+      {
+        id: 'veh-partner-1',
+        regNo: 'MH 04 DK 9102',
+        category: '12-Wheeler Open / Dala Body (25 Ton Passing)',
+        capacityMt: 25,
+        ownerId: 'comp-transporter-3',
+        ownerName: 'Sahyadri Express Carriers',
+        ownerContactName: 'Rohan Kulkarni',
+        ownerPhone: '+919824488990',
+        kyc: 'APPROVED',
+        vahanStatus: 'MATCHED',
+        vahanOwnerName: 'Sahyadri Express Carriers',
+        vahanConsentAt: hoursAgo(140),
+        vahanCheckedAt: hoursAgo(139),
+        vahanSource: 'Parivahan Vahan 4.0 Sandbox Registry',
+        parivahanSyncStatus: 'SYNCED',
+        parivahanLastSyncedAt: hoursAgo(5),
+        morthDriverSyncStatus: 'SYNCED',
+        morthLastSyncedAt: hoursAgo(5),
+        requiredDriverClass: 'HMV',
+        chassisNo: 'MAT448209P8K91021',
+        chassisStatus: 'VERIFIED',
+        permitUntil: daysFromNow(260),
+        driverId: 'drv-7',
+        driverName: 'Santosh Pawar',
+        driverPhone: '+919824411220',
+        isAvailable: true,
+        operationalStatus: 'AVAILABLE',
+        availableCity: 'Mumbai',
+        preferredDest: 'Pune',
+        availableFrom: daysFromNow(0),
+        indicativeRatePaise: 4950000,
+        currentLat: 19.058,
+        currentLng: 72.901,
+        currentLocationLabel: 'Kalamboli Steel Yard, Mumbai (4.1 km from hub)',
+        gpsUpdatedAt: hoursAgo(1),
+        createdAt: hoursAgo(140),
+      },
+      {
+        id: 'veh-partner-2',
+        regNo: 'MH 12 RT 6420',
+        category: '32ft Multi-Axle Open',
+        capacityMt: 25,
+        ownerId: 'comp-transporter-3',
+        ownerName: 'Sahyadri Express Carriers',
+        ownerContactName: 'Rohan Kulkarni',
+        ownerPhone: '+919824488990',
+        kyc: 'APPROVED',
+        vahanStatus: 'MATCHED',
+        vahanOwnerName: 'Sahyadri Express Carriers',
+        vahanConsentAt: hoursAgo(130),
+        vahanCheckedAt: hoursAgo(129),
+        vahanSource: 'Parivahan Vahan 4.0 Sandbox Registry',
+        parivahanSyncStatus: 'SYNCED',
+        parivahanLastSyncedAt: hoursAgo(6),
+        morthDriverSyncStatus: 'SYNCED',
+        morthLastSyncedAt: hoursAgo(6),
+        requiredDriverClass: 'HMV',
+        chassisNo: 'MAT448209P8K64202',
+        chassisStatus: 'VERIFIED',
+        permitUntil: daysFromNow(210),
+        driverId: 'drv-7',
+        driverName: 'Santosh Pawar',
+        driverPhone: '+919824411220',
+        isAvailable: true,
+        operationalStatus: 'AVAILABLE',
+        availableCity: 'Pune',
+        preferredDest: 'Mumbai',
+        availableFrom: daysFromNow(0),
+        indicativeRatePaise: 4550000,
+        currentLat: 18.758,
+        currentLng: 73.854,
+        currentLocationLabel: 'Chakan MIDC Phase II, Pune',
+        gpsUpdatedAt: hoursAgo(1),
+        createdAt: hoursAgo(130),
+      },
+      {
+        id: 'veh-partner-3',
+        regNo: 'GJ 05 BX 3318',
+        category: '32ft MXL Multi-Axle Closed Container (18 Ton Passing)',
+        capacityMt: 18,
+        ownerId: 'comp-transporter-3',
+        ownerName: 'Sahyadri Express Carriers',
+        ownerContactName: 'Rohan Kulkarni',
+        ownerPhone: '+919824488990',
+        kyc: 'APPROVED',
+        vahanStatus: 'MATCHED',
+        vahanOwnerName: 'Sahyadri Express Carriers',
+        vahanConsentAt: hoursAgo(110),
+        vahanCheckedAt: hoursAgo(109),
+        vahanSource: 'Parivahan Vahan 4.0 Sandbox Registry',
+        parivahanSyncStatus: 'SYNCED',
+        parivahanLastSyncedAt: hoursAgo(4),
+        morthDriverSyncStatus: 'SYNCED',
+        morthLastSyncedAt: hoursAgo(4),
+        requiredDriverClass: 'HMV',
+        chassisNo: 'MEC2141CGP033181',
+        chassisStatus: 'VERIFIED',
+        permitUntil: daysFromNow(190),
+        driverId: 'drv-7',
+        driverName: 'Santosh Pawar',
+        driverPhone: '+919824411220',
+        isAvailable: true,
+        operationalStatus: 'AVAILABLE',
+        availableCity: 'Surat',
+        preferredDest: 'Hyderabad',
+        availableFrom: daysFromNow(0),
+        indicativeRatePaise: 7850000,
+        currentLat: 21.158,
+        currentLng: 72.812,
+        currentLocationLabel: 'Hazira Freight Park, Surat',
+        gpsUpdatedAt: hoursAgo(2),
+        createdAt: hoursAgo(110),
+      },
+      {
+        id: 'veh-partner-4',
+        regNo: 'GJ 01 AZ 7741',
+        category: '32ft Closed Container',
+        capacityMt: 18,
+        ownerId: 'comp-transporter-3',
+        ownerName: 'Sahyadri Express Carriers',
+        ownerContactName: 'Rohan Kulkarni',
+        ownerPhone: '+919824488990',
+        kyc: 'APPROVED',
+        vahanStatus: 'MATCHED',
+        vahanOwnerName: 'Sahyadri Express Carriers',
+        vahanConsentAt: hoursAgo(100),
+        vahanCheckedAt: hoursAgo(99),
+        vahanSource: 'Parivahan Vahan 4.0 Sandbox Registry',
+        parivahanSyncStatus: 'SYNCED',
+        parivahanLastSyncedAt: hoursAgo(3),
+        morthDriverSyncStatus: 'SYNCED',
+        morthLastSyncedAt: hoursAgo(3),
+        requiredDriverClass: 'HMV',
+        chassisNo: 'MEC2141CGP077411',
+        chassisStatus: 'VERIFIED',
+        permitUntil: daysFromNow(240),
+        driverId: 'drv-7',
+        driverName: 'Santosh Pawar',
+        driverPhone: '+919824411220',
+        isAvailable: true,
+        operationalStatus: 'AVAILABLE',
+        availableCity: 'Ahmedabad',
+        preferredDest: 'Delhi',
+        availableFrom: daysFromNow(0),
+        indicativeRatePaise: 11850000,
+        currentLat: 23.011,
+        currentLng: 72.548,
+        currentLocationLabel: 'Sanand GIDC Gate 3, Ahmedabad',
+        gpsUpdatedAt: hoursAgo(1),
+        createdAt: hoursAgo(100),
+      },
+      {
+        id: 'veh-partner-5',
+        regNo: 'TN 02 KL 5590',
+        category: '22ft Closed Container (16 Ton Passing)',
+        capacityMt: 16,
+        ownerId: 'comp-transporter-3',
+        ownerName: 'Sahyadri Express Carriers',
+        ownerContactName: 'Rohan Kulkarni',
+        ownerPhone: '+919824488990',
+        kyc: 'APPROVED',
+        vahanStatus: 'MATCHED',
+        vahanOwnerName: 'Sahyadri Express Carriers',
+        vahanConsentAt: hoursAgo(95),
+        vahanCheckedAt: hoursAgo(94),
+        vahanSource: 'Parivahan Vahan 4.0 Sandbox Registry',
+        parivahanSyncStatus: 'SYNCED',
+        parivahanLastSyncedAt: hoursAgo(5),
+        morthDriverSyncStatus: 'SYNCED',
+        morthLastSyncedAt: hoursAgo(5),
+        requiredDriverClass: 'TRANS',
+        chassisNo: 'MEC2141CGP055901',
+        chassisStatus: 'VERIFIED',
+        permitUntil: daysFromNow(220),
+        driverId: 'drv-7',
+        driverName: 'Santosh Pawar',
+        driverPhone: '+919824411220',
+        isAvailable: true,
+        operationalStatus: 'AVAILABLE',
+        availableCity: 'Chennai',
+        preferredDest: 'Bengaluru',
+        availableFrom: daysFromNow(0),
+        indicativeRatePaise: 5250000,
+        currentLat: 13.067,
+        currentLng: 80.232,
+        currentLocationLabel: 'Sriperumbudur Freight Yard, Chennai',
+        gpsUpdatedAt: hoursAgo(1),
+        createdAt: hoursAgo(95),
+      },
+      {
+        id: 'veh-partner-6',
+        regNo: 'KA 05 MN 8123',
+        category: '14-Wheeler Open / Dala Body (30 Ton Passing)',
+        capacityMt: 30,
+        ownerId: 'comp-transporter-3',
+        ownerName: 'Sahyadri Express Carriers',
+        ownerContactName: 'Rohan Kulkarni',
+        ownerPhone: '+919824488990',
+        kyc: 'APPROVED',
+        vahanStatus: 'MATCHED',
+        vahanOwnerName: 'Sahyadri Express Carriers',
+        vahanConsentAt: hoursAgo(90),
+        vahanCheckedAt: hoursAgo(89),
+        vahanSource: 'Parivahan Vahan 4.0 Sandbox Registry',
+        parivahanSyncStatus: 'SYNCED',
+        parivahanLastSyncedAt: hoursAgo(4),
+        morthDriverSyncStatus: 'SYNCED',
+        morthLastSyncedAt: hoursAgo(4),
+        requiredDriverClass: 'HMV',
+        chassisNo: 'MAT448209P8K81236',
+        chassisStatus: 'VERIFIED',
+        permitUntil: daysFromNow(230),
+        driverId: 'drv-7',
+        driverName: 'Santosh Pawar',
+        driverPhone: '+919824411220',
+        isAvailable: true,
+        operationalStatus: 'AVAILABLE',
+        availableCity: 'Bengaluru',
+        preferredDest: 'Hyderabad',
+        availableFrom: daysFromNow(0),
+        indicativeRatePaise: 6750000,
+        currentLat: 12.996,
+        currentLng: 77.562,
+        currentLocationLabel: 'Peenya Logistics Hub, Bengaluru',
+        gpsUpdatedAt: hoursAgo(2),
+        createdAt: hoursAgo(90),
+      },
+      {
+        id: 'veh-partner-7',
+        regNo: 'MH 04 DK 9199',
+        category: '10-Wheeler Open / Dala Body (19 Ton Passing)',
+        capacityMt: 19,
+        ownerId: 'comp-transporter-3',
+        ownerName: 'Sahyadri Express Carriers',
+        ownerContactName: 'Rohan Kulkarni',
+        ownerPhone: '+919824488990',
+        kyc: 'APPROVED',
+        vahanStatus: 'MATCHED',
+        vahanOwnerName: 'Sahyadri Express Carriers',
+        vahanConsentAt: hoursAgo(88),
+        vahanCheckedAt: hoursAgo(87),
+        vahanSource: 'Parivahan Vahan 4.0 Sandbox Registry',
+        parivahanSyncStatus: 'SYNCED',
+        parivahanLastSyncedAt: hoursAgo(6),
+        morthDriverSyncStatus: 'SYNCED',
+        morthLastSyncedAt: hoursAgo(6),
+        requiredDriverClass: 'HMV',
+        chassisNo: 'MAT448209P8K91997',
+        chassisStatus: 'VERIFIED',
+        permitUntil: daysFromNow(200),
+        driverId: 'drv-7',
+        driverName: 'Santosh Pawar',
+        driverPhone: '+919824411220',
+        isAvailable: false,
+        operationalStatus: 'UNDER_REPAIR',
+        operationalStatusNote: 'Clutch plate overhaul underway at Kalamboli workshop',
+        availableCity: 'Mumbai',
+        preferredDest: 'Pune',
+        availableFrom: daysFromNow(2),
+        indicativeRatePaise: 4600000,
+        currentLat: 19.048,
+        currentLng: 72.921,
+        currentLocationLabel: 'Kalamboli Workshop Bay 4, Mumbai',
+        gpsUpdatedAt: hoursAgo(3),
+        createdAt: hoursAgo(88),
       },
       ...batchVehicles,
     ],
@@ -862,6 +1201,10 @@ function createSeedState(): DatabaseState {
         advancePercent: 15,
         proposedVehicleId: 'veh-1',
         proposedVehicleRegNo: 'MH 12 PQ 2101',
+        detentionRatePerDayPaise: 250000,
+        freeLoadingHours: 24,
+        validityHours: 6,
+        expiresAt: hoursAgo(2),
         termsChecklist: ['Tarpaulin & Lashing Included', 'Toll & Weighbridge Inclusive'],
         status: 'COUNTERED',
         note: 'Includes heavy-duty tarpaulin and 4 cradle blocks at Taloja.',
@@ -877,6 +1220,10 @@ function createSeedState(): DatabaseState {
         proposedByRole: 'CONSIGNOR',
         amountPaise: 4850000,
         advancePercent: 15,
+        detentionRatePerDayPaise: 200000,
+        freeLoadingHours: 24,
+        validityHours: 6,
+        expiresAt: hoursFromNow(1),
         status: 'COUNTERED',
         parentBidId: 'bid-1',
         note: 'Can close immediately at ₹48,500 for morning 8 AM placement.',
@@ -894,6 +1241,11 @@ function createSeedState(): DatabaseState {
         advancePercent: 15,
         proposedVehicleId: 'veh-1',
         proposedVehicleRegNo: 'MH 12 PQ 2101',
+        holdVehicle: true,
+        detentionRatePerDayPaise: 250000,
+        freeLoadingHours: 24,
+        validityHours: 12,
+        expiresAt: hoursFromNow(10),
         termsChecklist: ['Tarpaulin & Lashing Included', 'Toll & Weighbridge Inclusive', '24-Hr Free Detention at Gate'],
         status: 'PENDING',
         parentBidId: 'bid-2',
@@ -912,6 +1264,10 @@ function createSeedState(): DatabaseState {
         advancePercent: 15,
         proposedVehicleId: 'veh-2',
         proposedVehicleRegNo: 'MH 43 BP 7721',
+        detentionRatePerDayPaise: 300000,
+        freeLoadingHours: 24,
+        validityHours: 12,
+        expiresAt: hoursFromNow(8),
         termsChecklist: ['Watertight Seal / Lock', 'GPS Live Tracking Mandatory'],
         status: 'PENDING',
         note: 'Container unit available at Sanand GIDC tomorrow morning.',
@@ -927,7 +1283,11 @@ function createSeedState(): DatabaseState {
         proposedByRole: 'TRANSPORTER',
         amountPaise: 12900000,
         advancePercent: 20,
-        termsChecklist: ['Express Transit SLA Guarantee'],
+        detentionRatePerDayPaise: 350000,
+        freeLoadingHours: 24,
+        validityHours: 12,
+        expiresAt: hoursFromNow(9),
+        termsChecklist: ['48-Hr Express Transit SLA'],
         status: 'PENDING',
         note: 'Express 48-hr transit guarantee via NH-48.',
         createdAt: hoursAgo(3),
@@ -950,6 +1310,9 @@ function createSeedState(): DatabaseState {
         advancePaid: false,
         balanceReleased: false,
         ownerAccepted: false,
+        detentionRatePerDayPaise: 250000,
+        freeLoadingHours: 24,
+        termsChecklist: ['24-Hr Free Detention at Gate', 'GPS Live Tracking Mandatory'],
         createdAt: hoursAgo(12),
       },
       {
@@ -972,6 +1335,9 @@ function createSeedState(): DatabaseState {
         ownerAcceptedAt: hoursAgo(29),
         ownerAcceptedBy: 'user-transporter-1',
         ownerConditionsNote: 'Accepted freight rate, weighbridge terms, and NH-48 SLA.',
+        detentionRatePerDayPaise: 250000,
+        freeLoadingHours: 24,
+        termsChecklist: ['Toll & Weighbridge Inclusive', 'GPS Live Tracking Mandatory'],
         createdAt: hoursAgo(30),
       },
       {
@@ -994,6 +1360,9 @@ function createSeedState(): DatabaseState {
         ownerAcceptedAt: hoursAgo(79),
         ownerAcceptedBy: 'user-transporter-1',
         ownerConditionsNote: 'Accepted freight rate and tarpaulin protection terms.',
+        detentionRatePerDayPaise: 250000,
+        freeLoadingHours: 24,
+        termsChecklist: ['Tarpaulin & Lashing Included', '24-Hr Free Detention at Gate'],
         createdAt: hoursAgo(80),
       },
       {
@@ -1016,6 +1385,9 @@ function createSeedState(): DatabaseState {
         ownerAcceptedAt: hoursAgo(139),
         ownerAcceptedBy: 'user-transporter-1',
         ownerConditionsNote: 'Accepted freight rate and Mumbai-Ahmedabad delivery terms.',
+        detentionRatePerDayPaise: 250000,
+        freeLoadingHours: 24,
+        termsChecklist: ['Tarpaulin & Lashing Included', 'Toll & Weighbridge Inclusive'],
         createdAt: hoursAgo(140),
       },
     ],
@@ -1529,6 +1901,8 @@ function createSeedState(): DatabaseState {
       { id: 'si-13', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Indore', destCity: 'Ahmedabad', vehicleType: '32ft Closed Container', minCapacityMt: 18, createdAt: hoursAgo(6) },
       { id: 'si-14', consignorId: 'comp-consignor-1', consignorName: 'Bharat Steel Works Pvt. Ltd.', originCity: 'Durgapur', destCity: 'Kolkata', vehicleType: '32ft Multi-Axle Open', minCapacityMt: 25, createdAt: hoursAgo(9) },
     ],
+    partnerTruckBids: [],
+    partnerTruckBidMessages: [],
   };
 }
 
@@ -1600,19 +1974,52 @@ class Store {
             return rp;
           });
         }
+        if (Array.isArray(parsed.users)) {
+          const existingUserIds = new Set(parsed.users.map((u) => u.id));
+          for (const seedUser of seed.users) {
+            if (!existingUserIds.has(seedUser.id)) {
+              parsed.users.push(seedUser);
+              changed = true;
+            }
+          }
+        }
+        if (Array.isArray(parsed.companies)) {
+          const existingCompIds = new Set(parsed.companies.map((c) => c.id));
+          for (const seedComp of seed.companies) {
+            if (!existingCompIds.has(seedComp.id)) {
+              parsed.companies.push(seedComp);
+              changed = true;
+            }
+          }
+        }
+        if (Array.isArray(parsed.drivers)) {
+          const existingDrvIds = new Set(parsed.drivers.map((d) => d.id));
+          for (const seedDrv of seed.drivers) {
+            if (!existingDrvIds.has(seedDrv.id)) {
+              parsed.drivers.push(seedDrv);
+              changed = true;
+            }
+          }
+        }
         if (Array.isArray(parsed.vehicles)) {
           const seedVehMap = new Map(seed.vehicles.map((v) => [v.id, v]));
           parsed.vehicles = parsed.vehicles.map((v, idx) => {
             const sv = seedVehMap.get(v.id);
             const hasAvailability = typeof v.isAvailable === 'boolean';
+            const hasOpStatus = Boolean(v.operationalStatus);
             const hasReqClass = Boolean(v.requiredDriverClass);
             const hasGps = typeof v.currentLat === 'number' && typeof v.currentLng === 'number';
             const hasOwnerPhone = Boolean(v.ownerPhone);
-            if (!hasAvailability || !hasReqClass || !hasGps || !hasOwnerPhone) {
+            if (!hasAvailability || !hasOpStatus || !hasReqClass || !hasGps || !hasOwnerPhone) {
               changed = true;
               const pair = CORRIDOR_PAIRS[idx % CORRIDOR_PAIRS.length];
               const latOffset = ((idx % 5) - 2) * 0.014;
               const lngOffset = (((idx * 3) % 5) - 2) * 0.014;
+              const resolvedIsAvail = v.isAvailable ?? sv?.isAvailable ?? (v.kyc === 'APPROVED' && idx < 12);
+              const resolvedOpStatus =
+                v.operationalStatus ??
+                sv?.operationalStatus ??
+                (v.engagedBookingId ? 'IN_TRANSIT' : resolvedIsAvail ? 'AVAILABLE' : 'MAINTENANCE');
               return {
                 ...v,
                 ownerContactName: v.ownerContactName ?? sv?.ownerContactName ?? 'Vikram Singh Rathore',
@@ -1626,7 +2033,9 @@ class Store {
                 morthDriverSyncStatus: v.morthDriverSyncStatus ?? sv?.morthDriverSyncStatus ?? 'SYNCED',
                 morthLastSyncedAt: v.morthLastSyncedAt ?? sv?.morthLastSyncedAt,
                 driverId: v.driverId ?? sv?.driverId,
-                isAvailable: v.isAvailable ?? sv?.isAvailable ?? (v.kyc === 'APPROVED' && idx < 12),
+                isAvailable: resolvedIsAvail,
+                operationalStatus: resolvedOpStatus,
+                operationalStatusNote: v.operationalStatusNote ?? sv?.operationalStatusNote,
                 availableCity: v.availableCity ?? sv?.availableCity ?? pair.city,
                 preferredDest: v.preferredDest ?? sv?.preferredDest ?? pair.dest,
                 availableFrom: v.availableFrom ?? sv?.availableFrom ?? daysFromNow(idx % 4),
@@ -1639,10 +2048,15 @@ class Store {
             }
             return v;
           });
-          const veh6Seed = seed.vehicles.find((v) => v.id === 'veh-6');
-          if (veh6Seed && !parsed.vehicles.some((v) => v.id === 'veh-6')) {
-            parsed.vehicles.splice(Math.min(5, parsed.vehicles.length), 0, veh6Seed);
-            changed = true;
+          const existingVehIds = new Set(parsed.vehicles.map((v) => v.id));
+          for (const seedVeh of seed.vehicles) {
+            if (
+              (seedVeh.id === 'veh-6' || seedVeh.id.startsWith('veh-partner-')) &&
+              !existingVehIds.has(seedVeh.id)
+            ) {
+              parsed.vehicles.push(seedVeh);
+              changed = true;
+            }
           }
         }
         if (Array.isArray(parsed.documents)) {
@@ -1696,7 +2110,9 @@ class Store {
           parsed.bookings = parsed.bookings.map((bk) => {
             const hasOwnerAccepted = typeof bk.ownerAccepted === 'boolean';
             const hasTransporterComp = Boolean(bk.transporterCompanyId);
-            if (!hasOwnerAccepted || !hasTransporterComp) {
+            const hasDetention = typeof bk.detentionRatePerDayPaise === 'number';
+            const hasFreeHours = typeof bk.freeLoadingHours === 'number';
+            if (!hasOwnerAccepted || !hasTransporterComp || !hasDetention || !hasFreeHours) {
               changed = true;
               const veh = bk.vehicleId ? vehMap.get(bk.vehicleId) : undefined;
               return {
@@ -1705,6 +2121,8 @@ class Store {
                 ownerAccepted: hasOwnerAccepted ? bk.ownerAccepted : Boolean(bk.advancePaid),
                 ownerAcceptedAt:
                   bk.ownerAcceptedAt ?? (bk.advancePaid ? bk.createdAt : undefined),
+                detentionRatePerDayPaise: bk.detentionRatePerDayPaise ?? 250000,
+                freeLoadingHours: bk.freeLoadingHours ?? 24,
               };
             }
             return bk;
@@ -1719,15 +2137,34 @@ class Store {
           parsed.searchIntents = seed.searchIntents;
           changed = true;
         }
+        if (!Array.isArray(parsed.partnerTruckBids)) {
+          parsed.partnerTruckBids = [];
+          changed = true;
+        }
+        if (!Array.isArray(parsed.partnerTruckBidMessages)) {
+          parsed.partnerTruckBidMessages = [];
+          changed = true;
+        }
         if (Array.isArray(parsed.bids)) {
           const usrCompMap = new Map(
             (parsed.users ?? seed.users).map((u) => [u.id, u.companyId])
           );
           parsed.bids = parsed.bids.map((b) => {
             const compId = b.transporterCompanyId ?? usrCompMap.get(b.transporterId);
-            if (compId && compId !== b.transporterCompanyId) {
+            const needsExpiry = b.status === 'PENDING' && !b.expiresAt;
+            const needsClauses =
+              typeof b.detentionRatePerDayPaise !== 'number' ||
+              typeof b.freeLoadingHours !== 'number';
+            if ((compId && compId !== b.transporterCompanyId) || needsExpiry || needsClauses) {
               changed = true;
-              return { ...b, transporterCompanyId: compId };
+              return {
+                ...b,
+                transporterCompanyId: compId,
+                validityHours: b.validityHours ?? 12,
+                expiresAt: b.expiresAt ?? hoursFromNow(10),
+                detentionRatePerDayPaise: b.detentionRatePerDayPaise ?? 250000,
+                freeLoadingHours: b.freeLoadingHours ?? 24,
+              };
             }
             return b;
           });

@@ -1,5 +1,5 @@
-import React, { useEffect, useId, useState } from 'react';
-import { ArrowLeftRight, ArrowRight, Building2, Route, ShieldCheck, Truck, UserPlus } from 'lucide-react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { ArrowLeftRight, ArrowRight, Building2, ChevronLeft, Route, ShieldCheck, Truck, UserPlus } from 'lucide-react';
 import { CitySelect } from './CitySelect';
 import { useToast } from './ToastContext';
 import { defaultHomeForRole, useAuth } from '../context/AuthContext';
@@ -46,6 +46,10 @@ export function OtpAuthCard({
   const { pushToast } = useToast();
   const { t } = useI18n();
   const uid = useId();
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const otpSectionRef = useRef<HTMLFormElement | null>(null);
+  const otpInputsRef = useRef<HTMLDivElement | null>(null);
+  const verifyBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const [mode, setMode] = useState<AuthMode>(initialRole === 'ADMIN' ? 'login' : initialMode);
   const [step, setStep] = useState<'PHONE' | 'OTP'>('PHONE');
@@ -90,6 +94,51 @@ export function OtpAuthCard({
   useEffect(() => {
     setRole(initialRole);
   }, [initialRole]);
+
+  const ensureOtpAboveKeyboard = useCallback(() => {
+    const vv = window.visualViewport;
+    const viewportHeight = vv ? vv.height : window.innerHeight;
+    const inputsEl = otpInputsRef.current;
+    const cardEl = cardRef.current;
+
+    if (inputsEl) {
+      const rect = inputsEl.getBoundingClientRect();
+      // Keep the 6-digit OTP input boxes comfortably above the soft keyboard and below the sticky header (64px)
+      if (rect.bottom > viewportHeight - 16) {
+        const delta = rect.bottom - (viewportHeight - 24);
+        window.scrollBy({ top: delta, behavior: 'smooth' });
+        return;
+      }
+      if (rect.top < 72) {
+        cardEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+    }
+    cardEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
+
+  useEffect(() => {
+    if (step !== 'OTP') return;
+    const focusAndPosition = () => {
+      cardRef.current?.scrollIntoView({ behavior: 'auto', block: 'start' });
+      const firstBox = document.getElementById(`${uid}-otp-0`) as HTMLInputElement | null;
+      firstBox?.focus({ preventScroll: true });
+      ensureOtpAboveKeyboard();
+    };
+
+    const raf = requestAnimationFrame(focusAndPosition);
+    const t1 = window.setTimeout(ensureOtpAboveKeyboard, 140);
+    const t2 = window.setTimeout(ensureOtpAboveKeyboard, 360);
+
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', ensureOtpAboveKeyboard);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      vv?.removeEventListener('resize', ensureOtpAboveKeyboard);
+    };
+  }, [step, uid, ensureOtpAboveKeyboard]);
 
   useEffect(() => {
     if (countdown <= 0 && otpExpiresIn <= 0) return;
@@ -353,57 +402,85 @@ export function OtpAuthCard({
   };
 
   return (
-    <div className="bg-white border border-[#e0e3e6] rounded-xl p-5 sm:p-8 text-[#191c1e]">
+    <div
+      ref={cardRef}
+      id="otp-auth-card"
+      className="scroll-mt-20 bg-white border border-[#e0e3e6] rounded-xl p-4 sm:p-8 text-[#191c1e]"
+    >
       {contextBanner && (
         <div className="mb-4 p-3 rounded-lg bg-[#d5e3ff]/45 border border-[#afc7f3] text-xs font-medium text-[#001633]">
           {contextBanner}
         </div>
       )}
 
-      <div>
-        <h2 className="font-display text-2xl font-bold text-[#001633]">
-          {titleOverride ||
-            (mode === 'register'
-              ? t('login.registerTitle', 'Register on Golden Wheels')
-              : t('login.title'))}
-        </h2>
-        <p className="mt-1 text-sm text-[#44474e]">
-          {subtitleOverride ||
-            (mode === 'register'
-              ? t(
-                  'login.registerSubtitle',
-                  'Create your Consignor (Factory) or Transporter (Truck Owner / Fleet) account via mobile OTP.'
-                )
-              : 'Select your role and enter your registered mobile number to sign in via OTP.')}
-        </p>
-      </div>
+      {step === 'PHONE' ? (
+        <>
+          <div>
+            <h2 className="font-display text-xl sm:text-2xl font-bold text-[#001633] leading-tight">
+              {titleOverride ||
+                (mode === 'register'
+                  ? t('login.registerTitle', 'Register on Golden Wheels Roadlines')
+                  : t('login.title'))}
+            </h2>
+            <p className="mt-1 text-xs sm:text-sm text-[#44474e]">
+              {subtitleOverride ||
+                (mode === 'register'
+                  ? t(
+                      'login.registerSubtitle',
+                      'Create your Consignor (Factory) or Transporter (Truck Owner / Fleet) account via mobile OTP.'
+                    )
+                  : 'Select your role and enter your registered mobile number to sign in via OTP.')}
+            </p>
+          </div>
 
-      {/* Sign In / Register Switch */}
-      <div className="mt-5 grid grid-cols-2 p-1 rounded-lg bg-[#f2f4f7] border border-[#e0e3e6]">
-        <button
-          type="button"
-          onClick={() => switchMode('login')}
-          className={`h-9 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
-            mode === 'login'
-              ? 'bg-white text-[#001633] shadow-sm'
-              : 'text-[#44474e] hover:text-[#001633]'
-          }`}
-        >
-          Sign In (Mobile OTP)
-        </button>
-        <button
-          type="button"
-          onClick={() => switchMode('register')}
-          className={`h-9 rounded-md text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-            mode === 'register'
-              ? 'bg-white text-[#001633] shadow-sm'
-              : 'text-[#44474e] hover:text-[#001633]'
-          }`}
-        >
-          <UserPlus className="w-3.5 h-3.5" />
-          <span>Register (New User)</span>
-        </button>
-      </div>
+          {/* Sign In / Register Switch */}
+          <div className="mt-4 sm:mt-5 grid grid-cols-2 p-1 rounded-lg bg-[#f2f4f7] border border-[#e0e3e6]">
+            <button
+              type="button"
+              onClick={() => switchMode('login')}
+              className={`h-9 px-2 rounded-md text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer truncate ${
+                mode === 'login'
+                  ? 'bg-white text-[#001633] shadow-sm'
+                  : 'text-[#44474e] hover:text-[#001633]'
+              }`}
+            >
+              Sign In (Mobile OTP)
+            </button>
+            <button
+              type="button"
+              onClick={() => switchMode('register')}
+              className={`h-9 px-2 rounded-md text-[11px] sm:text-xs font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer truncate ${
+                mode === 'register'
+                  ? 'bg-white text-[#001633] shadow-sm'
+                  : 'text-[#44474e] hover:text-[#001633]'
+              }`}
+            >
+              <UserPlus className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Register (New User)</span>
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="flex items-start justify-between gap-3 pb-3 border-b border-[#e0e3e6]">
+          <div className="min-w-0">
+            <h2 className="font-display text-lg sm:text-xl font-bold text-[#001633] leading-tight">
+              {mode === 'register' ? 'Verify OTP & Complete Registration' : 'Enter 6-Digit OTP'}
+            </h2>
+            <p className="mt-0.5 text-xs text-[#44474e] tabular-nums">
+              Sent to <strong className="text-[#001633]">+91 {phone}</strong> ·{' '}
+              <span className="font-semibold text-[#3e608b]">{role}</span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStep('PHONE')}
+            className="h-8 px-2.5 rounded-lg border border-[#c4c6cf] bg-white hover:bg-[#f2f4f7] text-xs font-semibold text-[#001633] inline-flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+            <span>Edit Number</span>
+          </button>
+        </div>
+      )}
 
       {step === 'PHONE' ? (
         <form onSubmit={handleRequestOtp} className="mt-5 space-y-5">
@@ -593,50 +670,75 @@ export function OtpAuthCard({
           </div>
         </form>
       ) : (
-        <form onSubmit={handleVerifyOtp} className="mt-5 space-y-5">
-          <div className="text-sm text-[#44474e]">
-            <div>
-              Enter the 6-digit OTP sent to <strong className="text-[#001633]">+91 {phone}</strong>{' '}
-              <span className="text-xs font-semibold text-[#3e608b]">({role})</span>.
-            </div>
-            {sandboxHint && (
-              <span className="block mt-2 p-2.5 rounded bg-[#f2f4f7] border border-[#c4c6cf] text-xs text-[#001633]">
+        <form
+          ref={otpSectionRef}
+          onSubmit={handleVerifyOtp}
+          className="mt-3.5 sm:mt-4 space-y-3.5 sm:space-y-4"
+        >
+          {sandboxHint && (
+            <div className="px-3 py-2 rounded-lg bg-[#f2f4f7] border border-[#c4c6cf] text-xs text-[#001633] flex items-center justify-between gap-2">
+              <span>
                 Sandbox OTP Code:{' '}
-                <strong className="font-mono tracking-widest">{sandboxHint}</strong>
-                <button
-                  type="button"
-                  onClick={() => setOtpDigits(sandboxHint.split(''))}
-                  className="ml-3 text-[#3e608b] font-semibold hover:underline cursor-pointer"
-                >
-                  Auto-fill
-                </button>
+                <strong className="font-mono text-sm tracking-widest text-[#001633]">
+                  {sandboxHint}
+                </strong>
               </span>
-            )}
-          </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setOtpDigits(sandboxHint.split(''));
+                  requestAnimationFrame(() => verifyBtnRef.current?.focus());
+                }}
+                className="px-2.5 py-1 rounded border border-[#3e608b] bg-white hover:bg-[#e8f0fe] text-[#001633] font-semibold cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Auto-fill
+              </button>
+            </div>
+          )}
 
-          <div className="space-y-2">
-            <div className="grid grid-cols-6 gap-2 max-w-[320px]">
+          <div ref={otpInputsRef} className="space-y-2 scroll-mt-24">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor={`${uid}-otp-0`}
+                className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]"
+              >
+                Enter 6-Digit OTP *
+              </label>
+              <span
+                className={`text-[11px] font-medium tabular-nums ${
+                  otpExpiresIn > 0 ? 'text-[#218653]' : 'text-[#ba1a1a]'
+                }`}
+              >
+                {otpExpiresIn > 0
+                  ? `Valid for ${Math.floor(otpExpiresIn / 60)}:${String(otpExpiresIn % 60).padStart(2, '0')}`
+                  : 'OTP expired — resend'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-6 gap-2 sm:gap-2.5 w-full max-w-[360px]">
               {otpDigits.map((digit, i) => (
                 <input
                   key={i}
                   id={`${uid}-otp-${i}`}
                   type="text"
                   inputMode="numeric"
+                  pattern="[0-9]*"
                   autoComplete={i === 0 ? 'one-time-code' : 'off'}
-                  maxLength={1}
+                  maxLength={i === 0 ? 6 : 1}
                   value={digit}
+                  onFocus={() => window.setTimeout(ensureOtpAboveKeyboard, 120)}
                   onChange={(e) => handleDigitChange(i, e.target.value)}
                   onKeyDown={(e) => handleOtpKeyDown(i, e)}
                   onPaste={handleOtpPaste}
                   aria-label={`OTP digit ${i + 1}`}
-                  className="w-full h-11 sm:h-12 text-center font-mono text-lg font-bold border border-[#c4c6cf] rounded bg-white focus:outline-none focus:ring-2 focus:ring-[#3e608b]"
+                  placeholder="·"
+                  className={`w-full h-12 text-center font-mono text-lg font-bold border rounded-lg transition-colors focus:outline-none focus:ring-2 focus:ring-[#3e608b] focus:border-[#001633] ${
+                    digit
+                      ? 'border-[#001633] bg-[#f7f9fc] text-[#001633]'
+                      : 'border-[#9fa3ab] bg-white text-[#001633]'
+                  }`}
                 />
               ))}
-            </div>
-            <div className="text-[11px] text-[#74777f] tabular-nums">
-              {otpExpiresIn > 0
-                ? `Code valid for ${Math.floor(otpExpiresIn / 60)}:${String(otpExpiresIn % 60).padStart(2, '0')}`
-                : 'OTP expired — please request a new code'}
             </div>
           </div>
 
@@ -795,6 +897,7 @@ export function OtpAuthCard({
           </div>
 
           <button
+            ref={verifyBtnRef}
             type="submit"
             disabled={submitting}
             className="w-full h-11 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"

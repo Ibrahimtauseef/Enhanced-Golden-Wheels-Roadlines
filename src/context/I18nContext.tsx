@@ -78,9 +78,9 @@ const TRANSLATIONS = {
     'landing.ctaFindTrucks': 'Find Available Trucks (10 km GPS)',
     'landing.ctaAdmin': 'Admin Governance Desk',
 
-    'login.title': 'Sign in to Golden Wheels',
+    'login.title': 'Sign in to Golden Wheels Roadlines',
     'login.subtitle': 'Verify your Indian mobile number with a one-time passcode.',
-    'login.registerTitle': 'Register on Golden Wheels',
+    'login.registerTitle': 'Register on Golden Wheels Roadlines',
     'login.registerSubtitle': 'Create your Consignor (Factory) or Transporter (Truck Owner / Fleet) account via mobile OTP.',
 
     'consignor.title': 'Factory Consignor Command Center',
@@ -214,9 +214,9 @@ const TRANSLATIONS = {
     'landing.ctaFindTrucks': 'ट्रक खोजें (10 किमी GPS)',
     'landing.ctaAdmin': 'एडमिन गवर्नेंस डेस्क',
 
-    'login.title': 'गोल्डन व्हील्स में साइन इन करें',
+    'login.title': 'गोल्डन व्हील्स रोडलाइंस में साइन इन करें',
     'login.subtitle': 'फ़ोन OTP सत्यापन या त्वरित डेमो भूमिका चयन।',
-    'login.registerTitle': 'गोल्डन व्हील्स पर पंजीकरण करें',
+    'login.registerTitle': 'गोल्डन व्हील्स रोडलाइंस पर पंजीकरण करें',
     'login.registerSubtitle': 'मोबाइल OTP से कंसाइनर (फैक्ट्री) या ट्रांसपोर्टर (ट्रक मालिक / फ्लीट) खाता बनाएं।',
 
     'consignor.title': 'फैक्ट्री कंसाइनर कमांड सेंटर',

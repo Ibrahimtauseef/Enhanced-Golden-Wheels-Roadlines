@@ -41,17 +41,32 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers,
   });
+  const contentType = res.headers.get('content-type') || '';
+  const text = await res.text();
+  let parsed: unknown = undefined;
+  if (text && (contentType.includes('application/json') || text.trim().startsWith('{') || text.trim().startsWith('['))) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = undefined;
+    }
+  }
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
-    try {
-      const body = (await res.json()) as { message?: string };
-      if (body.message) msg = body.message;
-    } catch {
-      // ignore json parse failure
+    if (parsed && typeof parsed === 'object' && 'message' in parsed && typeof (parsed as { message?: unknown }).message === 'string') {
+      msg = (parsed as { message: string }).message;
+    } else if (text && !text.trim().startsWith('<')) {
+      msg = text.slice(0, 180);
     }
     throw new Error(msg);
   }
-  return res.json() as Promise<T>;
+  if (parsed !== undefined) {
+    return parsed as T;
+  }
+  if (!text) {
+    return {} as T;
+  }
+  throw new Error('Server returned an unexpected non-JSON response. Please refresh and try again.');
 }
 
 export async function downloadFile(path: string, filename: string): Promise<void> {

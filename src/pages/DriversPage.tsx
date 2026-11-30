@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   IdCard,
   Lock,
   MessageSquareText,
   Plus,
+  ScanLine,
   Search,
   ShieldCheck,
   Star,
@@ -13,8 +14,10 @@ import { DashboardShell } from '../components/AppShell';
 import { BottomSheetModal } from '../components/BottomSheetModal';
 import { ConsentVerificationModal } from '../components/ConsentVerificationModal';
 import { DocumentExpiryAlertsBanner } from '../components/DocumentExpiryAlertsBanner';
+import { DocumentScanOverlay, type ScannedDocumentResult } from '../components/DocumentScanOverlay';
 import { PaginationBar } from '../components/PaginationBar';
 import { RatingStars } from '../components/RatingStars';
+import { RegisterDriverModal } from '../components/RegisterDriverModal';
 import { KpiStripSkeleton, TableSkeleton } from '../components/Skeleton';
 import { StatCard } from '../components/StatCard';
 import { StatusBadge } from '../components/StatusBadge';
@@ -26,10 +29,7 @@ import {
   formatDateTimeIN,
   type Driver,
   type Review,
-  type VehicleClassCode,
 } from '../types';
-
-const ALL_CLASSES: VehicleClassCode[] = ['LMV', 'MGV', 'HMV', 'TRANS', 'TRAILER'];
 
 interface DriverReviewsPayload {
   driver: Driver;
@@ -58,13 +58,6 @@ export function DriversPage() {
 
   // Add Driver Modal
   const [addOpen, setAddOpen] = useState(false);
-  const [name, setName] = useState('');
-  const [phone, setPhone] = useState('');
-  const [dlNumber, setDlNumber] = useState('');
-  const [dlValidUntil, setDlValidUntil] = useState('2028-06-30');
-  const [selectedClasses, setSelectedClasses] = useState<VehicleClassCode[]>(['TRANS', 'HMV']);
-  const [addConsent, setAddConsent] = useState(false);
-  const [saving, setSaving] = useState(false);
 
   // Verify DL Modal (3-step Consent Flow)
   const [verifyDriver, setVerifyDriver] = useState<Driver | null>(null);
@@ -73,6 +66,10 @@ export function DriversPage() {
   const [reviewsModalDriver, setReviewsModalDriver] = useState<Driver | null>(null);
   const [reviewsData, setReviewsData] = useState<DriverReviewsPayload | null>(null);
   const [reviewsLoading, setReviewsLoading] = useState(false);
+
+  // Document Scan (DL) Overlay
+  const [scanTargetDriver, setScanTargetDriver] = useState<Driver | null>(null);
+  const [uploadingScanId, setUploadingScanId] = useState<string | null>(null);
 
   const loadDrivers = useCallback(async () => {
     try {
@@ -103,43 +100,25 @@ export function DriversPage() {
     }
   };
 
-  const toggleClass = (code: VehicleClassCode) => {
-    setSelectedClasses((prev) =>
-      prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code]
-    );
-  };
-
-  const handleAddDriver = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
+  const handleDriverScanCaptured = async (drv: Driver, result: ScannedDocumentResult) => {
+    setUploadingScanId(drv.id);
     try {
-      await api('/drivers', {
+      await api(`/drivers/${drv.id}/documents`, {
         method: 'POST',
         body: JSON.stringify({
-          name,
-          phone,
-          dlNumber,
-          dlValidUntil,
-          authorizedClasses: selectedClasses,
-          consentAccepted: addConsent,
+          type: result.docType === 'DRIVER_PHOTO' ? 'DRIVER_PHOTO' : 'DL',
+          title: `Sarathi DL Scan · ${drv.name}`,
+          fileName: result.fileName,
+          mimeType: result.mimeType,
+          previewDataUrl: result.previewDataUrl,
+          expiresAt: drv.dlValidUntil,
         }),
       });
-      setAddOpen(false);
-      setName('');
-      setPhone('');
-      setDlNumber('');
-      setAddConsent(false);
-      pushToast(
-        addConsent
-          ? 'Driver added and Sarathi DL check recorded.'
-          : 'Driver added. Complete Sarathi DL consent check before dispatch.',
-        'success'
-      );
-      void loadDrivers();
+      pushToast(`DL scan for ${drv.name} uploaded to Admin KYC queue (${result.sizeLabel}).`, 'success');
     } catch (err) {
       pushToast((err as Error).message, 'error');
     } finally {
-      setSaving(false);
+      setUploadingScanId(null);
     }
   };
 
@@ -186,14 +165,26 @@ export function DriversPage() {
       title="Drivers, Ratings & Sarathi DL Verification"
       subtitle="Verify commercial driving licences with explicit consent and track consignor safety ratings."
       actions={
-        <button
-          type="button"
-          onClick={() => setAddOpen(true)}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-sm font-semibold cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Add Driver</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {drivers.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setScanTargetDriver(paged[0] || drivers[0])}
+              className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-lg border border-[#001633] bg-white hover:bg-[#f2f4f7] text-[#001633] text-sm font-semibold cursor-pointer whitespace-nowrap"
+            >
+              <ScanLine className="w-4 h-4 text-[#3e608b]" />
+              <span>Document Scan (DL)</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setAddOpen(true)}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-sm font-semibold cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Driver</span>
+          </button>
+        </div>
       }
     >
       {/* Driver Fleet KPIs */}
@@ -258,6 +249,60 @@ export function DriversPage() {
 
       {/* Driver DL Expiry Alerts Banner */}
       <DocumentExpiryAlertsBanner scope="DRIVER" refreshKey={drivers.length} />
+
+      {/* Driver Onboarding Readiness Bar */}
+      {!loading && drivers.length > 0 && (() => {
+        const readyCount = drivers.filter(
+          (d) => d.status === 'VERIFIED' && daysUntil(d.dlValidUntil) > 0
+        ).length;
+        const consentNeeded = drivers.filter((d) => !d.consentAccepted || d.status === 'CONSENT_REQUIRED');
+        const pendingReview = drivers.filter(
+          (d) => d.status === 'PENDING' || d.status === 'MANUAL_REVIEW' || d.status === 'MISMATCH'
+        );
+        const readyPct = Math.round((readyCount / drivers.length) * 100);
+        const nextToVerify = consentNeeded[0] || pendingReview[0];
+        return (
+          <div className="mb-6 bg-white border border-[#e0e3e6] rounded-lg p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-bold uppercase tracking-[0.06em] text-[#001633]">
+                  Driver Onboarding Readiness · {readyPct}% Dispatch-Ready
+                </div>
+                <div className="text-xs text-[#44474e] tabular-nums mt-0.5">
+                  <strong className="text-[#218653]">{readyCount}</strong> verified &amp; active ·{' '}
+                  <strong className="text-[#b55f06]">{consentNeeded.length}</strong> consent needed ·{' '}
+                  <strong className="text-[#3e608b]">{pendingReview.length}</strong> pending review ·{' '}
+                  <strong className="text-[#ba1a1a]">{metrics.expiringCount}</strong> expiring/expired
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {nextToVerify && (
+                  <button
+                    type="button"
+                    onClick={() => setVerifyDriver(nextToVerify)}
+                    className="h-9 px-3.5 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    Verify Next: {nextToVerify.name.split(' ')[0]}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setAddOpen(true)}
+                  className="h-9 px-3.5 rounded-lg border border-[#c4c6cf] bg-[#f7f9fc] hover:bg-[#eceef1] text-[#001633] text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  + Guided Onboard
+                </button>
+              </div>
+            </div>
+            <div className="h-2 w-full rounded-full bg-[#eceef1] overflow-hidden">
+              <div
+                className="h-full rounded-full bg-[#218653] transition-all"
+                style={{ width: `${readyPct}%` }}
+              />
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Privacy & Sandbox Banner */}
       <div className="mb-6 bg-[#f2f4f7] border border-[#e0e3e6] rounded-lg p-4 flex items-start gap-3 text-xs text-[#44474e]">
@@ -463,13 +508,24 @@ export function DriversPage() {
                         )}
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => setVerifyDriver(d)}
-                          className="h-9 px-3.5 rounded-lg border border-[#001633] text-xs font-semibold text-[#001633] hover:bg-[#d5e3ff]/40 cursor-pointer"
-                        >
-                          {d.status === 'VERIFIED' ? 'Re-verify DL' : 'Verify DL (Consent)'}
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={uploadingScanId === d.id}
+                            onClick={() => setScanTargetDriver(d)}
+                            className="inline-flex items-center gap-1 h-9 px-3 rounded-lg border border-[#c4c6cf] bg-white hover:bg-[#f2f4f7] text-xs font-semibold text-[#001633] cursor-pointer disabled:opacity-50"
+                          >
+                            <ScanLine className="w-3.5 h-3.5 text-[#3e608b]" />
+                            <span>{uploadingScanId === d.id ? 'Uploading...' : 'Scan DL'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setVerifyDriver(d)}
+                            className="h-9 px-3.5 rounded-lg border border-[#001633] text-xs font-semibold text-[#001633] hover:bg-[#d5e3ff]/40 cursor-pointer"
+                          >
+                            {d.status === 'VERIFIED' ? 'Re-verify DL' : 'Verify DL (Consent)'}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                     );
@@ -526,7 +582,16 @@ export function DriversPage() {
                       : 'Explicit Sarathi consent not yet recorded'}
                   </div>
                   {d.reviewNote && <p className="text-xs text-[#74777f]">{d.reviewNote}</p>}
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      disabled={uploadingScanId === d.id}
+                      onClick={() => setScanTargetDriver(d)}
+                      className="h-11 rounded-lg bg-[#001633] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <ScanLine className="w-3.5 h-3.5 text-[#a7dec0]" />
+                      <span>{uploadingScanId === d.id ? 'Uploading...' : 'Scan DL'}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => void openDriverReviews(d)}
@@ -651,125 +716,16 @@ export function DriversPage() {
       </BottomSheetModal>
 
       {/* Add Driver Modal / Mobile Bottom Sheet */}
-      <BottomSheetModal
+      <RegisterDriverModal
         open={addOpen}
         onClose={() => setAddOpen(false)}
-        title="Register Commercial Driver"
-        maxWidthClass="sm:max-w-md"
-      >
-        <form onSubmit={handleAddDriver} className="space-y-4">
-          <div>
-            <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
-              Driver Full Name
-            </label>
-            <input
-              type="text"
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="e.g. Balwinder Singh"
-              className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm"
-            />
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
-                Mobile Number
-              </label>
-              <input
-                type="tel"
-                required
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                placeholder="9822011990"
-                className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm tabular-nums"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
-                Transport Valid Until
-              </label>
-              <input
-                type="date"
-                required
-                value={dlValidUntil}
-                onChange={(e) => setDlValidUntil(e.target.value)}
-                className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
-              Driving Licence Number
-            </label>
-            <input
-              type="text"
-              required
-              value={dlNumber}
-              onChange={(e) => setDlNumber(e.target.value.toUpperCase())}
-              placeholder="MH12 2018 0041920"
-              className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm font-mono uppercase"
-            />
-          </div>
-
-          <div>
-            <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-2">
-              Authorized Vehicle Classes
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {ALL_CLASSES.map((code) => {
-                const checked = selectedClasses.includes(code);
-                return (
-                  <button
-                    key={code}
-                    type="button"
-                    onClick={() => toggleClass(code)}
-                    className={`px-3 py-1.5 rounded border text-xs font-semibold cursor-pointer ${
-                      checked
-                        ? 'bg-[#001633] text-white border-[#001633]'
-                        : 'bg-white text-[#44474e] border-[#c4c6cf]'
-                    }`}
-                  >
-                    {code}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <label className="flex items-start gap-2.5 p-3 rounded bg-[#f7f9fc] border border-[#e0e3e6] text-xs text-[#191c1e] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={addConsent}
-              onChange={(e) => setAddConsent(e.target.checked)}
-              className="mt-0.5"
-            />
-            <span>
-              Driver consent has been captured to run immediate Sarathi Parivahan DL
-              verification (sandbox mode).
-            </span>
-          </label>
-
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              onClick={() => setAddOpen(false)}
-              className="h-11 sm:h-10 px-4 rounded-lg border border-[#c4c6cf] text-xs font-semibold cursor-pointer"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={saving}
-              className="h-11 sm:h-10 px-5 rounded-lg bg-[#001633] text-white text-xs font-semibold cursor-pointer"
-            >
-              {saving ? 'Saving...' : 'Save Driver'}
-            </button>
-          </div>
-        </form>
-      </BottomSheetModal>
+        onRegistered={() => {
+          void loadDrivers();
+        }}
+        onVerifyNow={(drv) => {
+          setVerifyDriver(drv);
+        }}
+      />
 
       {/* 3-Step Consent-Based Sarathi DL Verification Modal */}
       {verifyDriver && (
@@ -784,6 +740,23 @@ export function DriversPage() {
           }}
         />
       )}
+
+      {/* Driver Licence Document Scan Overlay */}
+      <DocumentScanOverlay
+        open={Boolean(scanTargetDriver)}
+        docType="DL"
+        subjectLabel={
+          scanTargetDriver
+            ? `${scanTargetDriver.name} (${scanTargetDriver.dlNumberMasked})`
+            : undefined
+        }
+        onClose={() => setScanTargetDriver(null)}
+        onCaptured={(result) => {
+          if (scanTargetDriver) {
+            void handleDriverScanCaptured(scanTargetDriver, result);
+          }
+        }}
+      />
     </DashboardShell>
   );
 }

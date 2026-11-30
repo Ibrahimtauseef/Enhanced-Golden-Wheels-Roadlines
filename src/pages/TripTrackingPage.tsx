@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   Clock,
@@ -828,6 +829,112 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
                   aiError={aiEtaError}
                   onRefreshAi={() => void fetchAiEta()}
                 />
+
+                {/* Trip Telemetry & Unit Freight Economics Card */}
+                {(() => {
+                  const speedReadings = trip.pings
+                    .map((p) => Number(p.speedKmph))
+                    .filter((spd) => Number.isFinite(spd) && spd > 0);
+                  const avgSpeed =
+                    speedReadings.length > 0
+                      ? Math.round(
+                          speedReadings.reduce((a, b) => a + b, 0) / speedReadings.length
+                        )
+                      : null;
+                  const peakSpeed = speedReadings.length > 0 ? Math.max(...speedReadings) : null;
+                  const completedMilestones = trip.milestones.filter((m) =>
+                    Boolean(m.completedAt)
+                  ).length;
+                  const progressPct = Math.round(
+                    (completedMilestones / Math.max(1, trip.milestones.length)) * 100
+                  );
+                  const distKm = Math.max(1, load.distanceKm || 1);
+                  const weightMt = Math.max(1, load.weightMt || 1);
+                  const perKmPaise = Math.round(booking.agreedPaise / distKm);
+                  const perMtKmPaise = Math.round(booking.agreedPaise / (distKm * weightMt));
+                  const elapsedHours = trip.startedAt
+                    ? Math.max(
+                        0.1,
+                        ((trip.deliveredAt ? new Date(trip.deliveredAt).getTime() : Date.now()) -
+                          new Date(trip.startedAt).getTime()) /
+                          3_600_000
+                      )
+                    : null;
+
+                  return (
+                    <section
+                      aria-label="Trip Telemetry and Economics"
+                      className="bg-white border border-[#e0e3e6] rounded-lg p-5 space-y-3 print-avoid-break"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h2 className="font-display text-base font-bold text-[#001633] flex items-center gap-2">
+                            <Activity className="w-4 h-4 text-[#3e608b]" />
+                            <span>Trip Telemetry &amp; Unit Economics</span>
+                          </h2>
+                          <p className="text-xs text-[#44474e]">
+                            Real-time GPS speed cadence, milestone completion, and contracted ₹/km efficiency.
+                          </p>
+                        </div>
+                        <span className="text-xs font-bold text-[#001633] tabular-nums">
+                          {progressPct}% Milestone Complete
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs tabular-nums">
+                        <div className="p-3 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6]">
+                          <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#74777f]">
+                            Avg / Peak Speed
+                          </div>
+                          <div className="font-display text-base font-bold text-[#001633] mt-0.5">
+                            {avgSpeed !== null ? `${avgSpeed} km/h` : '—'}
+                          </div>
+                          <div className="text-[11px] text-[#44474e]">
+                            {peakSpeed !== null
+                              ? `Peak ${peakSpeed} km/h · ${trip.pings.length} pings`
+                              : 'Awaiting GPS pings'}
+                          </div>
+                        </div>
+
+                        <div className="p-3 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6]">
+                          <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#74777f]">
+                            Rate / km
+                          </div>
+                          <div className="font-display text-base font-bold text-[#001633] mt-0.5">
+                            {formatINR(perKmPaise)}/km
+                          </div>
+                          <div className="text-[11px] text-[#44474e]">
+                            {load.distanceKm} km haul · ₹{(perMtKmPaise / 100).toFixed(2)}/MT-km
+                          </div>
+                        </div>
+
+                        <div className="p-3 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6]">
+                          <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#74777f]">
+                            Transit Elapsed
+                          </div>
+                          <div className="font-display text-base font-bold text-[#001633] mt-0.5">
+                            {elapsedHours !== null ? `${elapsedHours.toFixed(1)} hrs` : 'Scheduled'}
+                          </div>
+                          <div className="text-[11px] text-[#44474e]">
+                            {trip.deliveredAt ? 'Total dispatch to POD' : 'Since origin gate'}
+                          </div>
+                        </div>
+
+                        <div className="p-3 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6]">
+                          <div className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#74777f]">
+                            Payload Yield
+                          </div>
+                          <div className="font-display text-base font-bold text-[#001633] mt-0.5">
+                            {formatINR(Math.round(booking.agreedPaise / weightMt))}/MT
+                          </div>
+                          <div className="text-[11px] text-[#44474e]">
+                            {load.weightMt} MT · {load.material}
+                          </div>
+                        </div>
+                      </div>
+                    </section>
+                  );
+                })()}
 
               {hasOpenDispute && (
                 <div className="bg-[#ffdad6]/50 border border-[#ba1a1a] rounded-lg p-4 flex items-start gap-3 print-avoid-break">

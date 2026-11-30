@@ -4,13 +4,16 @@ import {
   Eye,
   FileCheck2,
   FileText,
+  ScanLine,
   ShieldCheck,
+  Trash2,
   Upload,
   X,
   XCircle,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatDateTimeIN, type DocType, type DocumentRecord, type Driver, type Vehicle } from '../types';
+import { DocumentScanOverlay, type ScanDocType } from './DocumentScanOverlay';
 import { StatusBadge } from './StatusBadge';
 import { useToast } from './ToastContext';
 
@@ -43,6 +46,7 @@ export function AdminKycDocumentVault({
   const [autoApprove, setAutoApprove] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [inspectDoc, setInspectDoc] = useState<DocumentRecord | null>(null);
+  const [scanOpen, setScanOpen] = useState(false);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -214,18 +218,53 @@ export function AdminKycDocumentVault({
 
           <div>
             <label className="block text-[11px] font-semibold text-[#44474e] mb-1">
-              Select File (PDF, JPG, PNG, WebP)
+              Scan via Camera or Select File (PDF, JPG, PNG, WebP)
             </label>
-            <label className="flex items-center justify-center gap-2 px-3 py-3 rounded-lg border border-dashed border-[#3e608b] bg-white hover:bg-[#d5e3ff]/20 cursor-pointer text-xs font-semibold text-[#001633]">
-              <Upload className="w-4 h-4 text-[#3e608b]" />
-              <span className="truncate">{fileName || 'Choose Vahan RC / Sarathi DL file'}</span>
-              <input
-                type="file"
-                accept=".pdf,.png,.jpg,.jpeg,.webp"
-                onChange={handleFileChange}
-                className="hidden"
-              />
-            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <label className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg border border-dashed border-[#3e608b] bg-white hover:bg-[#d5e3ff]/20 cursor-pointer text-xs font-semibold text-[#001633] min-w-0">
+                <Upload className="w-4 h-4 text-[#3e608b] shrink-0" />
+                <span className="truncate">{fileName || 'Choose RC / DL file'}</span>
+                <input
+                  type="file"
+                  accept=".pdf,.png,.jpg,.jpeg,.webp"
+                  onChange={handleFileChange}
+                  className="hidden"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => setScanOpen(true)}
+                className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+              >
+                <ScanLine className="w-4 h-4 text-[#a7dec0] shrink-0" />
+                <span>Document Scan</span>
+              </button>
+            </div>
+            {previewDataUrl && mimeType.startsWith('image/') && (
+              <div className="mt-2 p-2 rounded-lg bg-white border border-[#a7dec0] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <img
+                    src={previewDataUrl}
+                    alt={fileName || 'Scanned document'}
+                    className="w-12 h-9 rounded object-cover border border-[#e0e3e6] shrink-0"
+                  />
+                  <span className="text-[11px] font-mono text-[#218653] truncate">
+                    {fileName} · Ready
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFileName('');
+                    setPreviewDataUrl(undefined);
+                  }}
+                  aria-label="Clear selected scan"
+                  className="p-1 rounded text-[#74777f] hover:text-[#ba1a1a] cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
           </div>
 
           <label className="flex items-center gap-2 text-xs text-[#191c1e] cursor-pointer">
@@ -399,6 +438,29 @@ export function AdminKycDocumentVault({
           </div>
         </div>
       )}
+
+      <DocumentScanOverlay
+        open={scanOpen}
+        docType={(docType as ScanDocType) || 'RC'}
+        allowSwitchDocType={docType === 'RC' || docType === 'DL'}
+        onClose={() => setScanOpen(false)}
+        onCaptured={(result) => {
+          setDocType(result.docType as DocType);
+          setFileName(result.fileName);
+          setMimeType(result.mimeType);
+          setPreviewDataUrl(result.previewDataUrl);
+          if (!title.trim()) {
+            setTitle(
+              result.docType === 'RC'
+                ? `Vahan RC Scan · ${result.fileName}`
+                : result.docType === 'DL'
+                ? `Sarathi DL Scan · ${result.fileName}`
+                : result.fileName
+            );
+          }
+          pushToast(`${result.docType} scan ready (${result.sizeLabel}).`, 'success');
+        }}
+      />
     </section>
   );
 }

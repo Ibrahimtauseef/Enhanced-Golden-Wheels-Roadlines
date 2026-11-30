@@ -135,6 +135,22 @@ export function TripInvoiceModal({
               </div>
             </div>
           </div>
+          {invoice.commercialTerms && (
+            <div className="pt-2.5 border-t border-[#e0e3e6] text-xs text-[#44474e] space-y-1">
+              <div className="tabular-nums">
+                <strong className="text-[#001633]">Agreed Stand &amp; Detention:</strong>{' '}
+                {invoice.commercialTerms.freeLoadingHours}h Free Loading/Unloading · Detention{' '}
+                {formatINRExact(invoice.commercialTerms.detentionRatePerDayPaise)} / day
+              </div>
+              {invoice.commercialTerms.termsChecklist &&
+                invoice.commercialTerms.termsChecklist.length > 0 && (
+                  <div>
+                    <strong className="text-[#001633]">Commercial Clauses:</strong>{' '}
+                    {invoice.commercialTerms.termsChecklist.join(' · ')}
+                  </div>
+                )}
+            </div>
+          )}
         </div>
 
         {/* Freight & GST Breakdown Table */}

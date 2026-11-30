@@ -5,12 +5,14 @@ import {
   FileCheck2,
   FileText,
   Image as ImageIcon,
+  ScanLine,
   ShieldCheck,
   Trash2,
   Truck,
   Upload,
   UserCheck,
 } from 'lucide-react';
+import { DocumentScanOverlay, type ScannedDocumentResult } from './DocumentScanOverlay';
 import { useToast } from './ToastContext';
 
 export type IntakeDocType = 'RC' | 'INSURANCE' | 'DL' | 'DRIVER_PHOTO' | 'TRUCK_PHOTO';
@@ -144,31 +146,31 @@ const INTAKE_SLOTS: SlotConfig[] = [
   {
     type: 'RC',
     label: 'Vehicle RC Upload',
-    helper: 'Registration Certificate (PDF or clear photo)',
+    helper: 'Registration Certificate (PDF or camera scan)',
     defaultTitle: 'Vahan Registration Certificate (RC)',
     imageOnly: false,
     cameraCapture: 'environment',
-    cameraLabel: 'Take Photo',
+    cameraLabel: 'Document Scan',
     icon: FileCheck2,
   },
   {
     type: 'INSURANCE',
     label: 'Insurance Upload',
-    helper: 'Active Commercial Motor Policy (PDF or photo)',
+    helper: 'Active Commercial Motor Policy (PDF or scan)',
     defaultTitle: 'Commercial Motor Insurance Policy',
     imageOnly: false,
     cameraCapture: 'environment',
-    cameraLabel: 'Take Photo',
+    cameraLabel: 'Document Scan',
     icon: ShieldCheck,
   },
   {
     type: 'DL',
     label: 'Driver Driving Licence (DL)',
-    helper: 'Valid HMV / TRANS Licence front & back (PDF or photo)',
+    helper: 'Valid HMV / TRANS Licence front & back (PDF or scan)',
     defaultTitle: 'Driver Driving Licence (DL)',
     imageOnly: false,
     cameraCapture: 'environment',
-    cameraLabel: 'Take Photo',
+    cameraLabel: 'Document Scan',
     icon: FileText,
   },
   {
@@ -202,9 +204,9 @@ export function VehicleDocumentsIntake({
 }) {
   const { pushToast } = useToast();
   const [processingType, setProcessingType] = useState<IntakeDocType | null>(null);
+  const [scanSlot, setScanSlot] = useState<SlotConfig | null>(null);
 
   const fileInputRefs = useRef<Partial<Record<IntakeDocType, HTMLInputElement | null>>>({});
-  const cameraInputRefs = useRef<Partial<Record<IntakeDocType, HTMLInputElement | null>>>({});
 
   const attachedCount = Object.values(value).filter(Boolean).length;
 
@@ -250,6 +252,23 @@ export function VehicleDocumentsIntake({
     const copy = { ...value };
     delete copy[type];
     onChange(copy);
+  };
+
+  const handleScanCaptured = (slot: SlotConfig, result: ScannedDocumentResult) => {
+    const existingExpiry = value[slot.type]?.expiresAt;
+    onChange({
+      ...value,
+      [slot.type]: {
+        type: slot.type,
+        title: slot.defaultTitle,
+        fileName: result.fileName,
+        mimeType: result.mimeType,
+        previewDataUrl: result.previewDataUrl,
+        sizeLabel: result.sizeLabel,
+        expiresAt: existingExpiry,
+      },
+    });
+    pushToast(`${slot.label} scanned via camera (${result.sizeLabel}).`, 'success');
   };
 
   return (
@@ -344,27 +363,13 @@ export function VehicleDocumentsIntake({
                 )}
               </div>
 
-              {/* Hidden file + camera inputs */}
+              {/* Hidden file input */}
               <input
                 ref={(el) => {
                   fileInputRefs.current[slot.type] = el;
                 }}
                 type="file"
                 accept={acceptAttr}
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  void handlePickedFile(slot, file);
-                  e.target.value = '';
-                }}
-              />
-              <input
-                ref={(el) => {
-                  cameraInputRefs.current[slot.type] = el;
-                }}
-                type="file"
-                accept="image/*"
-                capture={slot.cameraCapture}
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
@@ -399,11 +404,15 @@ export function VehicleDocumentsIntake({
                 <button
                   type="button"
                   disabled={isBusy}
-                  onClick={() => cameraInputRefs.current[slot.type]?.click()}
+                  onClick={() => setScanSlot(slot)}
                   className="flex-1 min-w-[115px] inline-flex items-center justify-center gap-1.5 h-9 px-2.5 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-[11px] font-semibold cursor-pointer disabled:opacity-60"
                 >
-                  <Camera className="w-3.5 h-3.5" />
-                  <span>{staged ? 'Retake Photo' : slot.cameraLabel}</span>
+                  {slot.imageOnly ? (
+                    <Camera className="w-3.5 h-3.5" />
+                  ) : (
+                    <ScanLine className="w-3.5 h-3.5 text-[#a7dec0]" />
+                  )}
+                  <span>{staged ? 'Rescan Camera' : slot.cameraLabel}</span>
                 </button>
               </div>
 
@@ -428,6 +437,15 @@ export function VehicleDocumentsIntake({
           );
         })}
       </div>
+
+      <DocumentScanOverlay
+        open={Boolean(scanSlot)}
+        docType={scanSlot?.type ?? 'RC'}
+        onClose={() => setScanSlot(null)}
+        onCaptured={(result) => {
+          if (scanSlot) handleScanCaptured(scanSlot, result);
+        }}
+      />
     </div>
   );
 }

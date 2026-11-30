@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Download, FileText, IdCard, Lock, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Download, FileText, IdCard, Lock, ScanLine, XCircle } from 'lucide-react';
 import { AdminKycDocumentVault } from '../components/AdminKycDocumentVault';
+import { AdminQuickScanModal } from '../components/AdminQuickScanModal';
 import { DashboardShell } from '../components/AppShell';
 import { PaginationBar } from '../components/PaginationBar';
 import { ListRowsSkeleton, SkeletonBlock } from '../components/Skeleton';
@@ -34,6 +35,7 @@ export function AdminKycPage() {
   const [selectedDoc, setSelectedDoc] = useState<DocumentRecord | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [busy, setBusy] = useState(false);
+  const [quickScanOpen, setQuickScanOpen] = useState(false);
 
   const [docPage, setDocPage] = useState(1);
   const [docPageSize, setDocPageSize] = useState(5);
@@ -236,6 +238,14 @@ export function AdminKycPage() {
               </button>
             ))}
           </div>
+          <button
+            type="button"
+            onClick={() => setQuickScanOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+          >
+            <ScanLine className="w-3.5 h-3.5 text-[#a7dec0]" />
+            <span>Document Scan</span>
+          </button>
           <button
             type="button"
             disabled={visibleDocs.length === 0}
@@ -623,6 +633,14 @@ export function AdminKycPage() {
           )}
         </div>
       </div>
+
+      <AdminQuickScanModal
+        open={quickScanOpen}
+        vehicles={vehicles}
+        drivers={drivers}
+        onClose={() => setQuickScanOpen(false)}
+        onUploaded={() => void loadQueue()}
+      />
     </DashboardShell>
   );
 }
