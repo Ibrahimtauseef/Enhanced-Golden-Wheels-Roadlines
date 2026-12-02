@@ -21,6 +21,7 @@ export type DocType =
   | 'GST'
   | 'PAN'
   | 'POD'
+  | 'LOADING_CHALLAN'
   | 'CHASSIS_RUB'
   | 'DRIVER_PHOTO'
   | 'TRUCK_PHOTO';
@@ -547,10 +548,13 @@ export interface Load {
   code: string;
   consignorId: string;
   consignorName: string;
+  factoryName?: string;
   originCity: string;
   originAddress: string;
   destCity: string;
   destAddress: string;
+  consigneeName?: string;
+  consigneePhone?: string;
   distanceKm: number;
   material: string;
   hsn: string;
@@ -632,6 +636,182 @@ export interface NegotiationMessage {
   createdAt: string;
 }
 
+export type PayoutMethodType = 'UPI' | 'BANK' | 'BOTH';
+export type CommissionMode = 'PERCENT' | 'FLAT';
+export type CommissionApplyBase = 'AGREED_FREIGHT' | 'ADVANCE_AMOUNT';
+export type DispatchRecipientRole = 'CONSIGNOR' | 'TRANSPORTER' | 'TRUCK_OWNER' | 'DRIVER' | 'ADMIN';
+export type DispatchEventKind =
+  | 'BID_ACCEPTED'
+  | 'ADVANCE_PAID_TO_ADMIN'
+  | 'CHALLAN_UPLOADED'
+  | 'ADVANCE_RELEASED'
+  | 'PRE_LOADING_CANCELLED'
+  | 'ADVANCE_REFUNDED'
+  | 'DRIVER_GATE_PASS';
+
+export interface PayoutAccount {
+  id: string;
+  companyId: string;
+  companyName: string;
+  role: Role;
+  accountHolderName: string;
+  bankName?: string;
+  accountNumberMasked?: string;
+  accountNumberLast4?: string;
+  ifsc?: string;
+  upiId?: string;
+  preferredMethod: PayoutMethodType;
+  whatsappNumber?: string;
+  mobileNumber?: string;
+  verifiedByAdmin?: boolean;
+  verifiedAt?: string;
+  updatedAt: string;
+}
+
+export interface PlatformSettlementConfig {
+  commissionMode: CommissionMode;
+  commissionPercent: number;
+  commissionFlatPaise: number;
+  commissionApplyBase: CommissionApplyBase;
+  adminCompanyName: string;
+  adminWhatsappPhone: string;
+  adminSupportPhone: string;
+  adminUpiId: string;
+  adminBankName: string;
+  adminAccountHolder: string;
+  adminAccountMasked: string;
+  adminIfsc: string;
+  updatedAt: string;
+}
+
+export interface WhatsAppDispatchRecord {
+  id: string;
+  kind: DispatchEventKind;
+  recipientRole: DispatchRecipientRole;
+  recipientName: string;
+  recipientPhone: string;
+  summaryTitle: string;
+  messagePreview: string;
+  createdAt: string;
+}
+
+export interface BookingDispatchDossier {
+  bookingId: string;
+  bookingCode: string;
+  loadId: string;
+  loadCode: string;
+  tripId?: string;
+  viewerRole: DispatchRecipientRole;
+  statusSummary: string;
+  paymentState:
+    | 'AWAITING_ADVANCE'
+    | 'ADVANCE_HELD_BY_ADMIN'
+    | 'CHALLAN_UPLOADED_READY_TO_RELEASE'
+    | 'ADVANCE_RELEASED'
+    | 'PRE_LOADING_CANCELLED_REFUND_PENDING'
+    | 'ADVANCE_REFUNDED';
+  route: {
+    originCity: string;
+    originAddress: string;
+    factoryName?: string;
+    destCity: string;
+    destAddress: string;
+    distanceKm: number;
+    material: string;
+    weightMt: number;
+    vehicleType: string;
+    loadingAt: string;
+  };
+  truck: {
+    vehicleId?: string;
+    regNo?: string;
+    category?: string;
+    capacityMt?: number;
+  };
+  parties: {
+    consignor: {
+      companyId: string;
+      name: string;
+      mobile?: string;
+      whatsapp?: string;
+      hasLinkedPayoutAccount: boolean;
+      payoutMasked?: string;
+    };
+    consignee: {
+      name?: string;
+      mobile?: string;
+      whatsapp?: string;
+      destinationAddress: string;
+    };
+    transporter: {
+      companyId?: string;
+      name?: string;
+      mobile?: string;
+      whatsapp?: string;
+      hasLinkedPayoutAccount: boolean;
+      payoutMasked?: string;
+    };
+    truckOwner: {
+      name?: string;
+      mobile?: string;
+      whatsapp?: string;
+    };
+    driver: {
+      id?: string;
+      name?: string;
+      mobile?: string;
+      whatsapp?: string;
+      gatePassPath?: string;
+    };
+    admin: {
+      companyName: string;
+      mobile: string;
+      whatsapp: string;
+      collectionUpiId: string;
+      collectionBankSummary: string;
+    };
+  };
+  financials?: {
+    agreedPaise: number;
+    advancePercent: number;
+    advancePaise: number;
+    balancePaise: number;
+    commissionPaise: number;
+    commissionRuleLabel: string;
+    netAdvancePayablePaise: number;
+    advancePaid: boolean;
+    advanceHeldByAdmin: boolean;
+    advanceReleased: boolean;
+    advanceReleasedAt?: string;
+    advanceReleaseRef?: string;
+    balanceReleased: boolean;
+    refundStatus: 'NONE' | 'REFUND_PENDING' | 'REFUNDED';
+    refundAmountPaise?: number;
+    refundRef?: string;
+    refundedAt?: string;
+  };
+  challan: {
+    uploaded: boolean;
+    challanNo?: string;
+    factoryName?: string;
+    loadedMt?: number;
+    fileKey?: string;
+    previewDataUrl?: string;
+    mimeType?: string;
+    uploadedAt?: string;
+    uploadedByRole?: string;
+    uploadedByName?: string;
+  };
+  truckReachedLoadingAt?: string;
+  cancellation?: {
+    cancelledAt: string;
+    reason: string;
+    note?: string;
+  };
+  dispatches: WhatsAppDispatchRecord[];
+  curtailedMessageText: string;
+}
+
 export interface Booking {
   id: string;
   code: string;
@@ -648,6 +828,13 @@ export interface Booking {
   balancePaise: number;
   razorpayOrderId?: string;
   advancePaid: boolean;
+  advanceHeldByAdmin?: boolean;
+  advanceReleased?: boolean;
+  advanceReleasedAt?: string;
+  advanceReleaseRef?: string;
+  advanceNetReleasedPaise?: number;
+  adminCommissionPaise?: number;
+  adminCommissionPercentUsed?: number;
   balanceReleased: boolean;
   ownerAccepted?: boolean;
   ownerAcceptedAt?: string;
@@ -660,6 +847,32 @@ export interface Booking {
   ownerPhone?: string;
   contactsUnlocked?: boolean;
   contactsLockReason?: string;
+  truckReachedLoadingAt?: string;
+  challanUploadedAt?: string;
+  challanNo?: string;
+  challanFactoryName?: string;
+  challanLoadedMt?: number;
+  challanFileKey?: string;
+  challanPreviewDataUrl?: string;
+  challanMimeType?: string;
+  challanUploadedByRole?: string;
+  challanUploadedByName?: string;
+  preLoadingCancelledAt?: string;
+  preLoadingCancelReason?: string;
+  preLoadingCancelNote?: string;
+  refundStatus?: 'NONE' | 'REFUND_PENDING' | 'REFUNDED';
+  refundAmountPaise?: number;
+  refundRef?: string;
+  refundedAt?: string;
+  whatsappDispatches?: WhatsAppDispatchRecord[];
+  driverPassPath?: string;
+  consignorName?: string;
+  consignorPhone?: string;
+  consigneeName?: string;
+  consigneePhone?: string;
+  factoryName?: string;
+  originAddress?: string;
+  destAddress?: string;
   createdAt: string;
   load?: Load;
   vehicle?: Vehicle;
@@ -719,11 +932,21 @@ export interface Trip {
   vehicleId: string;
   startedAt?: string;
   deliveredAt?: string;
+  reachedLoadingAt?: string;
   etaText: string;
   receiverName?: string;
   podFileKey?: string;
   podPreviewDataUrl?: string;
   podMimeType?: string;
+  challanNo?: string;
+  challanFactoryName?: string;
+  challanLoadedMt?: number;
+  challanFileKey?: string;
+  challanPreviewDataUrl?: string;
+  challanMimeType?: string;
+  challanUploadedAt?: string;
+  challanUploadedByRole?: string;
+  challanUploadedByName?: string;
   milestones: TripMilestone[];
   pings: GpsPing[];
   booking?: Booking;

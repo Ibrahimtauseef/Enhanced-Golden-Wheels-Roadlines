@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { DashboardShell } from '../components/AppShell';
+import { BookingWhatsAppDispatchHub } from '../components/BookingWhatsAppDispatchHub';
 import { BottomSheetModal } from '../components/BottomSheetModal';
 import { BrandMark } from '../components/BrandMark';
 import { DocumentScanOverlay } from '../components/DocumentScanOverlay';
@@ -1442,6 +1443,19 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
                   balanceReleased={booking.balanceReleased}
                   advancePercent={getAdvancePercent(booking)}
                   disputed={hasOpenDispute}
+                  advanceHeldByAdmin={booking.advanceHeldByAdmin}
+                  advanceReleased={booking.advanceReleased}
+                  challanUploaded={Boolean(booking.challanUploadedAt || trip.challanUploadedAt)}
+                  commissionPaise={booking.adminCommissionPaise}
+                  refundStatus={booking.refundStatus}
+                />
+              </div>
+
+              <div className="no-print">
+                <BookingWhatsAppDispatchHub
+                  bookingId={booking.id}
+                  viewerRole={user?.role ?? 'CONSIGNOR'}
+                  onUpdated={() => void fetchTrip()}
                 />
               </div>
             </aside>

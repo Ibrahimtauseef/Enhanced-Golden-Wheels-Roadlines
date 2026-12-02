@@ -1,8 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Building2, CheckCircle2, CreditCard, Printer, ShieldCheck, Smartphone } from 'lucide-react';
+import {
+  Building2,
+  CheckCircle2,
+  CreditCard,
+  Landmark,
+  Printer,
+  ShieldCheck,
+  Smartphone,
+} from 'lucide-react';
 import { DashboardShell } from '../components/AppShell';
+import { BookingWhatsAppDispatchHub } from '../components/BookingWhatsAppDispatchHub';
 import { BrandMark } from '../components/BrandMark';
 import { EscrowSummaryPanel } from '../components/EscrowSummaryPanel';
+import { PaymentAccountModal } from '../components/PaymentAccountModal';
 import { SplitDetailSkeleton } from '../components/Skeleton';
 import { StatusBadge } from '../components/StatusBadge';
 import { useToast } from '../components/ToastContext';
@@ -16,6 +26,8 @@ import {
   getAdvancePercent,
   type Booking,
   type Load,
+  type PayoutAccount,
+  type PlatformSettlementConfig,
   type Trip,
   type Vehicle,
 } from '../types';
@@ -28,22 +40,33 @@ export function CheckoutPage({ bookingId }: { bookingId: string }) {
   const [load, setLoad] = useState<Load | null>(null);
   const [vehicle, setVehicle] = useState<Vehicle | undefined>(undefined);
   const [trip, setTrip] = useState<Trip | undefined>(undefined);
+  const [collectionConfig, setCollectionConfig] = useState<PlatformSettlementConfig | null>(null);
+  const [myPayoutAccount, setMyPayoutAccount] = useState<PayoutAccount | null>(null);
+  const [payoutModalOpen, setPayoutModalOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [method, setMethod] = useState<'upi' | 'card' | 'netbanking'>('upi');
   const [paying, setPaying] = useState(false);
 
   const fetchBooking = useCallback(async () => {
     try {
-      const res = await api<{
-        booking: Booking;
-        load: Load;
-        vehicle?: Vehicle;
-        trip?: Trip;
-      }>(`/bookings/${bookingId}`);
+      const [res, cfgRes, acctRes] = await Promise.all([
+        api<{
+          booking: Booking;
+          load: Load;
+          vehicle?: Vehicle;
+          trip?: Trip;
+        }>(`/bookings/${bookingId}`),
+        api<{ config: PlatformSettlementConfig }>('/settlement-config/collection').catch(
+          () => null
+        ),
+        api<{ account: PayoutAccount | null }>('/payout-accounts/me').catch(() => null),
+      ]);
       setBooking(res.booking);
       setLoad(res.load);
       setVehicle(res.vehicle);
       setTrip(res.trip);
+      if (cfgRes?.config) setCollectionConfig(cfgRes.config);
+      if (acctRes) setMyPayoutAccount(acctRes.account);
     } catch (err) {
       pushToast((err as Error).message, 'error');
     } finally {
@@ -251,47 +274,153 @@ export function CheckoutPage({ bookingId }: { bookingId: string }) {
                   ))}
                 </div>
 
-                <div className="p-3.5 rounded bg-[#f7f9fc] border border-[#e0e3e6] text-xs text-[#44474e] flex items-start gap-2.5">
-                  <ShieldCheck className="w-4 h-4 text-[#218653] shrink-0 mt-0.5" />
-                  <span>
-                    Cancellation & Refund Terms: Full refund of {advPct}% advance if cancelled prior to
-                    vehicle loading gate-in. Payment status updates only via signed HMAC webhook.
-                  </span>
+                  <div className="p-3.5 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6] text-xs text-[#44474e] space-y-2">
+                    <div className="flex items-start gap-2.5">
+                      <ShieldCheck className="w-4 h-4 text-[#218653] shrink-0 mt-0.5" />
+                      <span>
+                        <strong>Pay Advance Strictly to Admin Escrow:</strong> Consignor advance is
+                        deposited with{' '}
+                        <strong>
+                          {collectionConfig?.adminCompanyName || 'Golden Wheels Roadlines'}
+                        </strong>{' '}
+                        and held safely in Admin Escrow. Funds are released to the Transporter only
+                        after the truck reaches your factory, loads cargo, and uploads the{' '}
+                        <strong>Factory Loading Challan</strong>.
+                      </span>
+                    </div>
+                    {collectionConfig && (
+                      <div className="p-2.5 rounded border border-[#e0e3e6] bg-white grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                        <div>
+                          <div className="text-[#74777f]">Admin Escrow UPI ID</div>
+                          <div className="font-mono font-bold text-[#001633]">
+                            {collectionConfig.adminUpiId}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[#74777f]">Admin Nodal Bank</div>
+                          <div className="font-mono font-semibold text-[#001633]">
+                            {collectionConfig.adminBankName} · {collectionConfig.adminAccountMasked}{' '}
+                            ({collectionConfig.adminIfsc})
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#e0e3e6]">
+                      <span>
+                        Refund Account:{' '}
+                        {myPayoutAccount ? (
+                          <strong className="text-[#218653] font-mono">
+                            {myPayoutAccount.upiId || myPayoutAccount.accountNumberMasked}
+                          </strong>
+                        ) : (
+                          <span className="text-[#b55f06] font-semibold">
+                            Not linked yet (required for breakdown refunds)
+                          </span>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPayoutModalOpen(true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#001633] bg-white hover:bg-[#f2f4f7] text-[#001633] text-[11px] font-semibold cursor-pointer"
+                      >
+                        <Landmark className="w-3 h-3" />
+                        <span>
+                          {myPayoutAccount
+                            ? 'Update Refund Bank / UPI'
+                            : 'Link Consignor Refund Bank / UPI'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <UnlockedContactsCard booking={booking} vehicle={vehicle} compact />
+
+                  <button
+                    type="button"
+                    disabled={paying}
+                    onClick={() => void handlePayAdvance()}
+                    className="w-full h-12 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-sm font-semibold tabular-nums cursor-pointer disabled:opacity-60"
+                  >
+                    {paying
+                      ? 'Processing Razorpay Test Capture...'
+                      : `Pay ${formatINR(booking.advancePaise)} Escrow Advance to Admin (${advPct}%)`}
+                  </button>
                 </div>
+              )}
 
-                <UnlockedContactsCard booking={booking} vehicle={vehicle} compact />
-
-                <button
-                  type="button"
-                  disabled={paying}
-                  onClick={() => void handlePayAdvance()}
-                  className="w-full h-12 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-sm font-semibold tabular-nums cursor-pointer disabled:opacity-60"
-                >
-                  {paying
-                    ? 'Processing Razorpay Test Capture...'
-                    : `Pay ${formatINR(booking.advancePaise)} Escrow Advance (${advPct}%)`}
-                </button>
+              {/* Multi-Party WhatsApp Dispatch, Challan Verification & Pre-Loading Breakdown Hub */}
+              <div className="no-print">
+                <BookingWhatsAppDispatchHub
+                  bookingId={booking.id}
+                  viewerRole="CONSIGNOR"
+                  onUpdated={() => void fetchBooking()}
+                />
               </div>
-            )}
-          </div>
+            </div>
 
-          <aside className="lg:col-span-5 print-avoid-break">
-            <EscrowSummaryPanel
-              agreedPaise={booking.agreedPaise}
-              advancePaise={booking.advancePaise}
-              balancePaise={booking.balancePaise}
-              advancePaid={booking.advancePaid}
-              balanceReleased={booking.balanceReleased}
-              advancePercent={advPct}
-            />
-          </aside>
-        </div>
+            <aside className="lg:col-span-5 space-y-4 print-avoid-break">
+              <EscrowSummaryPanel
+                agreedPaise={booking.agreedPaise}
+                advancePaise={booking.advancePaise}
+                balancePaise={booking.balancePaise}
+                advancePaid={booking.advancePaid}
+                balanceReleased={booking.balanceReleased}
+                advancePercent={advPct}
+                advanceHeldByAdmin={booking.advanceHeldByAdmin}
+                advanceReleased={booking.advanceReleased}
+                challanUploaded={Boolean(booking.challanUploadedAt)}
+                commissionPaise={booking.adminCommissionPaise}
+                refundStatus={booking.refundStatus}
+              />
+
+              <div className="bg-white border border-[#e0e3e6] rounded-lg p-4 space-y-2 text-xs no-print">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-[#001633] flex items-center gap-1.5">
+                    <Landmark className="w-3.5 h-3.5 text-[#3e608b]" />
+                    <span>Consignor Refund Bank / UPI</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPayoutModalOpen(true)}
+                    className="text-[11px] font-semibold text-[#3e608b] hover:underline cursor-pointer"
+                  >
+                    {myPayoutAccount ? 'Edit' : 'Link Now'}
+                  </button>
+                </div>
+                {myPayoutAccount ? (
+                  <div className="text-[#44474e] font-mono">
+                    {myPayoutAccount.upiId && <div>UPI: {myPayoutAccount.upiId}</div>}
+                    {myPayoutAccount.accountNumberMasked && (
+                      <div>
+                        Bank: {myPayoutAccount.bankName || 'Linked'} ·{' '}
+                        {myPayoutAccount.accountNumberMasked} ({myPayoutAccount.ifsc})
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[#74777f]">
+                    Link your Bank Account or UPI so Admin can issue an instant 100% refund if a
+                    truck breaks down before factory loading.
+                  </p>
+                )}
+              </div>
+            </aside>
+          </div>
         </div>
       ) : (
         <div className="p-10 bg-white border border-[#e0e3e6] rounded-lg text-sm text-[#44474e]">
           Booking checkout record not found.
         </div>
       )}
+
+      <PaymentAccountModal
+        open={payoutModalOpen}
+        onClose={() => setPayoutModalOpen(false)}
+        title="Link Consignor Bank Account / UPI"
+        subtitle="Used by Admin to refund advance 100% if a booked truck cannot reach the factory loading point."
+        initialAccount={myPayoutAccount}
+        onSaved={(acc) => setMyPayoutAccount(acc)}
+      />
 
       {booking && !booking.advancePaid && (
         <div className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 px-4 bg-white border-t border-[#e0e3e6] flex items-center justify-between gap-3 no-print">

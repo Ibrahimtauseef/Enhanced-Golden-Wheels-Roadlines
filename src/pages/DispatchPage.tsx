@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   FileCheck,
+  Landmark,
   Lock,
   ScanLine,
   ShieldCheck,
@@ -11,10 +12,12 @@ import {
   Upload,
 } from 'lucide-react';
 import { DashboardShell } from '../components/AppShell';
+import { BookingWhatsAppDispatchHub } from '../components/BookingWhatsAppDispatchHub';
 import { BottomSheetModal } from '../components/BottomSheetModal';
 import { ConsentVerificationModal } from '../components/ConsentVerificationModal';
 import { DocumentScanOverlay } from '../components/DocumentScanOverlay';
 import { PaginationBar } from '../components/PaginationBar';
+import { PaymentAccountModal } from '../components/PaymentAccountModal';
 import { RatingStars } from '../components/RatingStars';
 import { ListRowsSkeleton, SkeletonBlock } from '../components/Skeleton';
 import { StatusBadge } from '../components/StatusBadge';
@@ -67,6 +70,7 @@ export function DispatchPage() {
   const [busy, setBusy] = useState(false);
   const [bookingPage, setBookingPage] = useState(1);
   const [bookingPageSize, setBookingPageSize] = useState(5);
+  const [payoutModalOpen, setPayoutModalOpen] = useState(false);
 
   // Inline 3-step Consent Verification modal state
   const [consentFlow, setConsentFlow] = useState<
@@ -278,13 +282,23 @@ export function DispatchPage() {
       title="Dispatch & Trip Execution"
       subtitle="Assign KYC-approved vehicles, verify Sarathi driver class eligibility, start trips, and upload POD."
       actions={
-        <Link
-          to="/transporter/drivers"
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#c4c6cf] bg-white text-xs font-semibold text-[#001633]"
-        >
-          <ShieldCheck className="w-3.5 h-3.5 text-[#218653]" />
-          <span>Manage Drivers & DL</span>
-        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setPayoutModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#001633] bg-white hover:bg-[#f2f4f7] text-xs font-semibold text-[#001633] cursor-pointer whitespace-nowrap"
+          >
+            <Landmark className="w-3.5 h-3.5 text-[#3e608b]" />
+            <span>Fleet Bank / UPI</span>
+          </button>
+          <Link
+            to="/transporter/drivers"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#c4c6cf] bg-white text-xs font-semibold text-[#001633] whitespace-nowrap"
+          >
+            <ShieldCheck className="w-3.5 h-3.5 text-[#218653]" />
+            <span>Manage Drivers &amp; DL</span>
+          </Link>
+        </div>
       }
     >
       {loading ? (
@@ -394,353 +408,361 @@ export function DispatchPage() {
         {/* Right: Dispatch Assignment & Gate Checklist */}
         <div className="lg:col-span-7 space-y-6">
           {selectedBooking ? (
-            <div className="bg-white border border-[#e0e3e6] rounded-lg p-6 space-y-5">
-              <div className="flex items-center justify-between border-b border-[#e0e3e6] pb-3">
-                <div>
-                  <div className="font-mono text-xs text-[#3e608b]">{selectedBooking.code}</div>
-                  <h2 className="font-display text-lg font-bold text-[#001633]">
-                    Vehicle & Driver Assignment
-                  </h2>
-                </div>
-                <StatusBadge status={selectedBooking.load?.status || 'BOOKED'} />
-              </div>
-
-              <form onSubmit={handleAssign} className="space-y-4">
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
-                      Select Fleet Vehicle (Vahan RC & KYC Check)
-                    </label>
-                    {selectedVehicle && (
-                      <Link
-                        to={`/transporter/vehicles/${selectedVehicle.id}`}
-                        className="text-xs font-semibold text-[#3e608b] hover:underline"
-                      >
-                        Inspect Vehicle Compliance
-                      </Link>
-                    )}
+            <>
+              <div className="bg-white border border-[#e0e3e6] rounded-lg p-6 space-y-5">
+                <div className="flex items-center justify-between border-b border-[#e0e3e6] pb-3">
+                  <div>
+                    <div className="font-mono text-xs text-[#3e608b]">{selectedBooking.code}</div>
+                    <h2 className="font-display text-lg font-bold text-[#001633]">
+                      Vehicle & Driver Assignment
+                    </h2>
                   </div>
-                  <select
-                    value={vehicleId}
-                    onChange={(e) => setVehicleId(e.target.value)}
-                    className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm font-mono bg-white"
-                  >
-                    <option value="">-- Choose Fleet Vehicle --</option>
-                    {vehicles.map((v) => {
-                      const veg = evaluateVehicleEligibility(v);
-                      return (
-                        <option key={v.id} value={v.id}>
-                          {v.regNo} · {v.category} ({v.capacityMt} MT) ·{' '}
-                          {veg.eligible ? 'Dispatch Ready' : `Action Needed (${v.vahanStatus.replace(/_/g, ' ')})`}
-                        </option>
-                      );
-                    })}
-                  </select>
+                  <StatusBadge status={selectedBooking.load?.status || 'BOOKED'} />
                 </div>
 
-                {selectedVehicle && vehicleEligibility && (
-                  <div className="p-3.5 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6] space-y-2 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <span className="font-mono font-bold text-[#001633] text-sm">
-                          {selectedVehicle.regNo}
-                        </span>
-                        <span className="ml-2 text-[#44474e]">
-                          Required DL:{' '}
-                          <strong>
-                            {selectedVehicle.requiredDriverClass ||
-                              requiredClassForVehicle(
-                                selectedVehicle.category,
-                                selectedVehicle.capacityMt
-                              )}
-                          </strong>
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <StatusBadge status={selectedVehicle.vahanStatus} />
-                        <StatusBadge status={selectedVehicle.kyc} />
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[#44474e] tabular-nums">
-                      <span className="inline-flex items-center gap-1">
-                        <Lock className="w-3 h-3 text-[#3e608b]" />
-                        {selectedVehicle.vahanConsentAt
-                          ? `Vahan consent logged ${formatDateTimeIN(selectedVehicle.vahanConsentAt)}`
-                          : 'Vahan owner consent not yet captured'}
-                      </span>
-                      <span>Permit until {formatDateIN(selectedVehicle.permitUntil)}</span>
-                    </div>
-
-                    <div
-                      className={`p-2.5 rounded border flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
-                        vehicleEligibility.eligible
-                          ? 'bg-[#e6f4ec] border-[#a7dec0] text-[#218653]'
-                          : 'bg-[#fff3e6] border-[#ffb77d] text-[#b55f06]'
-                      }`}
-                    >
-                      <div className="flex items-start gap-2">
-                        {vehicleEligibility.eligible ? (
-                          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                        ) : (
-                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                        )}
-                        <span className="font-medium">{vehicleEligibility.reason}</span>
-                      </div>
-                      {(!vehicleEligibility.vahanConsentRecorded ||
-                        !vehicleEligibility.vahanMatched) && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setConsentFlow({ type: 'VAHAN_RC', vehicle: selectedVehicle })
-                          }
-                          className="h-9 px-3 rounded-lg bg-[#001633] text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer shrink-0"
+                <form onSubmit={handleAssign} className="space-y-4">
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+                        Select Fleet Vehicle (Vahan RC & KYC Check)
+                      </label>
+                      {selectedVehicle && (
+                        <Link
+                          to={`/transporter/vehicles/${selectedVehicle.id}`}
+                          className="text-xs font-semibold text-[#3e608b] hover:underline"
                         >
-                          Verify Vahan RC (Consent)
-                        </button>
+                          Inspect Vehicle Compliance
+                        </Link>
                       )}
                     </div>
-                  </div>
-                )}
-
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
-                      Select Fleet Driver (Sarathi DL & Class Check)
-                    </label>
-                    <Link
-                      to="/transporter/drivers"
-                      className="text-xs font-semibold text-[#3e608b] hover:underline"
+                    <select
+                      value={vehicleId}
+                      onChange={(e) => setVehicleId(e.target.value)}
+                      className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm font-mono bg-white"
                     >
-                      Manage Drivers
-                    </Link>
+                      <option value="">-- Choose Fleet Vehicle --</option>
+                      {vehicles.map((v) => {
+                        const veg = evaluateVehicleEligibility(v);
+                        return (
+                          <option key={v.id} value={v.id}>
+                            {v.regNo} · {v.category} ({v.capacityMt} MT) ·{' '}
+                            {veg.eligible ? 'Dispatch Ready' : `Action Needed (${v.vahanStatus.replace(/_/g, ' ')})`}
+                          </option>
+                        );
+                      })}
+                    </select>
                   </div>
-                  <select
-                    value={driverId}
-                    onChange={(e) => setDriverId(e.target.value)}
-                    className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm bg-white"
-                  >
-                    <option value="">-- Choose Fleet Driver --</option>
-                    {drivers.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.name} · {d.dlNumberMasked} · [{d.authorizedClasses.join(', ') || 'Pending'}] ·{' '}
-                        {d.status.replace(/_/g, ' ')}
-                      </option>
-                    ))}
-                  </select>
-                </div>
 
-                {selectedDriver && (
-                  <div className="p-3.5 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6] space-y-2 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-bold text-[#001633] text-sm">
-                          {selectedDriver.name}
-                        </span>
-                        <span className="font-mono text-[#44474e]">
-                          {selectedDriver.phone} · {selectedDriver.dlNumberMasked}
-                        </span>
-                        <RatingStars
-                          label="Driver"
-                          rating={selectedDriver.rating}
-                          reviewCount={selectedDriver.reviewCount}
-                          size="xs"
-                        />
+                  {selectedVehicle && vehicleEligibility && (
+                    <div className="p-3.5 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6] space-y-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-mono font-bold text-[#001633] text-sm">
+                            {selectedVehicle.regNo}
+                          </span>
+                          <span className="ml-2 text-[#44474e]">
+                            Required DL:{' '}
+                            <strong>
+                              {selectedVehicle.requiredDriverClass ||
+                                requiredClassForVehicle(
+                                  selectedVehicle.category,
+                                  selectedVehicle.capacityMt
+                                )}
+                            </strong>
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <StatusBadge status={selectedVehicle.vahanStatus} />
+                          <StatusBadge status={selectedVehicle.kyc} />
+                        </div>
                       </div>
-                      <StatusBadge status={selectedDriver.status} />
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[#44474e]">Authorized Classes:</span>
-                      {selectedDriver.authorizedClasses.length === 0 ? (
-                        <span className="text-[#74777f]">Pending Sarathi lookup</span>
-                      ) : (
-                        selectedDriver.authorizedClasses.map((cls) => (
-                          <StatusBadge key={cls} status={cls} />
-                        ))
-                      )}
-                      <span className="text-[#74777f] tabular-nums ml-auto">
-                        Valid until {formatDateIN(selectedDriver.dlValidUntil)}
-                      </span>
-                    </div>
 
-                    <div className="text-[11px] text-[#44474e] flex items-center gap-1 tabular-nums">
-                      <Lock className="w-3 h-3 text-[#3e608b]" />
-                      <span>
-                        {selectedDriver.consentAccepted && selectedDriver.consentAt
-                          ? `Sarathi consent recorded ${formatDateTimeIN(selectedDriver.consentAt)}`
-                          : 'Driver consent required before Sarathi DL check'}
-                      </span>
-                    </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[#44474e] tabular-nums">
+                        <span className="inline-flex items-center gap-1">
+                          <Lock className="w-3 h-3 text-[#3e608b]" />
+                          {selectedVehicle.vahanConsentAt
+                            ? `Vahan consent logged ${formatDateTimeIN(selectedVehicle.vahanConsentAt)}`
+                            : 'Vahan owner consent not yet captured'}
+                        </span>
+                        <span>Permit until {formatDateIN(selectedVehicle.permitUntil)}</span>
+                      </div>
 
-                    {eligibility && (
                       <div
-                        className={`mt-2 p-2.5 rounded border flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
-                          eligibility.eligible
+                        className={`p-2.5 rounded border flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                          vehicleEligibility.eligible
                             ? 'bg-[#e6f4ec] border-[#a7dec0] text-[#218653]'
-                            : 'bg-[#ffdad6]/50 border-[#ba1a1a] text-[#ba1a1a]'
+                            : 'bg-[#fff3e6] border-[#ffb77d] text-[#b55f06]'
                         }`}
                       >
                         <div className="flex items-start gap-2">
-                          {eligibility.eligible ? (
+                          {vehicleEligibility.eligible ? (
                             <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
                           ) : (
                             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                           )}
-                          <span className="font-medium">{eligibility.reason}</span>
+                          <span className="font-medium">{vehicleEligibility.reason}</span>
                         </div>
-                        {!eligibility.eligible && (
+                        {(!vehicleEligibility.vahanConsentRecorded ||
+                          !vehicleEligibility.vahanMatched) && (
                           <button
                             type="button"
                             onClick={() =>
-                              setConsentFlow({
-                                type: 'SARATHI_DL',
-                                driver: selectedDriver,
-                                vehicleContext: selectedVehicle,
-                                requiredClass: eligibility.requiredClass,
-                              })
+                              setConsentFlow({ type: 'VAHAN_RC', vehicle: selectedVehicle })
                             }
                             className="h-9 px-3 rounded-lg bg-[#001633] text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer shrink-0"
                           >
-                            Verify Sarathi DL (Consent)
+                            Verify Vahan RC (Consent)
                           </button>
                         )}
                       </div>
-                    )}
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={busy || !canAssignSelection}
-                  className="px-4 h-11 rounded-lg border border-[#001633] text-[#001633] text-xs font-semibold hover:bg-[#f2f4f7] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  Save Vehicle & Driver Assignment
-                </button>
-              </form>
-
-              {/* Pre-Dispatch Checklist (5 Gates) */}
-              <div className="pt-4 border-t border-[#e0e3e6] space-y-2.5">
-                <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
-                  Pre-Dispatch Gate Checklist
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                  <div className="flex items-center justify-between gap-2 p-2.5 rounded border border-[#e0e3e6] bg-[#f7f9fc]">
-                    <div className="flex items-center gap-2 min-w-0">
-                      {vahanCleared ? (
-                        <CheckCircle2 className="w-4 h-4 text-[#218653] shrink-0" />
-                      ) : (
-                        <Clock className="w-4 h-4 text-[#da7912] shrink-0" />
-                      )}
-                      <span className="truncate">Vahan RC Consent & Owner Match</span>
                     </div>
-                    {!vahanCleared && assignedVehicle && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setConsentFlow({ type: 'VAHAN_RC', vehicle: assignedVehicle })
-                        }
-                        className="text-[11px] font-bold text-[#3e608b] hover:underline shrink-0 cursor-pointer"
+                  )}
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+                        Select Fleet Driver (Sarathi DL & Class Check)
+                      </label>
+                      <Link
+                        to="/transporter/drivers"
+                        className="text-xs font-semibold text-[#3e608b] hover:underline"
                       >
-                        Verify
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2 p-2.5 rounded border border-[#e0e3e6] bg-[#f7f9fc]">
-                    {docsValid ? (
-                      <CheckCircle2 className="w-4 h-4 text-[#218653] shrink-0" />
-                    ) : (
-                      <Clock className="w-4 h-4 text-[#da7912] shrink-0" />
-                    )}
-                    <span>Vehicle KYC & Chassis Approved</span>
-                  </div>
-                  <div className="flex items-center gap-2 p-2.5 rounded border border-[#e0e3e6] bg-[#f7f9fc]">
-                    {permitValid ? (
-                      <CheckCircle2 className="w-4 h-4 text-[#218653] shrink-0" />
-                    ) : (
-                      <Clock className="w-4 h-4 text-[#da7912] shrink-0" />
-                    )}
-                    <span>National Permit Valid</span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 p-2.5 rounded border border-[#e0e3e6] bg-[#f7f9fc]">
-                    <div className="flex items-center gap-2 min-w-0">
-                      {driverCleared ? (
-                        <CheckCircle2 className="w-4 h-4 text-[#218653] shrink-0" />
-                      ) : (
-                        <Clock className="w-4 h-4 text-[#da7912] shrink-0" />
-                      )}
-                      <span className="truncate">Sarathi DL Consent & Class Verified</span>
+                        Manage Drivers
+                      </Link>
                     </div>
-                    {!driverCleared && assignedDriver && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setConsentFlow({
-                            type: 'SARATHI_DL',
-                            driver: assignedDriver,
-                            vehicleContext: assignedVehicle,
-                            requiredClass: assignedDriverEligibility?.requiredClass,
-                          })
-                        }
-                        className="text-[11px] font-bold text-[#3e608b] hover:underline shrink-0 cursor-pointer"
-                      >
-                        Verify
-                      </button>
-                    )}
+                    <select
+                      value={driverId}
+                      onChange={(e) => setDriverId(e.target.value)}
+                      className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm bg-white"
+                    >
+                      <option value="">-- Choose Fleet Driver --</option>
+                      {drivers.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name} · {d.dlNumberMasked} · [{d.authorizedClasses.join(', ') || 'Pending'}] ·{' '}
+                          {d.status.replace(/_/g, ' ')}
+                        </option>
+                      ))}
+                    </select>
                   </div>
-                  <div className="flex items-center gap-2 p-2.5 rounded border border-[#e0e3e6] bg-[#f7f9fc] sm:col-span-2">
-                    {selectedBooking.advancePaid ? (
-                      <CheckCircle2 className="w-4 h-4 text-[#218653] shrink-0" />
-                    ) : (
-                      <Clock className="w-4 h-4 text-[#da7912] shrink-0" />
-                    )}
-                    <span>{getAdvancePercent(selectedBooking)}% Advance Escrow Cleared</span>
-                  </div>
-                </div>
-              </div>
 
-              {activeTripForSelected && (
-                <div className="pt-2">
-                  <TripProgressBar trip={activeTripForSelected} variant="compact" />
-                </div>
-              )}
+                  {selectedDriver && (
+                    <div className="p-3.5 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6] space-y-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-[#001633] text-sm">
+                            {selectedDriver.name}
+                          </span>
+                          <span className="font-mono text-[#44474e]">
+                            {selectedDriver.phone} · {selectedDriver.dlNumberMasked}
+                          </span>
+                          <RatingStars
+                            label="Driver"
+                            rating={selectedDriver.rating}
+                            reviewCount={selectedDriver.reviewCount}
+                            size="xs"
+                          />
+                        </div>
+                        <StatusBadge status={selectedDriver.status} />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[#44474e]">Authorized Classes:</span>
+                        {selectedDriver.authorizedClasses.length === 0 ? (
+                          <span className="text-[#74777f]">Pending Sarathi lookup</span>
+                        ) : (
+                          selectedDriver.authorizedClasses.map((cls) => (
+                            <StatusBadge key={cls} status={cls} />
+                          ))
+                        )}
+                        <span className="text-[#74777f] tabular-nums ml-auto">
+                          Valid until {formatDateIN(selectedDriver.dlValidUntil)}
+                        </span>
+                      </div>
 
-              <div className="flex flex-wrap items-center gap-3 pt-2">
-                {activeTripForSelected && !activeTripForSelected.startedAt && (
+                      <div className="text-[11px] text-[#44474e] flex items-center gap-1 tabular-nums">
+                        <Lock className="w-3 h-3 text-[#3e608b]" />
+                        <span>
+                          {selectedDriver.consentAccepted && selectedDriver.consentAt
+                            ? `Sarathi consent recorded ${formatDateTimeIN(selectedDriver.consentAt)}`
+                            : 'Driver consent required before Sarathi DL check'}
+                        </span>
+                      </div>
+
+                      {eligibility && (
+                        <div
+                          className={`mt-2 p-2.5 rounded border flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                            eligibility.eligible
+                              ? 'bg-[#e6f4ec] border-[#a7dec0] text-[#218653]'
+                              : 'bg-[#ffdad6]/50 border-[#ba1a1a] text-[#ba1a1a]'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2">
+                            {eligibility.eligible ? (
+                              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                            ) : (
+                              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                            )}
+                            <span className="font-medium">{eligibility.reason}</span>
+                          </div>
+                          {!eligibility.eligible && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConsentFlow({
+                                  type: 'SARATHI_DL',
+                                  driver: selectedDriver,
+                                  vehicleContext: selectedVehicle,
+                                  requiredClass: eligibility.requiredClass,
+                                })
+                              }
+                              className="h-9 px-3 rounded-lg bg-[#001633] text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer shrink-0"
+                            >
+                              Verify Sarathi DL (Consent)
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <button
-                    type="button"
-                    disabled={busy || !canStartTrip}
-                    onClick={() => void handleStartTrip(activeTripForSelected.id)}
-                    className="px-5 h-11 rounded-lg bg-[#001633] text-white text-sm font-semibold cursor-pointer disabled:bg-[#e0e3e6] disabled:text-[#74777f] disabled:cursor-not-allowed"
+                    type="submit"
+                    disabled={busy || !canAssignSelection}
+                    className="px-4 h-11 rounded-lg border border-[#001633] text-[#001633] text-xs font-semibold hover:bg-[#f2f4f7] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    {!selectedBooking.advancePaid
-                      ? `Start Trip (Awaiting Consignor ${getAdvancePercent(selectedBooking)}% Advance)`
-                      : !canStartTrip
-                      ? 'Start Trip (Complete Vahan RC & Sarathi DL Gates)'
-                      : 'Start Trip & Begin GPS'}
+                    Save Vehicle & Driver Assignment
                   </button>
+                </form>
+
+                {/* Pre-Dispatch Checklist (5 Gates) */}
+                <div className="pt-4 border-t border-[#e0e3e6] space-y-2.5">
+                  <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+                    Pre-Dispatch Gate Checklist
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-2 p-2.5 rounded border border-[#e0e3e6] bg-[#f7f9fc]">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {vahanCleared ? (
+                          <CheckCircle2 className="w-4 h-4 text-[#218653] shrink-0" />
+                        ) : (
+                          <Clock className="w-4 h-4 text-[#da7912] shrink-0" />
+                        )}
+                        <span className="truncate">Vahan RC Consent & Owner Match</span>
+                      </div>
+                      {!vahanCleared && assignedVehicle && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConsentFlow({ type: 'VAHAN_RC', vehicle: assignedVehicle })
+                          }
+                          className="text-[11px] font-bold text-[#3e608b] hover:underline shrink-0 cursor-pointer"
+                        >
+                          Verify
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 p-2.5 rounded border border-[#e0e3e6] bg-[#f7f9fc]">
+                      {docsValid ? (
+                        <CheckCircle2 className="w-4 h-4 text-[#218653] shrink-0" />
+                      ) : (
+                        <Clock className="w-4 h-4 text-[#da7912] shrink-0" />
+                      )}
+                      <span>Vehicle KYC & Chassis Approved</span>
+                    </div>
+                    <div className="flex items-center gap-2 p-2.5 rounded border border-[#e0e3e6] bg-[#f7f9fc]">
+                      {permitValid ? (
+                        <CheckCircle2 className="w-4 h-4 text-[#218653] shrink-0" />
+                      ) : (
+                        <Clock className="w-4 h-4 text-[#da7912] shrink-0" />
+                      )}
+                      <span>National Permit Valid</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 p-2.5 rounded border border-[#e0e3e6] bg-[#f7f9fc]">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {driverCleared ? (
+                          <CheckCircle2 className="w-4 h-4 text-[#218653] shrink-0" />
+                        ) : (
+                          <Clock className="w-4 h-4 text-[#da7912] shrink-0" />
+                        )}
+                        <span className="truncate">Sarathi DL Consent & Class Verified</span>
+                      </div>
+                      {!driverCleared && assignedDriver && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConsentFlow({
+                              type: 'SARATHI_DL',
+                              driver: assignedDriver,
+                              vehicleContext: assignedVehicle,
+                              requiredClass: assignedDriverEligibility?.requiredClass,
+                            })
+                          }
+                          className="text-[11px] font-bold text-[#3e608b] hover:underline shrink-0 cursor-pointer"
+                        >
+                          Verify
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 p-2.5 rounded border border-[#e0e3e6] bg-[#f7f9fc] sm:col-span-2">
+                      {selectedBooking.advancePaid ? (
+                        <CheckCircle2 className="w-4 h-4 text-[#218653] shrink-0" />
+                      ) : (
+                        <Clock className="w-4 h-4 text-[#da7912] shrink-0" />
+                      )}
+                      <span>{getAdvancePercent(selectedBooking)}% Advance Escrow Cleared</span>
+                    </div>
+                  </div>
+                </div>
+
+                {activeTripForSelected && (
+                  <div className="pt-2">
+                    <TripProgressBar trip={activeTripForSelected} variant="compact" />
+                  </div>
                 )}
 
-                {activeTripForSelected && activeTripForSelected.startedAt && !activeTripForSelected.deliveredAt && (
-                  <>
+                <div className="flex flex-wrap items-center gap-3 pt-2">
+                  {activeTripForSelected && !activeTripForSelected.startedAt && (
                     <button
                       type="button"
-                      onClick={() => navigate(`/trips/${activeTripForSelected.id}`)}
-                      className="px-4 h-11 rounded-lg border border-[#001633] text-[#001633] text-sm font-semibold cursor-pointer"
+                      disabled={busy || !canStartTrip}
+                      onClick={() => void handleStartTrip(activeTripForSelected.id)}
+                      className="px-5 h-11 rounded-lg bg-[#001633] text-white text-sm font-semibold cursor-pointer disabled:bg-[#e0e3e6] disabled:text-[#74777f] disabled:cursor-not-allowed"
                     >
-                      Open Live Map
+                      {!selectedBooking.advancePaid
+                        ? `Start Trip (Awaiting Consignor ${getAdvancePercent(selectedBooking)}% Advance)`
+                        : !canStartTrip
+                        ? 'Start Trip (Complete Vahan RC & Sarathi DL Gates)'
+                        : 'Start Trip & Begin GPS'}
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setPodTrip(activeTripForSelected)}
-                      className="inline-flex items-center gap-2 px-5 h-11 rounded-lg bg-[#218653] hover:bg-[#196b41] text-white text-sm font-semibold cursor-pointer"
-                    >
-                      <Upload className="w-4 h-4" />
-                      <span>Deliver & Upload POD</span>
-                    </button>
-                  </>
-                )}
+                  )}
+
+                  {activeTripForSelected && activeTripForSelected.startedAt && !activeTripForSelected.deliveredAt && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => navigate(`/trips/${activeTripForSelected.id}`)}
+                        className="px-4 h-11 rounded-lg border border-[#001633] text-[#001633] text-sm font-semibold cursor-pointer"
+                      >
+                        Open Live Map
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPodTrip(activeTripForSelected)}
+                        className="inline-flex items-center gap-2 px-5 h-11 rounded-lg bg-[#218653] hover:bg-[#196b41] text-white text-sm font-semibold cursor-pointer"
+                      >
+                        <Upload className="w-4 h-4" />
+                        <span>Deliver & Upload POD</span>
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
-            </div>
+
+              <BookingWhatsAppDispatchHub
+                bookingId={selectedBooking.id}
+                viewerRole="TRANSPORTER"
+                onUpdated={() => void loadData()}
+              />
+            </>
           ) : (
             <div className="bg-white border border-[#e0e3e6] rounded-lg p-8 text-sm text-[#44474e]">
               Select a booking from the left to assign a vehicle and manage dispatch.
@@ -970,6 +992,12 @@ export function DispatchPage() {
           }}
         />
       )}
+      <PaymentAccountModal
+        open={payoutModalOpen}
+        onClose={() => setPayoutModalOpen(false)}
+        title="Fleet Bank Account & UPI Payout Setup"
+        subtitle="Admin releases your net booking advance (after Factory Loading Challan) and POD balance to this account."
+      />
     </DashboardShell>
   );
 }

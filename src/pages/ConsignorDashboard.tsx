@@ -8,6 +8,7 @@ import {
   Clock,
   Download,
   Gavel,
+  Landmark,
   MessageSquare,
   Navigation,
   Plus,
@@ -28,6 +29,7 @@ import {
 import { LoadQrModal } from '../components/LoadQrModal';
 import { NotificationsPanel } from '../components/NotificationsPanel';
 import { PaginationBar } from '../components/PaginationBar';
+import { PaymentAccountModal } from '../components/PaymentAccountModal';
 import {
   KpiStripSkeleton,
   ListRowsSkeleton,
@@ -72,6 +74,7 @@ export function ConsignorDashboard() {
   const [loadFilter, setLoadFilter] = useState<LoadKpiFilter>('ALL');
   const [escrowModalOpen, setEscrowModalOpen] = useState(false);
   const [quickActionsOpen, setQuickActionsOpen] = useState(false);
+  const [payoutModalOpen, setPayoutModalOpen] = useState(false);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [qrLoad, setQrLoad] = useState<Load | null>(null);
@@ -1480,29 +1483,29 @@ export function ConsignorDashboard() {
         )}
       </BottomSheetModal>
 
-      {/* Floating Quick Actions Menu (FAB) — clears mobile bottom nav */}
+      {/* Floating Quick Actions Menu (FAB) — clears mobile bottom nav & top bar */}
       {quickActionsOpen && (
         <div
           onClick={() => setQuickActionsOpen(false)}
           aria-hidden="true"
-          className="fixed inset-0 bg-[#001633]/20 z-30 no-print"
+          className="fixed inset-0 bg-[#001633]/25 z-[45] no-print"
         />
       )}
 
-      <div className="fixed bottom-[72px] right-4 lg:bottom-6 lg:right-6 z-40 flex flex-col items-end gap-2.5 no-print">
+      <div className="fixed bottom-[68px] right-4 lg:bottom-6 lg:right-6 z-50 flex flex-col items-end gap-2 no-print">
         {quickActionsOpen && (
           <div
             role="menu"
             aria-label="Consignor Quick Actions"
-            className="w-72 sm:w-80 bg-white border border-[#c4c6cf] rounded-xl shadow-2xl overflow-hidden"
+            className="w-[min(20rem,calc(100vw-2rem))] max-h-[calc(100dvh-200px)] lg:max-h-[calc(100dvh-112px)] bg-white border border-[#c4c6cf] rounded-xl shadow-2xl overflow-hidden flex flex-col"
           >
-            <div className="px-4 py-2.5 bg-[#f7f9fc] border-b border-[#e0e3e6] flex items-center justify-between">
+            <div className="px-3.5 py-2 bg-[#f7f9fc] border-b border-[#e0e3e6] flex items-center justify-between shrink-0">
               <span className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#3e608b]">
                 Quick Actions
               </span>
               <span className="text-[11px] text-[#74777f]">Loads &amp; Escrow</span>
             </div>
-            <div className="divide-y divide-[#eef0f3]">
+            <div className="divide-y divide-[#eef0f3] overflow-y-auto overscroll-contain">
               <button
                 type="button"
                 role="menuitem"
@@ -1638,6 +1641,29 @@ export function ConsignorDashboard() {
                 </div>
                 <ChevronRight className="w-4 h-4 text-[#74777f] shrink-0" />
               </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setQuickActionsOpen(false);
+                  setPayoutModalOpen(true);
+                }}
+                className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
+                    <Landmark className="w-4 h-4 text-[#3e608b]" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#001633]">Refund Bank / UPI</div>
+                    <div className="text-[11px] text-[#44474e] truncate">
+                      Link Consignor Bank Account &amp; UPI
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-[#74777f] shrink-0" />
+              </button>
             </div>
           </div>
         )}
@@ -1658,6 +1684,13 @@ export function ConsignorDashboard() {
           <span>{quickActionsOpen ? 'Close' : 'Quick Actions'}</span>
         </button>
       </div>
+
+      <PaymentAccountModal
+        open={payoutModalOpen}
+        onClose={() => setPayoutModalOpen(false)}
+        title="Consignor Refund Bank Account / UPI"
+        subtitle="Admin sends 100% advance refunds here if a truck breaks down or cancels prior to factory loading."
+      />
     </DashboardShell>
   );
 }

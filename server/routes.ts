@@ -23,10 +23,15 @@ import { INDIA_STATES_DIRECTORY } from '../src/data/indiaLocations';
 import type {
   Bid,
   Booking,
+  BookingDispatchDossier,
   ClientLiveEtaPayload,
+  CommissionApplyBase,
+  CommissionMode,
   ConsignorSearchIntent,
   CorridorDemandSignal,
   DatabaseState,
+  DispatchEventKind,
+  DispatchRecipientRole,
   DocType,
   DocumentRecord,
   Driver,
@@ -46,6 +51,9 @@ import type {
   NotificationItem,
   PartnerTruckBid,
   PartnerTruckBidMessage,
+  PayoutAccount,
+  PayoutMethodType,
+  PlatformSettlementConfig,
   Review,
   Role,
   RoutePreference,
@@ -59,6 +67,7 @@ import type {
   Vehicle,
   VehicleClassCode,
   VehicleOperationalStatus,
+  WhatsAppDispatchRecord,
 } from './types';
 
 const ALLOWED_UPLOAD_DOC_TYPES: DocType[] = [
@@ -70,6 +79,7 @@ const ALLOWED_UPLOAD_DOC_TYPES: DocType[] = [
   'GST',
   'PAN',
   'POD',
+  'LOADING_CHALLAN',
   'CHASSIS_RUB',
   'DRIVER_PHOTO',
   'TRUCK_PHOTO',
@@ -87,6 +97,7 @@ const DOC_DEFAULT_TITLES: Record<DocType, string> = {
   GST: 'GST Registration Certificate',
   PAN: 'PAN Card',
   POD: 'Signed Proof of Delivery (POD)',
+  LOADING_CHALLAN: 'Factory Loading Challan / Gate Pass',
   CHASSIS_RUB: 'Chassis Pencil-Rub Impression',
   DRIVER_PHOTO: 'Driver Live Photo / Portrait',
   TRUCK_PHOTO: 'Truck Photo (Registration & Body)',
@@ -1594,7 +1605,7 @@ interface ActiveVehicleEngagement {
 function getEngagedVehicleMap(state: DatabaseState): Map<string, ActiveVehicleEngagement> {
   const map = new Map<string, ActiveVehicleEngagement>();
   for (const bk of state.bookings) {
-    if (!bk.advancePaid || !bk.vehicleId) continue;
+    if (!bk.advancePaid || !bk.vehicleId || bk.preLoadingCancelledAt) continue;
     const ld = state.loads.find((l) => l.id === bk.loadId);
     const tr = state.trips.find((t) => t.bookingId === bk.id);
     if (ld && (ld.status === 'DELIVERED' || ld.status === 'CANCELLED')) continue;
@@ -2373,7 +2384,15 @@ function sanitizeBookingForViewer(
   vehicle: Vehicle | undefined,
   viewerRole: Role,
   viewerCompanyId: string
-): Booking {
+): Booking & {
+  consignorName?: string;
+  consignorPhone?: string;
+  consigneeName?: string;
+  consigneePhone?: string;
+  factoryName?: string;
+  originAddress?: string;
+  destAddress?: string;
+} {
   const lockState = getBookingLockState(booking);
   const { ownerContactName, ownerPhone } = resolveBookingOwnerContact(state, booking, vehicle);
   const driverRecord = booking.driverId
@@ -2382,6 +2401,15 @@ function sanitizeBookingForViewer(
   const resolvedDriverPhone = booking.driverPhone ?? driverRecord?.phone ?? vehicle?.driverPhone;
   const resolvedDriverName = booking.driverName ?? driverRecord?.name ?? vehicle?.driverName;
 
+  const load = state.loads.find((l) => l.id === booking.loadId);
+  const consignorUser = load
+    ? state.users.find((u) => u.companyId === load.consignorId && u.role === 'CONSIGNOR')
+    : undefined;
+  const consignorPayout = load
+    ? state.payoutAccounts.find((pa) => pa.companyId === load.consignorId)
+    : undefined;
+  const resolvedConsignorPhone = consignorPayout?.mobileNumber ?? consignorUser?.phone;
+
   const isOwningTransporter =
     viewerRole === 'TRANSPORTER' &&
     (booking.transporterCompanyId
@@ -2389,6 +2417,7 @@ function sanitizeBookingForViewer(
       : vehicle?.ownerId === viewerCompanyId);
 
   const canRevealNumbers = lockState.unlocked || viewerRole === 'ADMIN' || isOwningTransporter;
+  const canManageDriverPass = viewerRole === 'ADMIN' || isOwningTransporter;
 
   if (canRevealNumbers) {
     return {
@@ -2397,8 +2426,16 @@ function sanitizeBookingForViewer(
       driverPhone: resolvedDriverPhone,
       ownerContactName,
       ownerPhone,
+      driverPassPath: canManageDriverPass ? booking.driverPassPath : undefined,
       contactsUnlocked: lockState.unlocked,
       contactsLockReason: lockState.reason,
+      consignorName: load?.consignorName,
+      consignorPhone: resolvedConsignorPhone,
+      consigneeName: load?.consigneeName,
+      consigneePhone: load?.consigneePhone,
+      factoryName: load?.factoryName,
+      originAddress: load?.originAddress,
+      destAddress: load?.destAddress,
     };
   }
 
@@ -2408,9 +2445,582 @@ function sanitizeBookingForViewer(
     driverPhone: undefined,
     ownerContactName,
     ownerPhone: undefined,
+    driverPassPath: undefined,
     contactsUnlocked: false,
     contactsLockReason: lockState.reason,
+    consignorName: load?.consignorName,
+    consignorPhone: resolvedConsignorPhone,
+    consigneeName: load?.consigneeName,
+    consigneePhone: undefined,
+    factoryName: load?.factoryName,
+    originAddress: load?.originAddress,
+    destAddress: load?.destAddress,
   };
+}
+
+function formatRupeesShort(paise: number): string {
+  return `₹${Math.round(paise / 100).toLocaleString('en-IN')}`;
+}
+
+function computeCommissionBreakdown(
+  config: PlatformSettlementConfig,
+  booking: Booking
+): { commissionPaise: number; netAdvancePayablePaise: number; ruleLabel: string } {
+  const rawCommission =
+    config.commissionMode === 'FLAT'
+      ? Math.max(0, Math.round(config.commissionFlatPaise))
+      : Math.round(
+          ((config.commissionApplyBase === 'ADVANCE_AMOUNT'
+            ? booking.advancePaise
+            : booking.agreedPaise) *
+            Math.max(0, config.commissionPercent)) /
+            100
+        );
+  const commissionPaise = Math.min(rawCommission, Math.max(0, booking.advancePaise));
+  const netAdvancePayablePaise = Math.max(0, booking.advancePaise - commissionPaise);
+  const ruleLabel =
+    config.commissionMode === 'FLAT'
+      ? `Flat ${formatRupeesShort(config.commissionFlatPaise)}`
+      : `${config.commissionPercent}% of ${
+          config.commissionApplyBase === 'ADVANCE_AMOUNT' ? 'Advance' : 'Agreed Freight'
+        }`;
+  return { commissionPaise, netAdvancePayablePaise, ruleLabel };
+}
+
+function createDriverPassToken(bookingId: string, tripId: string, driverPhone?: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({ b: bookingId, t: tripId, p: driverPhone || '' }),
+    'utf8'
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', getWebhookSecret()).update(payload).digest('hex');
+  return `${payload}.${sig}`;
+}
+
+function verifyDriverPassToken(
+  token: string,
+  state: DatabaseState
+): { booking: Booking; trip: Trip; load?: Load; vehicle?: Vehicle } | null {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigHex] = parts;
+  if (!payloadB64 || !sigHex || !/^[a-f0-9]{64}$/i.test(sigHex)) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', getWebhookSecret())
+    .update(payloadB64)
+    .digest('hex');
+  const a = Buffer.from(expectedSig, 'hex');
+  const b = Buffer.from(sigHex, 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      b?: string;
+      t?: string;
+    };
+    if (!parsed.b || !parsed.t) return null;
+    const booking = state.bookings.find((bk) => bk.id === parsed.b);
+    const trip = state.trips.find((tr) => tr.id === parsed.t && tr.bookingId === parsed.b);
+    if (!booking || !trip) return null;
+    if (booking.preLoadingCancelledAt) return null;
+    const load = state.loads.find((l) => l.id === booking.loadId);
+    const vehicle = booking.vehicleId
+      ? state.vehicles.find((v) => v.id === booking.vehicleId)
+      : state.vehicles.find((v) => v.id === trip.vehicleId);
+    return { booking, trip, load, vehicle };
+  } catch {
+    return null;
+  }
+}
+
+function validatePayoutAccountInput(
+  raw: Record<string, unknown>,
+  existing?: PayoutAccount
+):
+  | {
+      ok: true;
+      accountHolderName: string;
+      bankName?: string;
+      accountNumberMasked?: string;
+      accountNumberLast4?: string;
+      ifsc?: string;
+      upiId?: string;
+      preferredMethod: PayoutMethodType;
+      whatsappNumber?: string;
+      mobileNumber?: string;
+    }
+  | { ok: false; message: string } {
+  const accountHolderName = String(raw?.accountHolderName || existing?.accountHolderName || '')
+    .trim()
+    .slice(0, 120);
+  if (accountHolderName.length < 2) {
+    return { ok: false, message: 'Account holder / company beneficiary name is required.' };
+  }
+
+  const rawMethod = String(raw?.preferredMethod || existing?.preferredMethod || 'UPI').toUpperCase();
+  const preferredMethod: PayoutMethodType =
+    rawMethod === 'BANK' || rawMethod === 'BOTH' ? rawMethod : 'UPI';
+
+  const rawUpi = raw?.upiId !== undefined ? String(raw.upiId).trim() : existing?.upiId || '';
+  if (rawUpi && !/^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9]{2,32}$/.test(rawUpi)) {
+    return { ok: false, message: 'Enter a valid UPI ID (for example: company@okaxis).' };
+  }
+
+  const rawBankName =
+    raw?.bankName !== undefined ? String(raw.bankName).trim().slice(0, 80) : existing?.bankName;
+  const rawAccountInput = raw?.accountNumber !== undefined ? String(raw.accountNumber).replace(/\s+/g, '') : '';
+  const rawIfsc =
+    raw?.ifsc !== undefined ? String(raw.ifsc).trim().toUpperCase() : existing?.ifsc || '';
+
+  let accountNumberMasked = existing?.accountNumberMasked;
+  let accountNumberLast4 = existing?.accountNumberLast4;
+  if (rawAccountInput) {
+    const digits = rawAccountInput.replace(/[^\d]/g, '');
+    if (digits.length < 6 || digits.length > 20) {
+      return { ok: false, message: 'Bank account number must be 6 to 20 digits.' };
+    }
+    accountNumberLast4 = digits.slice(-4);
+    accountNumberMasked = `••••${accountNumberLast4}`;
+  }
+
+  if (rawIfsc && !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(rawIfsc)) {
+    return { ok: false, message: 'Enter a valid 11-character IFSC code (e.g., HDFC0000240).' };
+  }
+
+  if ((preferredMethod === 'UPI' || preferredMethod === 'BOTH') && !rawUpi) {
+    return { ok: false, message: 'UPI ID is required for UPI payout preference.' };
+  }
+  if (
+    (preferredMethod === 'BANK' || preferredMethod === 'BOTH') &&
+    (!accountNumberMasked || !rawIfsc || !rawBankName)
+  ) {
+    return {
+      ok: false,
+      message: 'Bank name, account number, and valid IFSC code are required for bank transfers.',
+    };
+  }
+  if (!rawUpi && !accountNumberMasked) {
+    return { ok: false, message: 'Link at least a UPI ID or a Bank Account.' };
+  }
+
+  const rawWa =
+    raw?.whatsappNumber !== undefined
+      ? String(raw.whatsappNumber).trim()
+      : existing?.whatsappNumber || '';
+  const rawMob =
+    raw?.mobileNumber !== undefined
+      ? String(raw.mobileNumber).trim()
+      : existing?.mobileNumber || '';
+
+  let whatsappNumber: string | undefined;
+  if (rawWa) {
+    const norm = normalizeIndianPhone(rawWa);
+    if (!norm) return { ok: false, message: 'Enter a valid 10-digit WhatsApp mobile number.' };
+    whatsappNumber = norm;
+  }
+
+  let mobileNumber: string | undefined;
+  if (rawMob) {
+    const norm = normalizeIndianPhone(rawMob);
+    if (!norm) return { ok: false, message: 'Enter a valid 10-digit calling mobile number.' };
+    mobileNumber = norm;
+  }
+
+  return {
+    ok: true,
+    accountHolderName,
+    bankName: rawBankName || undefined,
+    accountNumberMasked,
+    accountNumberLast4,
+    ifsc: rawIfsc || undefined,
+    upiId: rawUpi || undefined,
+    preferredMethod,
+    whatsappNumber,
+    mobileNumber,
+  };
+}
+
+function resolvePayoutMaskedSummary(pa?: PayoutAccount): string | undefined {
+  if (!pa) return undefined;
+  const parts: string[] = [];
+  if (pa.upiId) parts.push(`UPI ${pa.upiId}`);
+  if (pa.accountNumberMasked) {
+    parts.push(`${pa.bankName || 'Bank'} ${pa.accountNumberMasked}`);
+  }
+  return parts.join(' · ') || undefined;
+}
+
+function buildRoleCurtailedDossier(
+  state: DatabaseState,
+  booking: Booking,
+  viewerRole: DispatchRecipientRole,
+  _viewerCompanyId: string
+): BookingDispatchDossier {
+  const load = state.loads.find((l) => l.id === booking.loadId);
+  const vehicle = booking.vehicleId
+    ? state.vehicles.find((v) => v.id === booking.vehicleId)
+    : undefined;
+  const trip = state.trips.find((t) => t.bookingId === booking.id);
+  const config = state.platformSettlementConfig;
+
+  const transporterCompId = booking.transporterCompanyId ?? vehicle?.ownerId;
+  const transporterComp = transporterCompId
+    ? state.companies.find((c) => c.id === transporterCompId)
+    : undefined;
+  const transporterUser =
+    (booking.transporterUserId
+      ? state.users.find((u) => u.id === booking.transporterUserId)
+      : undefined) ??
+    (transporterCompId
+      ? state.users.find((u) => u.companyId === transporterCompId && u.role === 'TRANSPORTER')
+      : undefined);
+  const transporterPayout = transporterCompId
+    ? state.payoutAccounts.find((p) => p.companyId === transporterCompId)
+    : undefined;
+
+  const consignorComp = load ? state.companies.find((c) => c.id === load.consignorId) : undefined;
+  const consignorUser = load
+    ? state.users.find((u) => u.companyId === load.consignorId && u.role === 'CONSIGNOR')
+    : undefined;
+  const consignorPayout = load
+    ? state.payoutAccounts.find((p) => p.companyId === load.consignorId)
+    : undefined;
+
+  const { ownerContactName, ownerPhone } = resolveBookingOwnerContact(state, booking, vehicle);
+  const driverRecord = booking.driverId
+    ? state.drivers.find((d) => d.id === booking.driverId)
+    : undefined;
+  const driverName = booking.driverName ?? driverRecord?.name ?? vehicle?.driverName;
+  const driverPhone = booking.driverPhone ?? driverRecord?.phone ?? vehicle?.driverPhone;
+
+  const canRevealOtherPartyPhones =
+    Boolean(booking.advancePaid) ||
+    viewerRole === 'ADMIN' ||
+    viewerRole === 'TRANSPORTER' ||
+    viewerRole === 'TRUCK_OWNER' ||
+    viewerRole === 'DRIVER';
+
+  const consignorPhone = consignorPayout?.mobileNumber ?? consignorUser?.phone;
+  const consignorWhatsapp = consignorPayout?.whatsappNumber ?? consignorPhone;
+  const transporterPhone = transporterPayout?.mobileNumber ?? transporterUser?.phone ?? ownerPhone;
+  const transporterWhatsapp = transporterPayout?.whatsappNumber ?? transporterPhone;
+
+  const challanUploaded = Boolean(booking.challanUploadedAt || trip?.challanUploadedAt);
+  const paymentState: BookingDispatchDossier['paymentState'] = booking.preLoadingCancelledAt
+    ? booking.refundStatus === 'REFUNDED'
+      ? 'ADVANCE_REFUNDED'
+      : 'PRE_LOADING_CANCELLED_REFUND_PENDING'
+    : booking.advanceReleased
+    ? 'ADVANCE_RELEASED'
+    : booking.advancePaid && challanUploaded
+    ? 'CHALLAN_UPLOADED_READY_TO_RELEASE'
+    : booking.advancePaid
+    ? 'ADVANCE_HELD_BY_ADMIN'
+    : 'AWAITING_ADVANCE';
+
+  const statusSummaryMap: Record<BookingDispatchDossier['paymentState'], string> = {
+    AWAITING_ADVANCE: 'Bid accepted — awaiting Consignor advance payment to Admin Escrow.',
+    ADVANCE_HELD_BY_ADMIN:
+      'Advance paid & held by Golden Wheels Admin. Released after truck loads at factory & Challan is uploaded.',
+    CHALLAN_UPLOADED_READY_TO_RELEASE:
+      'Factory Loading Challan uploaded. Ready for Admin verification & net advance release.',
+    ADVANCE_RELEASED: 'Factory Loading Challan verified & Net Advance released by Admin.',
+    PRE_LOADING_CANCELLED_REFUND_PENDING:
+      'Pre-loading truck assignment cancelled. Load reopened for bidding; Admin advance refund pending.',
+    ADVANCE_REFUNDED:
+      'Pre-loading cancellation settled — 100% advance refunded by Admin to Consignor.',
+  };
+
+  const { commissionPaise, netAdvancePayablePaise, ruleLabel } = computeCommissionBreakdown(
+    config,
+    booking
+  );
+  const advPct = bookingAdvancePercent(booking);
+  const depositEntry = state.escrowEntries.find(
+    (e) => e.bookingId === booking.id && e.type === 'DEPOSIT'
+  );
+
+  const factoryLabel =
+    load?.factoryName ||
+    booking.challanFactoryName ||
+    trip?.challanFactoryName ||
+    `${load?.consignorName || 'Consignor'} Loading Gate`;
+  const routeLine = load ? `${load.originCity} → ${load.destCity}` : 'Freight Route';
+  const truckLine = vehicle ? `${vehicle.regNo} (${vehicle.category})` : 'Pending Truck Assignment';
+
+  const curtailedLines: string[] = [];
+  if (viewerRole === 'DRIVER') {
+    curtailedLines.push(
+      `*GOLDEN WHEELS DRIVER TRIP PASS* (${booking.code})`,
+      `Truck: ${truckLine}`,
+      `Cargo: ${load?.material || 'Cargo'} · ${load?.weightMt ?? 0} MT`,
+      `Factory Loading Point: ${factoryLabel} — ${load?.originAddress || load?.originCity || ''}`,
+      `Destination: ${load?.destAddress || load?.destCity || ''}`,
+      `Consignor: ${load?.consignorName || 'Shipper'}${consignorPhone ? ` (${consignorPhone})` : ''}`,
+      `Consignee: ${load?.consigneeName || 'Receiver'}${load?.consigneePhone ? ` (${load.consigneePhone})` : ''}`,
+      `Fleet Owner: ${ownerContactName} (${ownerPhone})`,
+      `Admin Support: ${config.adminSupportPhone}`,
+      `Action: Tap "Reached Loading Point" & scan Factory Loading Challan upon loading.`
+    );
+  } else if (viewerRole === 'CONSIGNOR') {
+    curtailedLines.push(
+      `*GOLDEN WHEELS DISPATCH BRIEF & ESCROW RECEIPT*`,
+      `Booking: ${booking.code} (${load?.code || ''})`,
+      `Status: ${statusSummaryMap[paymentState]}`,
+      `Advance Held by Admin: ${formatRupeesShort(booking.advancePaise)} (${advPct}% of ${formatRupeesShort(booking.agreedPaise)})${depositEntry ? ` · Receipt: ${depositEntry.paymentRef}` : ''}`,
+      `Truck: ${truckLine}`,
+      `Factory Loading: ${factoryLabel}, ${load?.originAddress || load?.originCity || ''}`,
+      `Destination: ${load?.destCity || ''} — ${load?.destAddress || ''}`,
+      `Consignor: ${load?.consignorName || ''} | Consignee: ${load?.consigneeName || 'Consignee'}${load?.consigneePhone ? ` (${load.consigneePhone})` : ''}`,
+      `Transporter/Owner: ${transporterComp?.name || ownerContactName}${canRevealOtherPartyPhones ? ` (${ownerPhone})` : ' (unlocks on payment)'}`,
+      `Driver: ${driverName || 'Assigned at dispatch'}${canRevealOtherPartyPhones && driverPhone ? ` (${driverPhone})` : ''}`,
+      `Admin Desk: ${config.adminWhatsappPhone}`
+    );
+  } else if (viewerRole === 'TRANSPORTER' || viewerRole === 'TRUCK_OWNER') {
+    curtailedLines.push(
+      `*GOLDEN WHEELS WORK ORDER & ESCROW ADVICE*`,
+      `Booking: ${booking.code} (${load?.code || ''})`,
+      `Route: ${routeLine} (${load?.distanceKm ?? 0} km)`,
+      `Factory Loading Point: ${factoryLabel}, ${load?.originAddress || load?.originCity || ''}`,
+      `Destination: ${load?.destAddress || load?.destCity || ''}`,
+      `Consignor: ${load?.consignorName || ''} (${consignorPhone || 'N/A'})`,
+      `Consignee: ${load?.consigneeName || 'Receiver'} (${load?.consigneePhone || consignorPhone || 'N/A'})`,
+      `Agreed Freight: ${formatRupeesShort(booking.agreedPaise)} · Admin-Held Advance: ${formatRupeesShort(booking.advancePaise)}`,
+      `Golden Wheels Commission (${ruleLabel}): ${formatRupeesShort(commissionPaise)} · Net Advance After Factory Challan: ${formatRupeesShort(netAdvancePayablePaise)}`,
+      `Admin Desk: ${config.adminWhatsappPhone}`
+    );
+  } else {
+    curtailedLines.push(
+      `*GOLDEN WHEELS ADMIN ESCROW & DISPATCH RECORD*`,
+      `Booking: ${booking.code} (${load?.code || ''}) · ${routeLine}`,
+      `Receipt: ${depositEntry?.paymentRef || 'Pending'} · Advance Held: ${formatRupeesShort(booking.advancePaise)} · Commission (${ruleLabel}): ${formatRupeesShort(commissionPaise)} · Net Release: ${formatRupeesShort(netAdvancePayablePaise)}`,
+      `Truck: ${truckLine} · Driver: ${driverName || 'Pending'} (${driverPhone || 'N/A'})`,
+      `Consignor: ${load?.consignorName || ''} (${consignorPhone || 'N/A'}) · Payout: ${resolvePayoutMaskedSummary(consignorPayout) || 'Not linked'}`,
+      `Transporter: ${transporterComp?.name || ownerContactName} (${transporterPhone || 'N/A'}) · Payout: ${resolvePayoutMaskedSummary(transporterPayout) || 'Not linked'}`,
+      `Challan: ${challanUploaded ? `Uploaded (${booking.challanNo || trip?.challanNo || 'Scanned'})` : 'Pending Factory Challan'}`
+    );
+  }
+
+  return {
+    bookingId: booking.id,
+    bookingCode: booking.code,
+    loadId: booking.loadId,
+    loadCode: load?.code || '',
+    tripId: trip?.id,
+    viewerRole,
+    statusSummary: statusSummaryMap[paymentState],
+    paymentState,
+    route: {
+      originCity: load?.originCity || '',
+      originAddress: load?.originAddress || '',
+      factoryName: load?.factoryName,
+      destCity: load?.destCity || '',
+      destAddress: load?.destAddress || '',
+      distanceKm: load?.distanceKm ?? 0,
+      material: load?.material || '',
+      weightMt: load?.weightMt ?? 0,
+      vehicleType: load?.vehicleType || '',
+      loadingAt: load?.loadingAt || booking.createdAt,
+    },
+    truck: {
+      vehicleId: vehicle?.id,
+      regNo: vehicle?.regNo,
+      category: vehicle?.category,
+      capacityMt: vehicle?.capacityMt,
+    },
+    parties: {
+      consignor: {
+        companyId: load?.consignorId || '',
+        name: consignorComp?.name || load?.consignorName || 'Consignor',
+        mobile: canRevealOtherPartyPhones || viewerRole === 'CONSIGNOR' ? consignorPhone : undefined,
+        whatsapp:
+          canRevealOtherPartyPhones || viewerRole === 'CONSIGNOR' ? consignorWhatsapp : undefined,
+        hasLinkedPayoutAccount: Boolean(consignorPayout),
+        payoutMasked: resolvePayoutMaskedSummary(consignorPayout),
+      },
+      consignee: {
+        name: load?.consigneeName,
+        mobile: canRevealOtherPartyPhones || viewerRole === 'CONSIGNOR' ? load?.consigneePhone : undefined,
+        whatsapp:
+          canRevealOtherPartyPhones || viewerRole === 'CONSIGNOR' ? load?.consigneePhone : undefined,
+        destinationAddress: load?.destAddress || load?.destCity || '',
+      },
+      transporter: {
+        companyId: transporterCompId,
+        name: transporterComp?.name || ownerContactName,
+        mobile: canRevealOtherPartyPhones ? transporterPhone : undefined,
+        whatsapp: canRevealOtherPartyPhones ? transporterWhatsapp : undefined,
+        hasLinkedPayoutAccount: Boolean(transporterPayout),
+        payoutMasked: resolvePayoutMaskedSummary(transporterPayout),
+      },
+      truckOwner: {
+        name: ownerContactName,
+        mobile: canRevealOtherPartyPhones ? ownerPhone : undefined,
+        whatsapp: canRevealOtherPartyPhones ? ownerPhone : undefined,
+      },
+      driver: {
+        id: booking.driverId ?? driverRecord?.id,
+        name: driverName,
+        mobile: canRevealOtherPartyPhones ? driverPhone : undefined,
+        whatsapp: canRevealOtherPartyPhones ? driverPhone : undefined,
+        gatePassPath:
+          viewerRole === 'ADMIN' ||
+          viewerRole === 'TRANSPORTER' ||
+          viewerRole === 'TRUCK_OWNER' ||
+          viewerRole === 'DRIVER'
+            ? booking.driverPassPath
+            : undefined,
+      },
+      admin: {
+        companyName: config.adminCompanyName,
+        mobile: config.adminSupportPhone,
+        whatsapp: config.adminWhatsappPhone,
+        collectionUpiId: config.adminUpiId,
+        collectionBankSummary: `${config.adminBankName} (${config.adminAccountMasked} · IFSC ${config.adminIfsc})`,
+      },
+    },
+    financials:
+      viewerRole === 'DRIVER'
+        ? undefined
+        : {
+            agreedPaise: booking.agreedPaise,
+            advancePercent: advPct,
+            advancePaise: booking.advancePaise,
+            balancePaise: booking.balancePaise,
+            commissionPaise: booking.adminCommissionPaise ?? commissionPaise,
+            commissionRuleLabel: ruleLabel,
+            netAdvancePayablePaise: booking.advanceNetReleasedPaise ?? netAdvancePayablePaise,
+            advancePaid: booking.advancePaid,
+            advanceHeldByAdmin: Boolean(booking.advanceHeldByAdmin ?? (booking.advancePaid && !booking.advanceReleased && !booking.preLoadingCancelledAt)),
+            advanceReleased: Boolean(booking.advanceReleased),
+            advanceReleasedAt: booking.advanceReleasedAt,
+            advanceReleaseRef: booking.advanceReleaseRef,
+            balanceReleased: booking.balanceReleased,
+            refundStatus: booking.refundStatus ?? 'NONE',
+            refundAmountPaise: booking.refundAmountPaise,
+            refundRef: booking.refundRef,
+            refundedAt: booking.refundedAt,
+          },
+    challan: {
+      uploaded: challanUploaded,
+      challanNo: booking.challanNo ?? trip?.challanNo,
+      factoryName: booking.challanFactoryName ?? trip?.challanFactoryName ?? load?.factoryName,
+      loadedMt: booking.challanLoadedMt ?? trip?.challanLoadedMt,
+      fileKey: booking.challanFileKey ?? trip?.challanFileKey,
+      previewDataUrl: booking.challanPreviewDataUrl ?? trip?.challanPreviewDataUrl,
+      mimeType: booking.challanMimeType ?? trip?.challanMimeType,
+      uploadedAt: booking.challanUploadedAt ?? trip?.challanUploadedAt,
+      uploadedByRole: booking.challanUploadedByRole ?? trip?.challanUploadedByRole,
+      uploadedByName: booking.challanUploadedByName ?? trip?.challanUploadedByName,
+    },
+    truckReachedLoadingAt: booking.truckReachedLoadingAt ?? trip?.reachedLoadingAt,
+    cancellation: booking.preLoadingCancelledAt
+      ? {
+          cancelledAt: booking.preLoadingCancelledAt,
+          reason: booking.preLoadingCancelReason || 'Pre-loading cancellation',
+          note: booking.preLoadingCancelNote,
+        }
+      : undefined,
+    dispatches: booking.whatsappDispatches ?? [],
+    curtailedMessageText: curtailedLines.join('\n'),
+  };
+}
+
+function appendWhatsAppDispatchRecord(
+  booking: Booking,
+  entry: Omit<WhatsAppDispatchRecord, 'id' | 'createdAt'>
+): WhatsAppDispatchRecord {
+  if (!Array.isArray(booking.whatsappDispatches)) {
+    booking.whatsappDispatches = [];
+  }
+  const rec: WhatsAppDispatchRecord = {
+    id: `wad-${crypto.randomUUID().slice(0, 8)}`,
+    ...entry,
+    createdAt: new Date().toISOString(),
+  };
+  booking.whatsappDispatches.unshift(rec);
+  return rec;
+}
+
+function appendDispatchRecordsForCapture(
+  state: DatabaseState,
+  booking: Booking,
+  load: Load | undefined,
+  vehicle: Vehicle | undefined,
+  paymentId: string
+) {
+  const config = state.platformSettlementConfig;
+  const advPct = bookingAdvancePercent(booking);
+  const { commissionPaise, netAdvancePayablePaise } = computeCommissionBreakdown(config, booking);
+  const { ownerContactName, ownerPhone } = resolveBookingOwnerContact(state, booking, vehicle);
+  const transporterCompId = booking.transporterCompanyId ?? vehicle?.ownerId;
+  const transporterComp = transporterCompId
+    ? state.companies.find((c) => c.id === transporterCompId)
+    : undefined;
+  const transporterUser = transporterCompId
+    ? state.users.find((u) => u.companyId === transporterCompId && u.role === 'TRANSPORTER')
+    : undefined;
+  const consignorUser = load
+    ? state.users.find((u) => u.companyId === load.consignorId && u.role === 'CONSIGNOR')
+    : undefined;
+  const consignorPayout = load
+    ? state.payoutAccounts.find((p) => p.companyId === load.consignorId)
+    : undefined;
+  const transporterPayout = transporterCompId
+    ? state.payoutAccounts.find((p) => p.companyId === transporterCompId)
+    : undefined;
+
+  const routeStr = load ? `${load.originCity} → ${load.destCity}` : 'Corridor';
+  const factoryStr = load?.factoryName || load?.originAddress || load?.originCity || 'Factory Gate';
+  const truckStr = vehicle ? `${vehicle.regNo} (${vehicle.category})` : 'Pending assignment';
+
+  appendWhatsAppDispatchRecord(booking, {
+    kind: 'ADVANCE_PAID_TO_ADMIN',
+    recipientRole: 'ADMIN',
+    recipientName: config.adminCompanyName,
+    recipientPhone: config.adminWhatsappPhone,
+    summaryTitle: `Payment Receipt ${paymentId} · ${booking.code}`,
+    messagePreview: `Consignor ${load?.consignorName || ''} paid ${formatRupeesShort(booking.advancePaise)} (${advPct}%) to Admin Escrow (${config.adminUpiId}). Route: ${routeStr}. Truck: ${truckStr}. Hold until Factory Challan uploaded.`,
+  });
+
+  appendWhatsAppDispatchRecord(booking, {
+    kind: 'ADVANCE_PAID_TO_ADMIN',
+    recipientRole: 'TRANSPORTER',
+    recipientName: transporterComp?.name || ownerContactName,
+    recipientPhone: transporterPayout?.whatsappNumber || transporterUser?.phone || ownerPhone,
+    summaryTitle: `Consignor Payment Receipt (${booking.code})`,
+    messagePreview: `Bid accepted & ${formatRupeesShort(booking.advancePaise)} held by Admin (${paymentId}). Factory: ${factoryStr} → ${load?.destAddress || load?.destCity || ''}. Net release after commission (${formatRupeesShort(commissionPaise)}): ${formatRupeesShort(netAdvancePayablePaise)} upon Factory Challan upload.`,
+  });
+
+  appendWhatsAppDispatchRecord(booking, {
+    kind: 'ADVANCE_PAID_TO_ADMIN',
+    recipientRole: 'TRUCK_OWNER',
+    recipientName: ownerContactName,
+    recipientPhone: ownerPhone,
+    summaryTitle: `Escrow Advance Confirmed · ${truckStr}`,
+    messagePreview: `Admin holds ${formatRupeesShort(booking.advancePaise)} (${paymentId}) for ${routeStr}. Reach Factory: ${factoryStr} and ensure Driver/Transporter uploads Loading Challan for release.`,
+  });
+
+  if (load) {
+    appendWhatsAppDispatchRecord(booking, {
+      kind: 'ADVANCE_PAID_TO_ADMIN',
+      recipientRole: 'CONSIGNOR',
+      recipientName: load.consignorName,
+      recipientPhone: consignorPayout?.whatsappNumber || consignorUser?.phone || '',
+      summaryTitle: `Booking Confirmed & Contacts Unlocked (${booking.code})`,
+      messagePreview: `Payment ${paymentId} (${formatRupeesShort(booking.advancePaise)}) safely held by Admin. Truck ${truckStr}. Factory: ${factoryStr} → ${load.destAddress}. Owner: ${ownerContactName} (${ownerPhone}).`,
+    });
+  }
+
+  if (booking.driverPhone || booking.driverName) {
+    appendWhatsAppDispatchRecord(booking, {
+      kind: 'DRIVER_GATE_PASS',
+      recipientRole: 'DRIVER',
+      recipientName: booking.driverName || 'Assigned Driver',
+      recipientPhone: booking.driverPhone || '',
+      summaryTitle: `Driver Trip Pass · ${truckStr}`,
+      messagePreview: `Load ${load?.code || ''}: ${load?.material || ''} (${load?.weightMt ?? 0} MT). Factory: ${factoryStr} → Destination: ${load?.destAddress || load?.destCity || ''}. Upload Factory Loading Challan at loading gate.`,
+    });
+  }
 }
 
 function buildSimpleZip(files: Array<{ name: string; content: string }>): Buffer {
@@ -2502,6 +3112,8 @@ function processRazorpayCapture(
   vehicleId?: string;
   message?: string;
   notif?: NotificationItem;
+  adminNotif?: NotificationItem;
+  consignorNotif?: NotificationItem;
 } {
   const expected = crypto.createHmac('sha256', getWebhookSecret()).update(rawBody).digest('hex');
   const a = Buffer.from(expected, 'utf8');
@@ -2520,116 +3132,150 @@ function processRazorpayCapture(
   }
 
   const payment = event.payload.payment.entity;
-    const out = db.transaction((state) => {
-      const existing = state.escrowEntries.find((e) => e.paymentRef === payment.id);
-      if (existing) {
-        return { ok: true, duplicate: true, bookingId: existing.bookingId };
-      }
+  const out = db.transaction((state) => {
+    const existing = state.escrowEntries.find((e) => e.paymentRef === payment.id);
+    if (existing) {
+      return { ok: true, duplicate: true, bookingId: existing.bookingId };
+    }
 
-      const booking = state.bookings.find((bk) => bk.razorpayOrderId === payment.order_id);
-      if (!booking) {
-        return { ok: false, message: 'Booking order not found.' };
-      }
+    const booking = state.bookings.find((bk) => bk.razorpayOrderId === payment.order_id);
+    if (!booking) {
+      return { ok: false, message: 'Booking order not found.' };
+    }
 
-      const advPct = bookingAdvancePercent(booking);
-      booking.advancePaid = true;
-      state.escrowEntries.unshift({
-        id: `esc-${crypto.randomUUID().slice(0, 8)}`,
+    const advPct = bookingAdvancePercent(booking);
+    booking.advancePaid = true;
+    booking.advanceHeldByAdmin = true;
+    booking.advanceReleased = false;
+    booking.refundStatus = 'NONE';
+
+    state.escrowEntries.unshift({
+      id: `esc-${crypto.randomUUID().slice(0, 8)}`,
+      bookingId: booking.id,
+      bookingCode: booking.code,
+      type: 'DEPOSIT',
+      amountPaise: booking.advancePaise,
+      paymentRef: payment.id,
+      note: `${advPct}% advance deposit held by Golden Wheels Admin (verified via Razorpay HMAC webhook; releases after Factory Loading Challan)`,
+      createdAt: new Date().toISOString(),
+    });
+
+    const load = state.loads.find((l) => l.id === booking.loadId);
+    if (load && (load.status === 'OPEN' || load.status === 'NEGOTIATING')) {
+      load.status = 'BOOKED';
+    }
+
+    const vehicle = booking.vehicleId
+      ? state.vehicles.find((v) => v.id === booking.vehicleId)
+      : undefined;
+    if (vehicle) {
+      markVehicleEngaged(vehicle, booking, load);
+    }
+
+    let trip = state.trips.find((t) => t.bookingId === booking.id);
+    if (!trip && booking.vehicleId) {
+      trip = {
+        id: `trip-${crypto.randomUUID().slice(0, 8)}`,
         bookingId: booking.id,
-        bookingCode: booking.code,
-        type: 'DEPOSIT',
-        amountPaise: booking.advancePaise,
-        paymentRef: payment.id,
-        note: `${advPct}% advance deposit verified via Razorpay HMAC webhook`,
+        vehicleId: booking.vehicleId,
+        etaText: 'Awaiting factory loading & challan upload',
+        milestones: [
+          {
+            key: 'LOADED',
+            label: 'Loaded at Factory',
+            location: load?.factoryName || load?.originCity || 'Origin',
+          },
+          { key: 'IN_TRANSIT', label: 'In Transit', location: 'National Highway Corridor' },
+          { key: 'BORDER_CROSSED', label: 'Crossed State Border', location: 'Interstate Checkpost' },
+          {
+            key: 'AT_DESTINATION',
+            label: 'Reached Destination City',
+            location: load?.destCity ?? 'Destination',
+          },
+          {
+            key: 'DELIVERED',
+            label: 'Delivered & POD Signed',
+            location: load?.destAddress ?? 'Consignee Gate',
+          },
+        ],
+        pings: [],
+      };
+      state.trips.unshift(trip);
+    }
+
+    if (trip && !booking.driverPassPath) {
+      booking.driverPassPath = `/driver-pass/${createDriverPassToken(
+        booking.id,
+        trip.id,
+        booking.driverPhone
+      )}`;
+    }
+
+    appendDispatchRecordsForCapture(state, booking, load, vehicle, payment.id);
+
+    const transporterCompId = booking.transporterCompanyId ?? vehicle?.ownerId;
+    if (load && transporterCompId) {
+      const compObj = state.companies.find((c) => c.id === transporterCompId);
+      if (!Array.isArray(state.negotiationMessages)) state.negotiationMessages = [];
+      state.negotiationMessages.push({
+        id: `nmsg-${crypto.randomUUID().slice(0, 8)}`,
+        loadId: load.id,
+        transporterCompanyId: transporterCompId,
+        transporterName: compObj?.name || 'Transporter',
+        senderId: 'system',
+        senderName: 'Golden Wheels Escrow',
+        senderRole: 'ADMIN',
+        kind: 'SYSTEM',
+        text: `${advPct}% Escrow advance paid to Admin (${booking.code}, Receipt ${payment.id}). Held by Admin until truck loads at factory & Loading Challan is uploaded.`,
+        amountPaise: booking.agreedPaise,
+        advancePercent: advPct,
+        vehicleRegNo: vehicle?.regNo,
         createdAt: new Date().toISOString(),
       });
+    }
 
-      const load = state.loads.find((l) => l.id === booking.loadId);
-      if (load && (load.status === 'OPEN' || load.status === 'NEGOTIATING')) {
-        load.status = 'BOOKED';
-      }
-
-      const vehicle = booking.vehicleId
-        ? state.vehicles.find((v) => v.id === booking.vehicleId)
-        : undefined;
-      if (vehicle) {
-        markVehicleEngaged(vehicle, booking, load);
-      }
-
-      const hasTrip = state.trips.some((t) => t.bookingId === booking.id);
-      if (!hasTrip && booking.vehicleId) {
-        state.trips.unshift({
-          id: `trip-${crypto.randomUUID().slice(0, 8)}`,
-          bookingId: booking.id,
-          vehicleId: booking.vehicleId,
-          etaText: 'Awaiting dispatch start',
-          milestones: [
-            { key: 'LOADED', label: 'Loaded at Origin', location: load?.originCity ?? 'Origin' },
-            { key: 'IN_TRANSIT', label: 'In Transit', location: 'National Highway Corridor' },
-            { key: 'BORDER_CROSSED', label: 'Crossed State Border', location: 'Interstate Checkpost' },
-            { key: 'AT_DESTINATION', label: 'Reached Destination City', location: load?.destCity ?? 'Destination' },
-            { key: 'DELIVERED', label: 'Delivered & POD Signed', location: load?.destAddress ?? 'Consignee Gate' },
-          ],
-          pings: [],
-        });
-      }
-
-      const transporterCompId = booking.transporterCompanyId ?? vehicle?.ownerId;
-      if (load && transporterCompId) {
-        const compObj = state.companies.find((c) => c.id === transporterCompId);
-        if (!Array.isArray(state.negotiationMessages)) state.negotiationMessages = [];
-        state.negotiationMessages.push({
-          id: `nmsg-${crypto.randomUUID().slice(0, 8)}`,
-          loadId: load.id,
-          transporterCompanyId: transporterCompId,
-          transporterName: compObj?.name || 'Transporter',
-          senderId: 'system',
-          senderName: 'Golden Wheels Escrow',
-          senderRole: 'ADMIN',
-          kind: 'SYSTEM',
-          text: `${advPct}% Escrow advance paid (${booking.code}). Load ${load.code}${
-            vehicle ? ` & Truck ${vehicle.regNo}` : ''
-          } are now ENGAGED and removed from active marketplace searches.`,
-          amountPaise: booking.agreedPaise,
-          advancePercent: advPct,
-          vehicleRegNo: vehicle?.regNo,
-          createdAt: new Date().toISOString(),
-        });
-      }
-
-      const notif = pushNotification(state, {
-        role: 'TRANSPORTER',
-        companyId: transporterCompId,
-        title: `${advPct}% Escrow funded for ${booking.code}`,
-        body: booking.ownerAccepted
-          ? `Advance of ₹${Math.round(booking.advancePaise / 100).toLocaleString('en-IN')} captured. Load & assigned truck are now engaged; start dispatch.`
-          : `Advance of ₹${Math.round(booking.advancePaise / 100).toLocaleString('en-IN')} captured. Driver & Fleet Owner contacts unlocked for Consignor; confirm conditions & assign truck in Dispatch.`,
-        category: 'ESCROW',
-        targetUrl: '/transporter/dispatch',
-      });
-
-      if (load) {
-        pushNotification(state, {
-          role: 'CONSIGNOR',
-          companyId: load.consignorId,
-          title: `Payment verified & Load/Truck Engaged (${booking.code})`,
-          body: `${advPct}% Escrow advance captured. Fleet Owner & Driver mobile numbers are now unlocked and both load & truck are removed from open search.`,
-          category: 'ESCROW',
-          targetUrl: `/bookings/${booking.id}/checkout`,
-        });
-      }
-
-      return {
-        ok: true,
-        duplicate: false,
-        bookingId: booking.id,
-        loadId: booking.loadId,
-        vehicleId: booking.vehicleId,
-        notif,
-      };
+    const notif = pushNotification(state, {
+      role: 'TRANSPORTER',
+      companyId: transporterCompId,
+      title: `Payment Receipt ${payment.id} · ${booking.code}`,
+      body: `Consignor paid ${formatRupeesShort(booking.advancePaise)} (${advPct}%) to Admin Escrow. Reach loading point & upload Factory Loading Challan to release net advance.`,
+      category: 'ESCROW',
+      targetUrl: '/transporter/dispatch',
     });
-    return out;
-  }
+
+    const adminNotif = pushNotification(state, {
+      role: 'ADMIN',
+      title: `Escrow Advance Held · ${booking.code} (${payment.id})`,
+      body: `Received ${formatRupeesShort(booking.advancePaise)} from ${load?.consignorName || 'Consignor'} for ${load ? `${load.originCity} → ${load.destCity}` : booking.code}. Awaiting Factory Loading Challan before release.`,
+      category: 'ESCROW',
+      targetUrl: '/admin/escrow',
+    });
+
+    let consignorNotif: NotificationItem | undefined;
+    if (load) {
+      consignorNotif = pushNotification(state, {
+        role: 'CONSIGNOR',
+        companyId: load.consignorId,
+        title: `Payment Receipt ${payment.id} · Truck & Owner Connected (${booking.code})`,
+        body: `${advPct}% advance safely held by Golden Wheels Admin. Fleet Owner, Driver & Admin WhatsApp details unlocked.`,
+        category: 'ESCROW',
+        targetUrl: `/bookings/${booking.id}/checkout`,
+      });
+    }
+
+    return {
+      ok: true,
+      duplicate: false,
+      bookingId: booking.id,
+      loadId: booking.loadId,
+      vehicleId: booking.vehicleId,
+      notif,
+      adminNotif,
+      consignorNotif,
+    };
+  });
+  return out;
+}
 
 export function registerRoutes(app: Express) {
   // Periodic background quote-expiry & hold-release sweep (.unref so test runner exits cleanly)
@@ -4282,10 +4928,13 @@ Rules:
 
   app.post('/api/loads', requireAuth, requireRole('CONSIGNOR', 'ADMIN'), (req: AuthedRequest, res: Response) => {
     const {
+      factoryName,
       originCity,
       originAddress,
       destCity,
       destAddress,
+      consigneeName,
+      consigneePhone,
       material,
       hsn,
       weightMt,
@@ -4316,6 +4965,11 @@ Rules:
     const normalizedBehalfPhone = onBehalfOfPhone ? normalizeIndianPhone(String(onBehalfOfPhone)) : undefined;
     if (onBehalfOfPhone && !normalizedBehalfPhone) {
       res.status(400).json({ message: 'Enter a valid 10-digit Indian mobile number for the partner.' });
+      return;
+    }
+    const normalizedConsigneePhone = consigneePhone ? normalizeIndianPhone(String(consigneePhone)) : undefined;
+    if (consigneePhone && String(consigneePhone).trim() !== '' && !normalizedConsigneePhone) {
+      res.status(400).json({ message: 'Enter a valid 10-digit Indian mobile number for the consignee.' });
       return;
     }
 
@@ -4391,10 +5045,13 @@ Rules:
         code: `GW-2026-${seq}`,
         consignorId: targetCompany?.id ?? req.auth!.companyId,
         consignorName: targetCompany?.name ?? 'Consignor',
+        factoryName: factoryName ? String(factoryName).trim().slice(0, 120) : undefined,
         originCity: String(originCity).trim(),
         originAddress: String(originAddress || originCity).trim(),
         destCity: String(destCity).trim(),
         destAddress: String(destAddress || destCity).trim(),
+        consigneeName: consigneeName ? String(consigneeName).trim().slice(0, 120) : undefined,
+        consigneePhone: normalizedConsigneePhone ?? undefined,
         distanceKm: estDist,
         material: String(material).trim(),
         hsn: String(hsn || '7208').trim(),
@@ -5116,6 +5773,28 @@ Rules:
             checklistNote ||
             'Accepted Consignor bidding price & corridor booking conditions.'
           : checklistNote || undefined,
+        whatsappDispatches: [
+          {
+            id: `wad-${crypto.randomUUID().slice(0, 8)}`,
+            kind: 'BID_ACCEPTED',
+            recipientRole: 'CONSIGNOR',
+            recipientName: load.consignorName,
+            recipientPhone: '',
+            summaryTitle: `Bid Accepted (${load.code}) — Pay ${advancePercent}% Advance to Admin`,
+            messagePreview: `Accepted ${bid.transporterName} at ${formatRupeesShort(agreedPaise)}. Pay ${formatRupeesShort(advancePaise)} advance to Golden Wheels Admin Escrow to connect WhatsApp & unlock contacts.`,
+            createdAt: now,
+          },
+          {
+            id: `wad-${crypto.randomUUID().slice(0, 8)}`,
+            kind: 'BID_ACCEPTED',
+            recipientRole: 'TRANSPORTER',
+            recipientName: bid.transporterName,
+            recipientPhone: proposedVehicle?.ownerPhone || '',
+            summaryTitle: `Quote Accepted (${load.code})`,
+            messagePreview: `Quote ${formatRupeesShort(agreedPaise)} accepted for ${load.originCity} → ${load.destCity}. Advance ${formatRupeesShort(advancePaise)} will be held by Admin & released after Factory Loading Challan upload.`,
+            createdAt: now,
+          },
+        ],
         createdAt: now,
       };
       state.bookings.unshift(booking);
@@ -5711,25 +6390,31 @@ Rules:
           'Fleet Owner accepted final bidding price & dispatch conditions during vehicle assignment.';
       }
 
-      const existingTrip = state.trips.find((t) => t.bookingId === booking.id);
-      if (existingTrip) {
-        existingTrip.vehicleId = vehicle.id;
+      let assignedTrip = state.trips.find((t) => t.bookingId === booking.id);
+      if (assignedTrip) {
+        assignedTrip.vehicleId = vehicle.id;
       } else {
-        state.trips.unshift({
+        assignedTrip = {
           id: `trip-${crypto.randomUUID().slice(0, 8)}`,
           bookingId: booking.id,
           vehicleId: vehicle.id,
           etaText: 'Awaiting advance payment & dispatch start',
           milestones: [
-            { key: 'LOADED', label: 'Loaded at Origin', location: load?.originCity ?? 'Origin' },
+            { key: 'LOADED', label: 'Loaded at Factory', location: load?.factoryName || load?.originCity || 'Origin' },
             { key: 'IN_TRANSIT', label: 'In Transit', location: 'National Highway Corridor' },
             { key: 'BORDER_CROSSED', label: 'Crossed State Border', location: 'Interstate Checkpost' },
             { key: 'AT_DESTINATION', label: 'Reached Destination City', location: load?.destCity ?? 'Destination' },
             { key: 'DELIVERED', label: 'Delivered & POD Signed', location: load?.destAddress ?? 'Consignee Gate' },
           ],
           pings: [],
-        });
+        };
+        state.trips.unshift(assignedTrip);
       }
+      booking.driverPassPath = `/driver-pass/${createDriverPassToken(
+        booking.id,
+        assignedTrip.id,
+        driver.phone
+      )}`;
       return {
         status: 200,
         booking: sanitizeBookingForViewer(
@@ -5805,6 +6490,8 @@ Rules:
       });
     }
     if (result.notif) broadcastEvent('notification:new', result.notif);
+    if (result.adminNotif) broadcastEvent('notification:new', result.adminNotif);
+    if (result.consignorNotif) broadcastEvent('notification:new', result.consignorNotif);
     res.json({ received: true, duplicate: result.duplicate ?? false });
   });
 
@@ -5857,6 +6544,8 @@ Rules:
       });
     }
     if (result.notif) broadcastEvent('notification:new', result.notif);
+    if (result.adminNotif) broadcastEvent('notification:new', result.adminNotif);
+    if (result.consignorNotif) broadcastEvent('notification:new', result.consignorNotif);
     res.json({ captured: true, duplicate: result.duplicate ?? false, paymentId });
   });
 
@@ -10258,6 +10947,9 @@ Rules:
       const booking = state.bookings.find((bk) => bk.id === req.params.id);
       if (!booking) return { status: 404, message: 'Booking not found.' };
       if (!booking.advancePaid) return { status: 400, message: 'Advance has not been paid.' };
+      if (booking.preLoadingCancelledAt) {
+        return { status: 409, message: 'Cannot release balance on a pre-loading cancelled booking.' };
+      }
       if (booking.balanceReleased) return { status: 409, message: 'Balance already released.' };
       const openDispute = state.disputes.find((d) => d.bookingId === booking.id && d.status !== 'RESOLVED');
       if (openDispute) return { status: 409, message: 'Release blocked: an open dispute exists on this booking.' };
@@ -10307,12 +10999,1229 @@ Rules:
       status: load.status,
       bids: state.bids.filter((b) => b.loadId === load.id),
     }));
+    const enrichedBookings = state.bookings.map((bk) => {
+      const ld = state.loads.find((l) => l.id === bk.loadId);
+      const veh = bk.vehicleId ? state.vehicles.find((v) => v.id === bk.vehicleId) : undefined;
+      return sanitizeBookingForViewer(state, bk, veh, 'ADMIN', 'comp-admin-1');
+    });
     res.json({
       entries: state.escrowEntries,
       bidAudit,
-      bookings: state.bookings,
+      bookings: enrichedBookings,
+      platformSettlementConfig: state.platformSettlementConfig,
+      payoutAccounts: state.payoutAccounts,
     });
   });
+
+  // PAYOUT ACCOUNTS (Consignor / Transporter / Admin) & PLATFORM COMMISSION CONFIG
+  app.get('/api/payout-accounts/me', requireAuth, (req: AuthedRequest, res: Response) => {
+    const state = db.read();
+    const account =
+      state.payoutAccounts.find((p) => p.companyId === req.auth!.companyId) ?? null;
+    res.json({ account });
+  });
+
+  app.put(
+    '/api/payout-accounts/me',
+    requireAuth,
+    requireRole('CONSIGNOR', 'TRANSPORTER', 'ADMIN'),
+    (req: AuthedRequest, res: Response) => {
+      const state = db.read();
+      const existing = state.payoutAccounts.find((p) => p.companyId === req.auth!.companyId);
+      const checked = validatePayoutAccountInput(req.body ?? {}, existing);
+      if (!checked.ok) {
+        res.status(400).json({ message: checked.message });
+        return;
+      }
+
+      const saved = db.transaction((dbState) => {
+        const now = new Date().toISOString();
+        const company = dbState.companies.find((c) => c.id === req.auth!.companyId);
+        const idx = dbState.payoutAccounts.findIndex(
+          (p) => p.companyId === req.auth!.companyId
+        );
+        const next: PayoutAccount = {
+          id: existing?.id ?? `pa-${crypto.randomUUID().slice(0, 8)}`,
+          companyId: req.auth!.companyId,
+          companyName: company?.name ?? checked.accountHolderName,
+          role: req.auth!.role,
+          accountHolderName: checked.accountHolderName,
+          bankName: checked.bankName,
+          accountNumberMasked: checked.accountNumberMasked,
+          accountNumberLast4: checked.accountNumberLast4,
+          ifsc: checked.ifsc,
+          upiId: checked.upiId,
+          preferredMethod: checked.preferredMethod,
+          whatsappNumber: checked.whatsappNumber,
+          mobileNumber: checked.mobileNumber,
+          verifiedByAdmin: req.auth!.role === 'ADMIN' ? true : existing?.verifiedByAdmin ?? false,
+          verifiedAt: req.auth!.role === 'ADMIN' ? now : existing?.verifiedAt,
+          updatedAt: now,
+        };
+        if (idx >= 0) {
+          dbState.payoutAccounts[idx] = next;
+        } else {
+          dbState.payoutAccounts.unshift(next);
+        }
+        return next;
+      });
+
+      res.json({ account: saved });
+    }
+  );
+
+  app.get('/api/settlement-config/collection', requireAuth, (_req: AuthedRequest, res: Response) => {
+    const cfg = db.read().platformSettlementConfig;
+    res.json({ config: cfg });
+  });
+
+  app.get(
+    '/api/admin/settlement-config',
+    requireAuth,
+    requireRole('ADMIN'),
+    (_req: AuthedRequest, res: Response) => {
+      res.json({ config: db.read().platformSettlementConfig });
+    }
+  );
+
+  app.put(
+    '/api/admin/settlement-config',
+    requireAuth,
+    requireRole('ADMIN'),
+    (req: AuthedRequest, res: Response) => {
+      const body = req.body ?? {};
+      const current = db.read().platformSettlementConfig;
+
+      const commissionMode: CommissionMode =
+        String(body.commissionMode || current.commissionMode).toUpperCase() === 'FLAT'
+          ? 'FLAT'
+          : 'PERCENT';
+      const commissionPercent = Number(
+        body.commissionPercent ?? current.commissionPercent
+      );
+      const commissionFlatPaise = Math.round(
+        Number(body.commissionFlatPaise ?? current.commissionFlatPaise)
+      );
+      const commissionApplyBase: CommissionApplyBase =
+        String(body.commissionApplyBase || current.commissionApplyBase).toUpperCase() ===
+        'ADVANCE_AMOUNT'
+          ? 'ADVANCE_AMOUNT'
+          : 'AGREED_FREIGHT';
+
+      if (!Number.isFinite(commissionPercent) || commissionPercent < 0 || commissionPercent > 30) {
+        res.status(400).json({ message: 'Commission percentage must be between 0% and 30%.' });
+        return;
+      }
+      if (!Number.isInteger(commissionFlatPaise) || commissionFlatPaise < 0) {
+        res.status(400).json({ message: 'Flat commission must be a non-negative integer paise value.' });
+        return;
+      }
+
+      const adminUpiId = String(body.adminUpiId ?? current.adminUpiId).trim();
+      if (!/^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9]{2,32}$/.test(adminUpiId)) {
+        res.status(400).json({ message: 'Enter a valid Admin collection UPI ID.' });
+        return;
+      }
+      const adminIfsc = String(body.adminIfsc ?? current.adminIfsc).trim().toUpperCase();
+      if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(adminIfsc)) {
+        res.status(400).json({ message: 'Enter a valid 11-character IFSC code for Admin Bank.' });
+        return;
+      }
+      const adminWhatsappPhone = normalizeIndianPhone(
+        String(body.adminWhatsappPhone ?? current.adminWhatsappPhone)
+      );
+      const adminSupportPhone = normalizeIndianPhone(
+        String(body.adminSupportPhone ?? current.adminSupportPhone)
+      );
+      if (!adminWhatsappPhone || !adminSupportPhone) {
+        res.status(400).json({ message: 'Enter valid 10-digit Indian mobile numbers for Admin WhatsApp & Support.' });
+        return;
+      }
+
+      let adminAccountMasked = current.adminAccountMasked;
+      if (body.adminAccountNumber && String(body.adminAccountNumber).trim() !== '') {
+        const digits = String(body.adminAccountNumber).replace(/[^\d]/g, '');
+        if (digits.length < 6 || digits.length > 20) {
+          res.status(400).json({ message: 'Admin bank account number must be 6 to 20 digits.' });
+          return;
+        }
+        adminAccountMasked = `••••${digits.slice(-4)}`;
+      }
+
+      const updated = db.transaction((state) => {
+        const next: PlatformSettlementConfig = {
+          commissionMode,
+          commissionPercent: Number(commissionPercent.toFixed(2)),
+          commissionFlatPaise,
+          commissionApplyBase,
+          adminCompanyName:
+            String(body.adminCompanyName ?? current.adminCompanyName).trim().slice(0, 120) ||
+            current.adminCompanyName,
+          adminWhatsappPhone,
+          adminSupportPhone,
+          adminUpiId,
+          adminBankName:
+            String(body.adminBankName ?? current.adminBankName).trim().slice(0, 80) ||
+            current.adminBankName,
+          adminAccountHolder:
+            String(body.adminAccountHolder ?? current.adminAccountHolder).trim().slice(0, 120) ||
+            current.adminAccountHolder,
+          adminAccountMasked,
+          adminIfsc,
+          updatedAt: new Date().toISOString(),
+        };
+        state.platformSettlementConfig = next;
+        const actor = state.users.find((u) => u.id === req.auth!.sub);
+        state.auditLogs.unshift({
+          id: `aud-${crypto.randomUUID().slice(0, 8)}`,
+          actorId: req.auth!.sub,
+          actorName: actor?.name ?? 'Admin',
+          action: 'PLATFORM_SETTLEMENT_CONFIG_UPDATED',
+          entity: 'PlatformSettlementConfig',
+          entityId: 'global',
+          meta: {
+            commissionMode: next.commissionMode,
+            commissionPercent: next.commissionPercent,
+            commissionFlatPaise: next.commissionFlatPaise,
+            adminUpiId: next.adminUpiId,
+          },
+          createdAt: next.updatedAt,
+        });
+        return next;
+      });
+
+      res.json({ config: updated });
+    }
+  );
+
+  app.get(
+    '/api/admin/payout-accounts',
+    requireAuth,
+    requireRole('ADMIN'),
+    (_req: AuthedRequest, res: Response) => {
+      const state = db.read();
+      const accountByComp = new Map(state.payoutAccounts.map((p) => [p.companyId, p]));
+      const userRoleByComp = new Map<string, Role>();
+      for (const u of state.users) {
+        if (!userRoleByComp.has(u.companyId)) {
+          userRoleByComp.set(u.companyId, u.role);
+        }
+      }
+      const rows = state.companies
+        .filter((c) => c.id !== 'comp-admin-1')
+        .map((c) => ({
+          companyId: c.id,
+          companyName: c.name,
+          city: c.city,
+          kyc: c.kyc,
+          role: userRoleByComp.get(c.id) ?? 'TRANSPORTER',
+          account: accountByComp.get(c.id) ?? null,
+        }));
+      res.json({ items: rows });
+    }
+  );
+
+  app.post(
+    '/api/admin/payout-accounts/:companyId',
+    requireAuth,
+    requireRole('ADMIN'),
+    (req: AuthedRequest, res: Response) => {
+      const state = db.read();
+      const company = state.companies.find((c) => c.id === req.params.companyId);
+      if (!company) {
+        res.status(404).json({ message: 'Company not found.' });
+        return;
+      }
+      const existing = state.payoutAccounts.find((p) => p.companyId === company.id);
+      const checked = validatePayoutAccountInput(req.body ?? {}, existing);
+      if (!checked.ok) {
+        res.status(400).json({ message: checked.message });
+        return;
+      }
+
+      const compUser = state.users.find((u) => u.companyId === company.id);
+      const targetRole: Role = existing?.role ?? compUser?.role ?? 'TRANSPORTER';
+
+      const saved = db.transaction((dbState) => {
+        const now = new Date().toISOString();
+        const idx = dbState.payoutAccounts.findIndex((p) => p.companyId === company.id);
+        const next: PayoutAccount = {
+          id: existing?.id ?? `pa-${crypto.randomUUID().slice(0, 8)}`,
+          companyId: company.id,
+          companyName: company.name,
+          role: targetRole,
+          accountHolderName: checked.accountHolderName,
+          bankName: checked.bankName,
+          accountNumberMasked: checked.accountNumberMasked,
+          accountNumberLast4: checked.accountNumberLast4,
+          ifsc: checked.ifsc,
+          upiId: checked.upiId,
+          preferredMethod: checked.preferredMethod,
+          whatsappNumber: checked.whatsappNumber ?? compUser?.phone,
+          mobileNumber: checked.mobileNumber ?? compUser?.phone,
+          verifiedByAdmin: req.body?.verifiedByAdmin !== false,
+          verifiedAt: now,
+          updatedAt: now,
+        };
+        if (idx >= 0) {
+          dbState.payoutAccounts[idx] = next;
+        } else {
+          dbState.payoutAccounts.unshift(next);
+        }
+        const actor = dbState.users.find((u) => u.id === req.auth!.sub);
+        dbState.auditLogs.unshift({
+          id: `aud-${crypto.randomUUID().slice(0, 8)}`,
+          actorId: req.auth!.sub,
+          actorName: actor?.name ?? 'Admin',
+          action: 'ADMIN_LINKED_PAYOUT_ACCOUNT',
+          entity: 'PayoutAccount',
+          entityId: next.id,
+          meta: {
+            companyId: company.id,
+            companyName: company.name,
+            preferredMethod: next.preferredMethod,
+            upiId: next.upiId,
+            accountNumberMasked: next.accountNumberMasked,
+          },
+          createdAt: now,
+        });
+        return next;
+      });
+
+      res.json({ account: saved });
+    }
+  );
+
+  // ROLE-CURTAILED WHATSAPP DISPATCH DOSSIER & DRIVER GATE PASS
+  app.get('/api/bookings/:id/dossier', requireAuth, (req: AuthedRequest, res: Response) => {
+    const state = db.read();
+    const booking = state.bookings.find((bk) => bk.id === req.params.id);
+    if (!booking) {
+      res.status(404).json({ message: 'Booking not found.' });
+      return;
+    }
+    const load = state.loads.find((l) => l.id === booking.loadId);
+    const vehicle = booking.vehicleId
+      ? state.vehicles.find((v) => v.id === booking.vehicleId)
+      : undefined;
+
+    if (req.auth!.role === 'CONSIGNOR' && load?.consignorId !== req.auth!.companyId) {
+      res.status(403).json({ message: 'Forbidden: booking belongs to another consignor.' });
+      return;
+    }
+    if (
+      req.auth!.role === 'TRANSPORTER' &&
+      booking.transporterCompanyId !== req.auth!.companyId &&
+      vehicle?.ownerId !== req.auth!.companyId
+    ) {
+      res.status(403).json({ message: 'Forbidden: booking belongs to another transporter.' });
+      return;
+    }
+
+    const viewerRole: DispatchRecipientRole =
+      req.auth!.role === 'ADMIN'
+        ? 'ADMIN'
+        : req.auth!.role === 'CONSIGNOR'
+        ? 'CONSIGNOR'
+        : 'TRANSPORTER';
+
+    res.json({
+      dossier: buildRoleCurtailedDossier(state, booking, viewerRole, req.auth!.companyId),
+    });
+  });
+
+  app.post(
+    '/api/bookings/:id/driver-pass',
+    requireAuth,
+    requireRole('TRANSPORTER', 'ADMIN'),
+    (req: AuthedRequest, res: Response) => {
+      const out = db.transaction((state) => {
+        const booking = state.bookings.find((bk) => bk.id === req.params.id);
+        if (!booking) return { status: 404, message: 'Booking not found.' };
+        const vehicle = booking.vehicleId
+          ? state.vehicles.find((v) => v.id === booking.vehicleId)
+          : undefined;
+        if (
+          req.auth!.role === 'TRANSPORTER' &&
+          booking.transporterCompanyId !== req.auth!.companyId &&
+          vehicle?.ownerId !== req.auth!.companyId
+        ) {
+          return { status: 403, message: 'Forbidden: booking belongs to another transporter.' };
+        }
+        const trip = state.trips.find((t) => t.bookingId === booking.id);
+        if (!trip) {
+          return {
+            status: 400,
+            message: 'Assign a verified truck & driver first to issue a Driver Gate Pass.',
+          };
+        }
+        const token = createDriverPassToken(booking.id, trip.id, booking.driverPhone);
+        const driverPassPath = `/driver-pass/${token}`;
+        booking.driverPassPath = driverPassPath;
+        return { status: 200, driverPassPath, token, bookingId: booking.id, tripId: trip.id };
+      });
+
+      if ('message' in out) {
+        res.status(out.status).json({ message: out.message });
+        return;
+      }
+      res.json(out);
+    }
+  );
+
+  app.get('/api/driver-pass/:token', (req: Request, res: Response) => {
+    const state = db.read();
+    const verified = verifyDriverPassToken(req.params.token, state);
+    if (!verified) {
+      res.status(404).json({ message: 'Invalid or expired Driver Gate Pass link.' });
+      return;
+    }
+    const { booking, trip } = verified;
+    const dossier = buildRoleCurtailedDossier(state, booking, 'DRIVER', '');
+    res.json({
+      dossier,
+      trip: {
+        id: trip.id,
+        bookingId: trip.bookingId,
+        startedAt: trip.startedAt,
+        deliveredAt: trip.deliveredAt,
+        reachedLoadingAt: trip.reachedLoadingAt,
+        etaText: trip.etaText,
+        challanUploadedAt: trip.challanUploadedAt,
+        challanNo: trip.challanNo,
+        podFileKey: trip.podFileKey,
+        milestones: trip.milestones,
+      },
+    });
+  });
+
+  app.post('/api/driver-pass/:token/loading-arrival', (req: Request, res: Response) => {
+    const out = db.transaction((state) => {
+      const verified = verifyDriverPassToken(req.params.token, state);
+      if (!verified) return { status: 404, message: 'Invalid or expired Driver Gate Pass.' };
+      const { booking, trip, load, vehicle } = verified;
+      const now = new Date().toISOString();
+      booking.truckReachedLoadingAt = booking.truckReachedLoadingAt ?? now;
+      trip.reachedLoadingAt = trip.reachedLoadingAt ?? now;
+      trip.etaText = `Arrived at ${load?.factoryName || load?.originCity || 'Loading Gate'} · Awaiting Loading Challan`;
+
+      const actorName = booking.driverName || 'Assigned Driver';
+      const notifConsignor = load
+        ? pushNotification(state, {
+            role: 'CONSIGNOR',
+            companyId: load.consignorId,
+            title: `Truck ${vehicle?.regNo || ''} reached loading point`,
+            body: `${actorName} checked in at ${load.factoryName || load.originAddress}.`,
+            category: 'TRIP',
+            targetUrl: `/trips/${trip.id}`,
+          })
+        : undefined;
+      const notifTransporter = pushNotification(state, {
+        role: 'TRANSPORTER',
+        companyId: booking.transporterCompanyId ?? vehicle?.ownerId,
+        title: `Driver checked in at loading gate (${booking.code})`,
+        body: `${actorName} arrived for loading. Scan & upload Factory Loading Challan once loaded.`,
+        category: 'TRIP',
+        targetUrl: '/transporter/dispatch',
+      });
+      return { status: 200, trip, booking, notifConsignor, notifTransporter };
+    });
+
+    if ('message' in out) {
+      res.status(out.status).json({ message: out.message });
+      return;
+    }
+    broadcastEvent('trip:ping', out.trip);
+    broadcastEvent('booking:updated', { bookingId: out.booking.id });
+    if (out.notifConsignor) broadcastEvent('notification:new', out.notifConsignor);
+    broadcastEvent('notification:new', out.notifTransporter);
+    res.json({ ok: true, reachedLoadingAt: out.trip.reachedLoadingAt });
+  });
+
+  function applyChallanUploadToState(
+    state: DatabaseState,
+    params: {
+      booking: Booking;
+      trip: Trip;
+      load?: Load;
+      vehicle?: Vehicle;
+      challanNo?: string;
+      factoryName?: string;
+      loadedMt?: number;
+      uploadedByRole: 'DRIVER' | 'TRANSPORTER' | 'ADMIN';
+      uploadedByName: string;
+      validatedDoc: {
+        fileName: string;
+        mimeType: string;
+        previewDataUrl?: string;
+      };
+    }
+  ) {
+    const {
+      booking,
+      trip,
+      load,
+      vehicle,
+      challanNo,
+      factoryName,
+      loadedMt,
+      uploadedByRole,
+      uploadedByName,
+      validatedDoc,
+    } = params;
+    const now = new Date().toISOString();
+    const resolvedFactory =
+      factoryName?.trim() || load?.factoryName || load?.originAddress || 'Factory Loading Gate';
+    const resolvedChallanNo = challanNo?.trim() || `CH-${booking.code.replace(/[^A-Z0-9]/g, '')}`;
+
+    booking.truckReachedLoadingAt = booking.truckReachedLoadingAt ?? now;
+    booking.challanUploadedAt = now;
+    booking.challanNo = resolvedChallanNo;
+    booking.challanFactoryName = resolvedFactory;
+    booking.challanLoadedMt = loadedMt;
+    booking.challanFileKey = validatedDoc.fileName;
+    booking.challanPreviewDataUrl = validatedDoc.previewDataUrl;
+    booking.challanMimeType = validatedDoc.mimeType;
+    booking.challanUploadedByRole = uploadedByRole;
+    booking.challanUploadedByName = uploadedByName;
+
+    trip.reachedLoadingAt = trip.reachedLoadingAt ?? now;
+    trip.challanUploadedAt = now;
+    trip.challanNo = resolvedChallanNo;
+    trip.challanFactoryName = resolvedFactory;
+    trip.challanLoadedMt = loadedMt;
+    trip.challanFileKey = validatedDoc.fileName;
+    trip.challanPreviewDataUrl = validatedDoc.previewDataUrl;
+    trip.challanMimeType = validatedDoc.mimeType;
+    trip.challanUploadedByRole = uploadedByRole;
+    trip.challanUploadedByName = uploadedByName;
+    if (!trip.startedAt) {
+      trip.startedAt = now;
+    }
+    trip.etaText = `Loaded · Factory Challan ${resolvedChallanNo} uploaded`;
+    const loadedMs = trip.milestones.find((m) => m.key === 'LOADED');
+    if (loadedMs && !loadedMs.completedAt) {
+      loadedMs.completedAt = now;
+      loadedMs.location = resolvedFactory;
+    }
+    if (load && load.status === 'BOOKED') {
+      load.status = 'IN_TRANSIT';
+    }
+
+    state.documents.unshift({
+      id: `doc-${crypto.randomUUID().slice(0, 8)}`,
+      type: 'LOADING_CHALLAN',
+      title: `Factory Loading Challan (${resolvedChallanNo})`,
+      fileKey: validatedDoc.fileName,
+      tripId: trip.id,
+      vehicleId: vehicle?.id,
+      companyId: vehicle?.ownerId ?? booking.transporterCompanyId,
+      mimeType: validatedDoc.mimeType,
+      previewDataUrl: validatedDoc.previewDataUrl,
+      uploadedBy: uploadedByName,
+      status: 'APPROVED',
+      uploadedAt: now,
+    });
+
+    const transporterCompId = booking.transporterCompanyId ?? vehicle?.ownerId;
+    const notifAdmin = pushNotification(state, {
+      role: 'ADMIN',
+      title: `Factory Challan Uploaded · Release Advance (${booking.code})`,
+      body: `${uploadedByName} (${uploadedByRole}) uploaded Challan ${resolvedChallanNo} from ${resolvedFactory}. Verify & release net advance to Transporter.`,
+      category: 'ESCROW',
+      targetUrl: '/admin/escrow',
+    });
+    const notifConsignor = load
+      ? pushNotification(state, {
+          role: 'CONSIGNOR',
+          companyId: load.consignorId,
+          title: `Truck Loaded & Factory Challan Ready (${booking.code})`,
+          body: `Challan ${resolvedChallanNo} uploaded by ${uploadedByName} (${uploadedByRole}). View or download in Live Tracking.`,
+          category: 'TRIP',
+          targetUrl: `/trips/${trip.id}`,
+        })
+      : undefined;
+    const notifTransporter = pushNotification(state, {
+      role: 'TRANSPORTER',
+      companyId: transporterCompId,
+      title: `Factory Challan ${resolvedChallanNo} recorded (${booking.code})`,
+      body: `Uploaded by ${uploadedByName}. Admin notified to release net advance after commission.`,
+      category: 'ESCROW',
+      targetUrl: `/trips/${trip.id}`,
+    });
+
+    appendWhatsAppDispatchRecord(booking, {
+      kind: 'CHALLAN_UPLOADED',
+      recipientRole: 'ADMIN',
+      recipientName: state.platformSettlementConfig.adminCompanyName,
+      recipientPhone: state.platformSettlementConfig.adminWhatsappPhone,
+      summaryTitle: `Factory Challan ${resolvedChallanNo} Uploaded (${booking.code})`,
+      messagePreview: `Truck ${vehicle?.regNo || ''} loaded at ${resolvedFactory}. Challan ${resolvedChallanNo} submitted by ${uploadedByName} (${uploadedByRole}). Ready for Admin net advance release.`,
+    });
+
+    return { notifAdmin, notifConsignor, notifTransporter };
+  }
+
+  app.post('/api/driver-pass/:token/challan', (req: Request, res: Response) => {
+    const rawPreview = req.body?.previewDataUrl;
+    const fileKey = String(req.body?.fileName || req.body?.fileKey || `challan-${Date.now()}.jpg`).trim();
+    const mimeType = String(req.body?.mimeType || 'image/jpeg').trim();
+    const challanNo = req.body?.challanNo ? String(req.body.challanNo) : undefined;
+    const factoryName = req.body?.factoryName ? String(req.body.factoryName) : undefined;
+    const loadedMt = req.body?.loadedMt !== undefined ? Number(req.body.loadedMt) : undefined;
+
+    const checked = validateDocUploadPayload(
+      {
+        type: 'LOADING_CHALLAN',
+        title: challanNo ? `Factory Loading Challan (${challanNo})` : 'Factory Loading Challan',
+        fileName: fileKey,
+        mimeType,
+        previewDataUrl: rawPreview,
+      },
+      { requirePayload: true }
+    );
+    if (!checked.ok) {
+      res.status(400).json({ message: checked.message });
+      return;
+    }
+
+    const out = db.transaction((state) => {
+      const verified = verifyDriverPassToken(req.params.token, state);
+      if (!verified) return { status: 404, message: 'Invalid or expired Driver Gate Pass.' };
+      const { booking, trip, load, vehicle } = verified;
+      const notifs = applyChallanUploadToState(state, {
+        booking,
+        trip,
+        load,
+        vehicle,
+        challanNo,
+        factoryName,
+        loadedMt: Number.isFinite(loadedMt) ? loadedMt : undefined,
+        uploadedByRole: 'DRIVER',
+        uploadedByName: booking.driverName || 'Assigned Driver',
+        validatedDoc: checked,
+      });
+      return { status: 201, booking, trip, notifs };
+    });
+
+    if ('message' in out) {
+      res.status(out.status).json({ message: out.message });
+      return;
+    }
+    broadcastEvent('trip:ping', out.trip);
+    broadcastEvent('booking:updated', { bookingId: out.booking.id });
+    broadcastEvent('notification:new', out.notifs.notifAdmin);
+    if (out.notifs.notifConsignor) broadcastEvent('notification:new', out.notifs.notifConsignor);
+    broadcastEvent('notification:new', out.notifs.notifTransporter);
+    res.status(201).json({
+      ok: true,
+      challanNo: out.booking.challanNo,
+      challanUploadedAt: out.booking.challanUploadedAt,
+    });
+  });
+
+  app.post('/api/driver-pass/:token/deliver', (req: Request, res: Response) => {
+    const receiverName = String(req.body?.receiverName || '').trim();
+    if (!receiverName) {
+      res.status(400).json({ message: 'Consignee receiver name is required for POD.' });
+      return;
+    }
+    const podFileKey = String(req.body?.podFileKey || `pod-${Date.now()}.jpg`).trim();
+    const rawPodPreview = req.body?.podPreviewDataUrl;
+    const rawPodMime = String(req.body?.podMimeType || 'image/jpeg').trim();
+
+    let validatedPod: { fileName: string; mimeType: string; previewDataUrl?: string } | undefined;
+    if (rawPodPreview) {
+      const checked = validateDocUploadPayload(
+        {
+          type: 'POD',
+          title: `Signed POD (${receiverName})`,
+          fileName: podFileKey,
+          mimeType: rawPodMime,
+          previewDataUrl: rawPodPreview,
+        },
+        { requirePayload: true }
+      );
+      if (!checked.ok) {
+        res.status(400).json({ message: checked.message });
+        return;
+      }
+      validatedPod = checked;
+    }
+
+    const out = db.transaction((state) => {
+      const verified = verifyDriverPassToken(req.params.token, state);
+      if (!verified) return { status: 404, message: 'Invalid or expired Driver Gate Pass.' };
+      const { booking, trip, load, vehicle } = verified;
+      const now = new Date().toISOString();
+      trip.deliveredAt = now;
+      trip.receiverName = receiverName;
+      trip.podFileKey = validatedPod?.fileName || podFileKey;
+      if (validatedPod?.previewDataUrl) {
+        trip.podPreviewDataUrl = validatedPod.previewDataUrl;
+        trip.podMimeType = validatedPod.mimeType;
+      }
+      trip.etaText = 'Delivered · POD Uploaded by Driver';
+      for (const m of trip.milestones) {
+        if (!m.completedAt) m.completedAt = now;
+      }
+      if (load && load.status !== 'DISPUTED') {
+        load.status = 'DELIVERED';
+      }
+      if (vehicle && load) {
+        clearVehicleEngagement(vehicle);
+      }
+      state.documents.unshift({
+        id: `doc-${crypto.randomUUID().slice(0, 8)}`,
+        type: 'POD',
+        title: `Signed POD (${receiverName})`,
+        fileKey: trip.podFileKey,
+        tripId: trip.id,
+        companyId: vehicle?.ownerId,
+        mimeType: validatedPod?.mimeType,
+        previewDataUrl: validatedPod?.previewDataUrl,
+        uploadedBy: booking.driverName || 'Assigned Driver',
+        status: 'APPROVED',
+        uploadedAt: now,
+      });
+      const notif = load
+        ? pushNotification(state, {
+            role: 'CONSIGNOR',
+            companyId: load.consignorId,
+            title: `POD uploaded by Driver for ${booking.code}`,
+            body: `Delivered to ${receiverName}. Review POD before final balance release.`,
+            category: 'TRIP',
+            targetUrl: `/trips/${trip.id}`,
+          })
+        : undefined;
+      return { status: 200, trip, notif };
+    });
+
+    if ('message' in out) {
+      res.status(out.status).json({ message: out.message });
+      return;
+    }
+    broadcastEvent('trip:ping', out.trip);
+    if (out.notif) broadcastEvent('notification:new', out.notif);
+    res.json({ ok: true, trip: out.trip });
+  });
+
+  app.post(
+    '/api/trips/:id/loading-arrival',
+    requireAuth,
+    requireRole('TRANSPORTER', 'ADMIN'),
+    (req: AuthedRequest, res: Response) => {
+      const out = db.transaction((state) => {
+        const trip = state.trips.find((t) => t.id === req.params.id);
+        if (!trip) return { status: 404, message: 'Trip not found.' };
+        const booking = state.bookings.find((bk) => bk.id === trip.bookingId);
+        if (!booking) return { status: 404, message: 'Booking not found.' };
+        const vehicle = state.vehicles.find((v) => v.id === trip.vehicleId);
+        if (
+          req.auth!.role === 'TRANSPORTER' &&
+          booking.transporterCompanyId !== req.auth!.companyId &&
+          vehicle?.ownerId !== req.auth!.companyId
+        ) {
+          return { status: 403, message: 'Forbidden: trip belongs to another transporter.' };
+        }
+        const load = state.loads.find((l) => l.id === booking.loadId);
+        const now = new Date().toISOString();
+        booking.truckReachedLoadingAt = booking.truckReachedLoadingAt ?? now;
+        trip.reachedLoadingAt = trip.reachedLoadingAt ?? now;
+        trip.etaText = `Arrived at ${load?.factoryName || load?.originCity || 'Loading Gate'} · Awaiting Loading Challan`;
+        return { status: 200, trip, booking };
+      });
+      if ('message' in out) {
+        res.status(out.status).json({ message: out.message });
+        return;
+      }
+      broadcastEvent('trip:ping', out.trip);
+      broadcastEvent('booking:updated', { bookingId: out.booking.id });
+      res.json({ ok: true, reachedLoadingAt: out.trip.reachedLoadingAt });
+    }
+  );
+
+  app.post(
+    '/api/trips/:id/challan',
+    requireAuth,
+    requireRole('TRANSPORTER', 'ADMIN'),
+    (req: AuthedRequest, res: Response) => {
+      const rawPreview = req.body?.previewDataUrl;
+      const fileKey = String(req.body?.fileName || req.body?.fileKey || `challan-${Date.now()}.jpg`).trim();
+      const mimeType = String(req.body?.mimeType || 'image/jpeg').trim();
+      const challanNo = req.body?.challanNo ? String(req.body.challanNo) : undefined;
+      const factoryName = req.body?.factoryName ? String(req.body.factoryName) : undefined;
+      const loadedMt = req.body?.loadedMt !== undefined ? Number(req.body.loadedMt) : undefined;
+
+      const checked = validateDocUploadPayload(
+        {
+          type: 'LOADING_CHALLAN',
+          title: challanNo ? `Factory Loading Challan (${challanNo})` : 'Factory Loading Challan',
+          fileName: fileKey,
+          mimeType,
+          previewDataUrl: rawPreview,
+        },
+        { requirePayload: true }
+      );
+      if (!checked.ok) {
+        res.status(400).json({ message: checked.message });
+        return;
+      }
+
+      const out = db.transaction((state) => {
+        const trip = state.trips.find((t) => t.id === req.params.id);
+        if (!trip) return { status: 404, message: 'Trip not found.' };
+        const booking = state.bookings.find((bk) => bk.id === trip.bookingId);
+        if (!booking) return { status: 404, message: 'Booking not found.' };
+        if (booking.preLoadingCancelledAt) {
+          return { status: 409, message: 'Cannot upload challan on a cancelled booking.' };
+        }
+        const vehicle = state.vehicles.find((v) => v.id === trip.vehicleId);
+        if (
+          req.auth!.role === 'TRANSPORTER' &&
+          booking.transporterCompanyId !== req.auth!.companyId &&
+          vehicle?.ownerId !== req.auth!.companyId
+        ) {
+          return { status: 403, message: 'Forbidden: trip belongs to another transporter.' };
+        }
+        const load = state.loads.find((l) => l.id === booking.loadId);
+        const actor = state.users.find((u) => u.id === req.auth!.sub);
+        const uploadedByRole: 'TRANSPORTER' | 'ADMIN' =
+          req.auth!.role === 'ADMIN' ? 'ADMIN' : 'TRANSPORTER';
+
+        const notifs = applyChallanUploadToState(state, {
+          booking,
+          trip,
+          load,
+          vehicle,
+          challanNo,
+          factoryName,
+          loadedMt: Number.isFinite(loadedMt) ? loadedMt : undefined,
+          uploadedByRole,
+          uploadedByName: actor?.name || (uploadedByRole === 'ADMIN' ? 'Admin Desk' : 'Transporter'),
+          validatedDoc: checked,
+        });
+        return { status: 201, trip, booking, notifs };
+      });
+
+      if ('message' in out) {
+        res.status(out.status).json({ message: out.message });
+        return;
+      }
+      broadcastEvent('trip:ping', out.trip);
+      broadcastEvent('booking:updated', { bookingId: out.booking.id });
+      broadcastEvent('notification:new', out.notifs.notifAdmin);
+      if (out.notifs.notifConsignor) broadcastEvent('notification:new', out.notifs.notifConsignor);
+      broadcastEvent('notification:new', out.notifs.notifTransporter);
+      res.status(201).json({
+        trip: out.trip,
+        challanNo: out.booking.challanNo,
+        challanUploadedAt: out.booking.challanUploadedAt,
+      });
+    }
+  );
+
+  // ADMIN ADVANCE RELEASE (Strictly gated on Factory Loading Challan)
+  app.post(
+    '/api/bookings/:id/release-advance',
+    requireAuth,
+    requireRole('ADMIN'),
+    (req: AuthedRequest, res: Response) => {
+      const out = db.transaction((state) => {
+        const booking = state.bookings.find((bk) => bk.id === req.params.id);
+        if (!booking) return { status: 404, message: 'Booking not found.' };
+        if (!booking.advancePaid) {
+          return { status: 400, message: 'Consignor advance has not been paid to Admin Escrow.' };
+        }
+        if (booking.preLoadingCancelledAt) {
+          return {
+            status: 409,
+            message: 'Booking was cancelled before loading — issue a Consignor refund instead.',
+          };
+        }
+        if (booking.advanceReleased) {
+          return { status: 409, message: 'Booking advance has already been released.' };
+        }
+        const trip = state.trips.find((t) => t.bookingId === booking.id);
+        const challanReady = Boolean(booking.challanUploadedAt || trip?.challanUploadedAt);
+        if (!challanReady) {
+          return {
+            status: 400,
+            message:
+              'Factory Loading Challan must be uploaded by Driver, Transporter, or Admin before releasing advance.',
+          };
+        }
+        const openDispute = state.disputes.find(
+          (d) => d.bookingId === booking.id && d.status !== 'RESOLVED'
+        );
+        if (openDispute) {
+          return { status: 409, message: 'Release blocked: an open dispute exists on this booking.' };
+        }
+
+        const config = state.platformSettlementConfig;
+        const { commissionPaise, netAdvancePayablePaise, ruleLabel } = computeCommissionBreakdown(
+          config,
+          booking
+        );
+        const now = new Date().toISOString();
+        const releaseRef = `adv_rel_${booking.code}_${crypto.randomUUID().slice(0, 4)}`;
+
+        booking.advanceHeldByAdmin = false;
+        booking.advanceReleased = true;
+        booking.advanceReleasedAt = now;
+        booking.advanceReleaseRef = releaseRef;
+        booking.adminCommissionPaise = commissionPaise;
+        booking.adminCommissionPercentUsed = config.commissionPercent;
+        booking.advanceNetReleasedPaise = netAdvancePayablePaise;
+
+        if (commissionPaise > 0) {
+          state.escrowEntries.unshift({
+            id: `esc-${crypto.randomUUID().slice(0, 8)}`,
+            bookingId: booking.id,
+            bookingCode: booking.code,
+            type: 'FEE',
+            amountPaise: commissionPaise,
+            paymentRef: `fee_${booking.code}_${crypto.randomUUID().slice(0, 4)}`,
+            note: `Golden Wheels platform commission (${ruleLabel}) collected upon Factory Challan ${booking.challanNo || trip?.challanNo || ''}`,
+            createdAt: now,
+          });
+        }
+
+        const transporterCompId = booking.transporterCompanyId;
+        const transporterPayout = transporterCompId
+          ? state.payoutAccounts.find((p) => p.companyId === transporterCompId)
+          : undefined;
+        const destLabel = resolvePayoutMaskedSummary(transporterPayout) || 'Transporter Linked Account';
+
+        const releaseEntry = {
+          id: `esc-${crypto.randomUUID().slice(0, 8)}`,
+          bookingId: booking.id,
+          bookingCode: booking.code,
+          type: 'RELEASE' as const,
+          amountPaise: netAdvancePayablePaise,
+          paymentRef: releaseRef,
+          note: `Net advance released to ${destLabel} after Factory Challan ${booking.challanNo || trip?.challanNo || ''} (Gross ${formatRupeesShort(booking.advancePaise)} − Commission ${formatRupeesShort(commissionPaise)})`,
+          createdAt: now,
+        };
+        state.escrowEntries.unshift(releaseEntry);
+
+        const actor = state.users.find((u) => u.id === req.auth!.sub);
+        state.auditLogs.unshift({
+          id: `aud-${crypto.randomUUID().slice(0, 8)}`,
+          actorId: req.auth!.sub,
+          actorName: actor?.name ?? 'Admin',
+          action: 'ESCROW_ADVANCE_RELEASED_AFTER_CHALLAN',
+          entity: 'Booking',
+          entityId: booking.id,
+          meta: {
+            bookingCode: booking.code,
+            grossAdvancePaise: booking.advancePaise,
+            commissionPaise,
+            netAdvancePayablePaise,
+            challanNo: booking.challanNo || trip?.challanNo,
+          },
+          createdAt: now,
+        });
+
+        const load = state.loads.find((l) => l.id === booking.loadId);
+        const notifTransporter = pushNotification(state, {
+          role: 'TRANSPORTER',
+          companyId: transporterCompId,
+          title: `Net Advance ${formatRupeesShort(netAdvancePayablePaise)} Released (${booking.code})`,
+          body: `Admin verified Factory Challan ${booking.challanNo || ''} & released ${formatRupeesShort(netAdvancePayablePaise)} (Commission ${formatRupeesShort(commissionPaise)}) to ${destLabel}.`,
+          category: 'ESCROW',
+          targetUrl: `/bookings/${booking.id}/checkout`,
+        });
+        const notifConsignor = load
+          ? pushNotification(state, {
+              role: 'CONSIGNOR',
+              companyId: load.consignorId,
+              title: `Factory Challan Verified & Advance Released (${booking.code})`,
+              body: `Admin verified truck loading & Challan ${booking.challanNo || ''} and settled the advance payout.`,
+              category: 'ESCROW',
+              targetUrl: `/trips/${trip?.id || booking.id}`,
+            })
+          : undefined;
+
+        appendWhatsAppDispatchRecord(booking, {
+          kind: 'ADVANCE_RELEASED',
+          recipientRole: 'TRANSPORTER',
+          recipientName: transporterPayout?.companyName || 'Transporter',
+          recipientPhone: transporterPayout?.whatsappNumber || booking.ownerPhone || '',
+          summaryTitle: `Advance Released ${releaseRef}`,
+          messagePreview: `Admin released ${formatRupeesShort(netAdvancePayablePaise)} to ${destLabel} after verifying Factory Challan ${booking.challanNo || ''} (Commission: ${formatRupeesShort(commissionPaise)}).`,
+        });
+
+        return { status: 200, entry: releaseEntry, booking, notifTransporter, notifConsignor };
+      });
+
+      if ('message' in out) {
+        res.status(out.status).json({ message: out.message });
+        return;
+      }
+      broadcastEvent('booking:updated', { bookingId: out.booking.id });
+      broadcastEvent('notification:new', out.notifTransporter);
+      if (out.notifConsignor) broadcastEvent('notification:new', out.notifConsignor);
+      res.json({ entry: out.entry, booking: out.booking });
+    }
+  );
+
+  // PRE-LOADING TRUCK CANCELLATION (Breakdown / No-Show) -> Reopen Bidding & Trigger Admin Refund
+  app.post(
+    '/api/bookings/:id/cancel-pre-loading',
+    requireAuth,
+    (req: AuthedRequest, res: Response) => {
+      const reason = String(req.body?.reason || 'TRUCK_BREAKDOWN').trim().slice(0, 80);
+      const note = req.body?.note ? String(req.body.note).trim().slice(0, 300) : undefined;
+
+      const out = db.transaction((state) => {
+        const booking = state.bookings.find((bk) => bk.id === req.params.id);
+        if (!booking) return { status: 404, message: 'Booking not found.' };
+        const load = state.loads.find((l) => l.id === booking.loadId);
+        if (!load) return { status: 404, message: 'Load not found.' };
+        const vehicle = booking.vehicleId
+          ? state.vehicles.find((v) => v.id === booking.vehicleId)
+          : undefined;
+
+        const isConsignor =
+          req.auth!.role === 'CONSIGNOR' && load.consignorId === req.auth!.companyId;
+        const isTransporter =
+          req.auth!.role === 'TRANSPORTER' &&
+          (booking.transporterCompanyId === req.auth!.companyId ||
+            vehicle?.ownerId === req.auth!.companyId);
+        const isAdmin = req.auth!.role === 'ADMIN';
+        if (!isConsignor && !isTransporter && !isAdmin) {
+          return { status: 403, message: 'Forbidden: booking belongs to another company.' };
+        }
+
+        if (booking.preLoadingCancelledAt) {
+          return { status: 409, message: 'Booking has already been cancelled prior to loading.' };
+        }
+        const trip = state.trips.find((t) => t.bookingId === booking.id);
+        if (booking.advanceReleased || trip?.startedAt || trip?.deliveredAt || load.status === 'IN_TRANSIT' || load.status === 'DELIVERED') {
+          return {
+            status: 409,
+            message:
+              'Pre-loading cancellation is unavailable after truck loading/dispatch has started. Raise a dispute instead.',
+          };
+        }
+
+        const now = new Date().toISOString();
+        booking.preLoadingCancelledAt = now;
+        booking.preLoadingCancelReason = reason;
+        booking.preLoadingCancelNote = note;
+        booking.refundStatus = booking.advancePaid ? 'REFUND_PENDING' : 'NONE';
+        booking.advanceHeldByAdmin = booking.advancePaid;
+
+        if (vehicle) {
+          clearVehicleEngagement(vehicle);
+          if (/breakdown|repair|mechanical|engine|accident/i.test(`${reason} ${note || ''}`)) {
+            vehicle.operationalStatus = 'UNDER_REPAIR';
+            vehicle.isAvailable = false;
+            vehicle.operationalStatusNote = note || 'Reported breakdown before reaching loading gate.';
+          } else {
+            vehicle.operationalStatus = 'AVAILABLE';
+            vehicle.isAvailable = true;
+          }
+        }
+
+        // Reject previously accepted bid & reopen load for fresh bidding
+        for (const b of state.bids) {
+          if (b.loadId === load.id && b.status === 'ACCEPTED') {
+            b.status = 'WITHDRAWN';
+            b.note = `${b.note ? `${b.note} · ` : ''}Cancelled pre-loading (${reason})`;
+          }
+        }
+        load.status = 'OPEN';
+
+        const routeMatches = notifyMatchingTransporters(state, load);
+
+        const actor = state.users.find((u) => u.id === req.auth!.sub);
+        state.auditLogs.unshift({
+          id: `aud-${crypto.randomUUID().slice(0, 8)}`,
+          actorId: req.auth!.sub,
+          actorName: actor?.name ?? req.auth!.role,
+          action: 'BOOKING_CANCELLED_PRE_LOADING_REOPENED_BIDDING',
+          entity: 'Booking',
+          entityId: booking.id,
+          meta: {
+            bookingCode: booking.code,
+            loadCode: load.code,
+            reason,
+            refundStatus: booking.refundStatus,
+          },
+          createdAt: now,
+        });
+
+        const notifAdmin = pushNotification(state, {
+          role: 'ADMIN',
+          title: booking.advancePaid
+            ? `Refund Required · Truck Cancelled (${booking.code})`
+            : `Truck Cancelled Pre-Loading (${booking.code})`,
+          body: booking.advancePaid
+            ? `Reason: ${reason}. Load ${load.code} reopened for new bids; refund ${formatRupeesShort(booking.advancePaise)} advance to ${load.consignorName}.`
+            : `Reason: ${reason}. Load ${load.code} reopened for fresh bidding.`,
+          category: 'ESCROW',
+          targetUrl: '/admin/escrow',
+        });
+        const notifConsignor = pushNotification(state, {
+          role: 'CONSIGNOR',
+          companyId: load.consignorId,
+          title: `Load ${load.code} Reopened for Bidding`,
+          body: booking.advancePaid
+            ? `Truck assignment cancelled (${reason}). New bids are open and Admin will refund ${formatRupeesShort(booking.advancePaise)} advance to your linked account.`
+            : `Truck assignment cancelled (${reason}). Your load is open for new quotes.`,
+          category: 'BID',
+          targetUrl: `/loads/${load.id}/negotiate`,
+        });
+
+        appendWhatsAppDispatchRecord(booking, {
+          kind: 'PRE_LOADING_CANCELLED',
+          recipientRole: 'CONSIGNOR',
+          recipientName: load.consignorName,
+          recipientPhone: '',
+          summaryTitle: `Pre-Loading Cancelled (${reason}) · Load Reopened`,
+          messagePreview: `Truck ${vehicle?.regNo || ''} could not reach loading point (${reason}). Load ${load.code} is reopened for fresh bidding${booking.advancePaid ? `; Admin will refund 100% advance (${formatRupeesShort(booking.advancePaise)})` : ''}.`,
+        });
+
+        return {
+          status: 200,
+          booking,
+          load,
+          vehicle,
+          routeMatches,
+          notifAdmin,
+          notifConsignor,
+        };
+      });
+
+      if ('message' in out) {
+        res.status(out.status).json({ message: out.message });
+        return;
+      }
+      broadcastEvent('booking:updated', { bookingId: out.booking.id });
+      broadcastEvent('load:new', out.load);
+      broadcastEvent('notification:new', out.notifAdmin);
+      broadcastEvent('notification:new', out.notifConsignor);
+      for (const m of out.routeMatches) {
+        broadcastEvent('notification:new', m.notification);
+        broadcastEvent('fleet:load-matched', {
+          load: out.load,
+          companyId: m.companyId,
+          reasons: m.reasons,
+          matchSource: m.matchSource,
+          matchedRouteId: m.matchedRouteId,
+          matchedRouteLabel: m.matchedRouteLabel,
+          matchedVehicles: m.matchedVehicles,
+          registeredSourceCity: m.registeredSourceCity,
+          pushEnabled: m.pushEnabled,
+          notificationId: m.notification.id,
+        });
+      }
+      res.json({ booking: out.booking, load: out.load, alertedFleetCount: out.routeMatches.length });
+    }
+  );
+
+  // ADMIN 100% REFUND TO CONSIGNOR ON PRE-LOADING CANCELLATION
+  app.post(
+    '/api/bookings/:id/refund-advance',
+    requireAuth,
+    requireRole('ADMIN'),
+    (req: AuthedRequest, res: Response) => {
+      const out = db.transaction((state) => {
+        const booking = state.bookings.find((bk) => bk.id === req.params.id);
+        if (!booking) return { status: 404, message: 'Booking not found.' };
+        if (!booking.advancePaid) {
+          return { status: 400, message: 'No advance payment found on this booking.' };
+        }
+        if (booking.advanceReleased) {
+          return { status: 409, message: 'Advance was already released after loading challan.' };
+        }
+        if (!booking.preLoadingCancelledAt) {
+          return {
+            status: 400,
+            message: 'Cancel the pre-loading truck assignment first before issuing a pre-loading refund.',
+          };
+        }
+        if (booking.refundStatus === 'REFUNDED') {
+          return { status: 409, message: 'Advance has already been refunded to the Consignor.' };
+        }
+
+        const load = state.loads.find((l) => l.id === booking.loadId);
+        const consignorPayout = load
+          ? state.payoutAccounts.find((p) => p.companyId === load.consignorId)
+          : undefined;
+        const destLabel = resolvePayoutMaskedSummary(consignorPayout) || 'Consignor Linked Account';
+
+        const now = new Date().toISOString();
+        const refundRef = `ref_${booking.code}_${crypto.randomUUID().slice(0, 4)}`;
+        booking.refundStatus = 'REFUNDED';
+        booking.refundAmountPaise = booking.advancePaise;
+        booking.refundRef = refundRef;
+        booking.refundedAt = now;
+        booking.advanceHeldByAdmin = false;
+
+        const refundEntry = {
+          id: `esc-${crypto.randomUUID().slice(0, 8)}`,
+          bookingId: booking.id,
+          bookingCode: booking.code,
+          type: 'REFUND' as const,
+          amountPaise: booking.advancePaise,
+          paymentRef: refundRef,
+          note: `100% Consignor advance refunded to ${destLabel} (pre-loading cancellation: ${booking.preLoadingCancelReason || 'Truck unavailable'})`,
+          createdAt: now,
+        };
+        state.escrowEntries.unshift(refundEntry);
+
+        const actor = state.users.find((u) => u.id === req.auth!.sub);
+        state.auditLogs.unshift({
+          id: `aud-${crypto.randomUUID().slice(0, 8)}`,
+          actorId: req.auth!.sub,
+          actorName: actor?.name ?? 'Admin',
+          action: 'CONSIGNOR_ADVANCE_REFUNDED_PRE_LOADING',
+          entity: 'Booking',
+          entityId: booking.id,
+          meta: {
+            bookingCode: booking.code,
+            refundAmountPaise: booking.advancePaise,
+            refundRef,
+            destLabel,
+          },
+          createdAt: now,
+        });
+
+        const notifConsignor = load
+          ? pushNotification(state, {
+              role: 'CONSIGNOR',
+              companyId: load.consignorId,
+              title: `100% Advance Refunded · ${booking.code}`,
+              body: `Admin refunded ${formatRupeesShort(booking.advancePaise)} (${refundRef}) to ${destLabel}.`,
+              category: 'ESCROW',
+              targetUrl: `/bookings/${booking.id}/checkout`,
+            })
+          : undefined;
+
+        appendWhatsAppDispatchRecord(booking, {
+          kind: 'ADVANCE_REFUNDED',
+          recipientRole: 'CONSIGNOR',
+          recipientName: load?.consignorName || 'Consignor',
+          recipientPhone: consignorPayout?.whatsappNumber || '',
+          summaryTitle: `100% Advance Refunded (${refundRef})`,
+          messagePreview: `Golden Wheels Admin refunded ${formatRupeesShort(booking.advancePaise)} to ${destLabel} after pre-loading truck cancellation.`,
+        });
+
+        return { status: 200, entry: refundEntry, booking, notifConsignor };
+      });
+
+      if ('message' in out) {
+        res.status(out.status).json({ message: out.message });
+        return;
+      }
+      broadcastEvent('booking:updated', { bookingId: out.booking.id });
+      if (out.notifConsignor) broadcastEvent('notification:new', out.notifConsignor);
+      res.json({ entry: out.entry, booking: out.booking });
+    }
+  );
 
   app.get('/api/admin/escrow/export', requireAuth, requireRole('ADMIN'), (_req: AuthedRequest, res: Response) => {
     const state = db.read();

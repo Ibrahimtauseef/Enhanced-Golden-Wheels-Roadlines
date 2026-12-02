@@ -20,6 +20,7 @@ import { BidManagementPage } from './pages/BidManagementPage';
 import { CheckoutPage } from './pages/CheckoutPage';
 import { ConsignorDashboard } from './pages/ConsignorDashboard';
 import { DispatchPage } from './pages/DispatchPage';
+import { DriverGatePassPage } from './pages/DriverGatePassPage';
 import { DriversPage } from './pages/DriversPage';
 import { FindTrucksPage } from './pages/FindTrucksPage';
 import { FleetPage } from './pages/FleetPage';
@@ -124,6 +125,10 @@ function AppRoutes() {
 
   if (path === '/' || path === '') return <LandingPage />;
   if (path === '/login') return <LoginPage />;
+  const driverPassMatch = matchRoute('/driver-pass/:token', path);
+  if (driverPassMatch) {
+    return <DriverGatePassPage token={driverPassMatch.token} />;
+  }
   if (path === '/bids') {
     return (
       <ProtectedRoute allowedRoles={['CONSIGNOR', 'TRANSPORTER', 'ADMIN']}>

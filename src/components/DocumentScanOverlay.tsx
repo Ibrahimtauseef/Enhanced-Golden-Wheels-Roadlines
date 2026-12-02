@@ -29,6 +29,7 @@ export type ScanDocType =
   | 'DRIVER_PHOTO'
   | 'TRUCK_PHOTO'
   | 'POD'
+  | 'LOADING_CHALLAN'
   | 'EWAY_BILL';
 
 export type ScanEnhancement = 'ORIGINAL' | 'DOCUMENT_CRISP' | 'GRAYSCALE_HIGH';
@@ -152,6 +153,16 @@ const DOC_SCAN_META: Record<
     shortLabel: 'Signed POD',
     guideTitle: 'Signed POD Slip Frame',
     guideHint: 'Align the consignee-signed gate receipt or LR copy clearly inside the guides with stamp & signature sharp.',
+    defaultFrame: 'FULL_SHEET',
+    defaultFacing: 'environment',
+    defaultEnhancement: 'DOCUMENT_CRISP',
+    icon: FileCheck2,
+  },
+  LOADING_CHALLAN: {
+    label: 'Factory Loading Challan / Gate Pass',
+    shortLabel: 'Loading Challan',
+    guideTitle: 'Factory Loading Challan Frame',
+    guideHint: 'Align the factory gate challan / weight slip / LR showing vehicle reg, tonnage, and factory stamp clearly.',
     defaultFrame: 'FULL_SHEET',
     defaultFacing: 'environment',
     defaultEnhancement: 'DOCUMENT_CRISP',

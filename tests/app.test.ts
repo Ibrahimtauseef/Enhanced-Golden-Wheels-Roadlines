@@ -2499,5 +2499,419 @@ describe('Golden Wheels Roadlines API & Core Workflows', () => {
     assert.equal(testFleetRes.data.matchedVehicles[0].id, targetVeh.id);
     assert.equal(testFleetRes.data.matchedVehicles[0].registeredSourceCity, 'Nagpur');
   });
+
+  it('links masked Bank/UPI payout accounts and enforces Admin-only commission & collection configuration', async () => {
+    const forbiddenConfig = await apiReq<any>(
+      '/admin/settlement-config',
+      {
+        method: 'PUT',
+        body: JSON.stringify({ commissionPercent: 5 }),
+      },
+      consignorToken
+    );
+    assert.equal(forbiddenConfig.status, 403);
+
+    // Consignor links Bank + UPI refund account
+    const rawConsignorAcc = '91827364551234';
+    const conPayoutRes = await apiReq<any>(
+      '/payout-accounts/me',
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          accountHolderName: 'Bharat Steel Works Pvt. Ltd.',
+          preferredMethod: 'BOTH',
+          upiId: 'bharatsteel@okaxis',
+          bankName: 'HDFC Bank',
+          accountNumber: rawConsignorAcc,
+          ifsc: 'HDFC0000240',
+          whatsappNumber: '9820112233',
+          mobileNumber: '9820112233',
+        }),
+      },
+      consignorToken
+    );
+    assert.equal(conPayoutRes.status, 200);
+    assert.equal(conPayoutRes.data.account.upiId, 'bharatsteel@okaxis');
+    assert.equal(conPayoutRes.data.account.accountNumberMasked, '••••1234');
+    assert.equal(conPayoutRes.data.account.accountNumberLast4, '1234');
+    assert.equal(JSON.stringify(conPayoutRes.data).includes(rawConsignorAcc), false);
+
+    // Transporter links Bank + UPI payout account
+    const rawTransporterAcc = '5566778899004321';
+    const trPayoutRes = await apiReq<any>(
+      '/payout-accounts/me',
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          accountHolderName: 'Mahadev Roadways & Fleet',
+          preferredMethod: 'BOTH',
+          upiId: 'mahadevfleet@ybl',
+          bankName: 'ICICI Bank',
+          accountNumber: rawTransporterAcc,
+          ifsc: 'ICIC0000102',
+          whatsappNumber: '9821144556',
+          mobileNumber: '9821144556',
+        }),
+      },
+      transporterToken
+    );
+    assert.equal(trPayoutRes.status, 200);
+    assert.equal(trPayoutRes.data.account.accountNumberMasked, '••••4321');
+    assert.equal(JSON.stringify(trPayoutRes.data).includes(rawTransporterAcc), false);
+
+    // Admin updates commission rule & Nodal UPI/Bank collection details
+    const cfgUpdate = await apiReq<any>(
+      '/admin/settlement-config',
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          commissionMode: 'PERCENT',
+          commissionPercent: 3,
+          commissionApplyBase: 'AGREED_FREIGHT',
+          adminCompanyName: 'Golden Wheels Roadlines Nodal Escrow',
+          adminUpiId: 'goldenwheels.escrow@icici',
+          adminBankName: 'ICICI Bank Nodal',
+          adminAccountHolder: 'Golden Wheels Roadlines Pvt. Ltd.',
+          adminAccountNumber: '1122334455667788',
+          adminIfsc: 'ICIC0000001',
+          adminWhatsappPhone: '9811100022',
+          adminSupportPhone: '9811100022',
+        }),
+      },
+      adminToken
+    );
+    assert.equal(cfgUpdate.status, 200);
+    assert.equal(cfgUpdate.data.config.commissionPercent, 3);
+    assert.equal(cfgUpdate.data.config.adminUpiId, 'goldenwheels.escrow@icici');
+    assert.equal(cfgUpdate.data.config.adminAccountMasked, '••••7788');
+
+    // Admin can also inspect & link payout accounts for any company
+    const adminListRes = await apiReq<any>('/admin/payout-accounts', {}, adminToken);
+    assert.equal(adminListRes.status, 200);
+    const conRow = adminListRes.data.items.find((i: any) => i.role === 'CONSIGNOR');
+    assert.ok(conRow?.companyId);
+
+    const adminLinkRes = await apiReq<any>(
+      `/admin/payout-accounts/${conRow.companyId}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          accountHolderName: 'Bharat Steel Treasury',
+          preferredMethod: 'BOTH',
+          upiId: 'bharattreasury@okhdfcbank',
+          bankName: 'HDFC Bank',
+          accountNumber: '9988776655449876',
+          ifsc: 'HDFC0000240',
+          verifiedByAdmin: true,
+        }),
+      },
+      adminToken
+    );
+    assert.equal(adminLinkRes.status, 200);
+    assert.equal(adminLinkRes.data.account.accountNumberMasked, '••••9876');
+    assert.equal(adminLinkRes.data.account.verifiedByAdmin, true);
+  });
+
+  it('holds advance with Admin Escrow, curates WhatsApp/Driver Gate Pass without rates, and gates release on Factory Loading Challan', async () => {
+    const tinyPngDataUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+
+    // 1. Consignor posts load with Factory Loading Point & Consignee Delivery Contact
+    const created = await apiReq<any>(
+      '/loads',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          originCity: 'Pune',
+          originAddress: 'Chakan MIDC Gate 4, Plot B-19',
+          factoryName: 'Bharat Steel Rolling Mill Gate 4',
+          destCity: 'Surat',
+          destAddress: 'Hazira Industrial Shed 12',
+          consigneeName: 'Patel Heavy Fabrication',
+          consigneePhone: '9825098765',
+          distanceKm: 415,
+          material: 'Cold Rolled Steel Coils',
+          weightMt: 18,
+          vehicleType: '32ft Multi-Axle Open',
+          budgetPaise: 6000000,
+          publishNow: true,
+        }),
+      },
+      consignorToken
+    );
+    assert.equal(created.status, 201);
+    const loadId = created.data.id;
+    assert.equal(created.data.factoryName, 'Bharat Steel Rolling Mill Gate 4');
+    assert.equal(created.data.consigneeName, 'Patel Heavy Fabrication');
+
+    // 2. Transporter bids & Consignor accepts
+    const bidRes = await apiReq<any>(
+      `/loads/${loadId}/bids`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          amountPaise: 5800000,
+          advancePct: 25,
+          note: 'Ready to report at Chakan factory gate',
+        }),
+      },
+      transporterToken
+    );
+    assert.equal(bidRes.status, 201);
+
+    const acceptRes = await apiReq<any>(`/bids/${bidRes.data.id}/accept`, { method: 'POST' }, consignorToken);
+    assert.equal(acceptRes.status, 201);
+    const bookingId = acceptRes.data.booking.id as string;
+
+    // 3. Pick an eligible approved vehicle + matching driver and assign
+    const vehListRes = await apiReq<any[]>('/vehicles', {}, transporterToken);
+    assert.equal(vehListRes.status, 200);
+    const veh = vehListRes.data.find(
+      (v) => v.kyc === 'APPROVED' && !v.engagedBookingId && !v.heldBidId
+    );
+    assert.ok(veh?.id, 'Expected available approved vehicle');
+
+    const drvListRes = await apiReq<any[]>('/drivers', {}, transporterToken);
+    assert.equal(drvListRes.status, 200);
+    const drv = drvListRes.data.find((d) => d.status === 'VERIFIED') ?? drvListRes.data[0];
+    assert.ok(drv?.id, 'Expected verified driver');
+
+    const assignRes = await apiReq<any>(
+      `/bookings/${bookingId}/assign`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          vehicleId: veh.id,
+          driverId: drv.id,
+          acceptConditions: true,
+        }),
+      },
+      transporterToken
+    );
+    assert.equal(assignRes.status, 200);
+    assert.ok(assignRes.data.driverPassPath?.startsWith('/driver-pass/'));
+
+    // 4. Consignor pays advance to Admin Nodal Escrow via /pay + /test-capture
+    const payRes = await apiReq<any>(`/bookings/${bookingId}/pay`, { method: 'POST' }, consignorToken);
+    assert.equal(payRes.status, 200);
+
+    const capRes = await apiReq<any>(
+      `/bookings/${bookingId}/test-capture`,
+      { method: 'POST', body: JSON.stringify({ method: 'upi' }) },
+      consignorToken
+    );
+    assert.equal(capRes.status, 200);
+    assert.equal(capRes.data.captured, true);
+
+    // 5. Verify booking advance is HELD by Admin and WhatsApp dispatches generated
+    const bookingAfterPay = await apiReq<any>(`/bookings/${bookingId}`, {}, transporterToken);
+    assert.equal(bookingAfterPay.status, 200);
+    assert.equal(bookingAfterPay.data.booking.advancePaid, true);
+    assert.equal(bookingAfterPay.data.booking.advanceHeldByAdmin, true);
+    assert.ok(!bookingAfterPay.data.booking.advanceReleased);
+    const waRoles = (bookingAfterPay.data.booking.whatsappDispatches || []).map(
+      (w: any) => w.recipientRole
+    );
+    assert.ok(waRoles.includes('ADMIN'));
+    assert.ok(waRoles.includes('TRANSPORTER'));
+    assert.ok(waRoles.includes('CONSIGNOR'));
+    assert.ok(waRoles.includes('DRIVER'));
+
+    // 6. Admin CANNOT release advance before Factory Loading Challan is uploaded
+    const blockedRelease = await apiReq<any>(
+      `/bookings/${bookingId}/release-advance`,
+      { method: 'POST', body: '{}' },
+      adminToken
+    );
+    assert.equal(blockedRelease.status, 400);
+
+    // 7. Issue / inspect Driver Gate Pass (public token route) — verifies financials are stripped
+    const passIssue = await apiReq<any>(
+      `/bookings/${bookingId}/driver-pass`,
+      { method: 'POST', body: '{}' },
+      transporterToken
+    );
+    assert.equal(passIssue.status, 200);
+    const token = passIssue.data.token as string;
+    assert.ok(token);
+
+    const badPass = await apiReq<any>('/driver-pass/invalid-tampered-token');
+    assert.equal(badPass.status, 404);
+
+    const driverView = await apiReq<any>(`/driver-pass/${token}`);
+    assert.equal(driverView.status, 200);
+    assert.equal(driverView.data.dossier.viewerRole, 'DRIVER');
+    assert.equal(driverView.data.dossier.financials, undefined);
+    assert.equal(driverView.data.dossier.route.factoryName, 'Bharat Steel Rolling Mill Gate 4');
+    assert.equal(driverView.data.dossier.parties.consignee?.name, 'Patel Heavy Fabrication');
+
+    // 8. Driver checks in at factory loading gate and uploads Factory Loading Challan
+    const arrivalRes = await apiReq<any>(`/driver-pass/${token}/loading-arrival`, {
+      method: 'POST',
+      body: '{}',
+    });
+    assert.equal(arrivalRes.status, 200);
+    assert.ok(arrivalRes.data.reachedLoadingAt);
+
+    const challanRes = await apiReq<any>(`/driver-pass/${token}/challan`, {
+      method: 'POST',
+      body: JSON.stringify({
+        challanNo: 'CH-BSW-9941',
+        factoryName: 'Bharat Steel Rolling Mill Gate 4',
+        loadedMt: 18,
+        fileName: 'factory-challan-9941.png',
+        mimeType: 'image/png',
+        previewDataUrl: tinyPngDataUrl,
+      }),
+    });
+    assert.equal(challanRes.status, 201);
+    assert.equal(challanRes.data.challanNo, 'CH-BSW-9941');
+
+    // 9. Now Admin releases Net Advance (Advance - Commission) to Transporter
+    const releaseRes = await apiReq<any>(
+      `/bookings/${bookingId}/release-advance`,
+      { method: 'POST', body: '{}' },
+      adminToken
+    );
+    assert.equal(releaseRes.status, 200);
+    assert.equal(releaseRes.data.booking.advanceReleased, true);
+    assert.equal(releaseRes.data.booking.advanceHeldByAdmin, false);
+    const expectedNet =
+      releaseRes.data.booking.advancePaise - (releaseRes.data.booking.adminCommissionPaise ?? 0);
+    assert.equal(releaseRes.data.booking.advanceNetReleasedPaise, expectedNet);
+
+    // Ledger contains FEE & RELEASE entries for this booking
+    const adminEscrow = await apiReq<any>('/admin/escrow', {}, adminToken);
+    assert.equal(adminEscrow.status, 200);
+    const feeEntry = adminEscrow.data.entries.find(
+      (e: any) => e.bookingId === bookingId && e.type === 'FEE'
+    );
+    const relEntry = adminEscrow.data.entries.find(
+      (e: any) => e.bookingId === bookingId && e.type === 'RELEASE'
+    );
+    assert.ok(feeEntry, 'Expected FEE commission entry in escrow ledger');
+    assert.ok(relEntry, 'Expected net advance RELEASE entry in escrow ledger');
+  });
+
+  it('handles pre-loading truck breakdown cancellation, reopens bidding, and processes 100% Admin Consignor refund', async () => {
+    // 1. Publish a fresh load
+    const loadRes = await apiReq<any>(
+      '/loads',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          originCity: 'Pune',
+          originAddress: 'Ranjangaon Industrial Area',
+          factoryName: 'Ranjangaon Auto Stampings',
+          destCity: 'Chennai',
+          destAddress: 'Sriperumbudur Park',
+          distanceKm: 1180,
+          material: 'Pressed Auto Panels',
+          weightMt: 16,
+          vehicleType: '32ft Closed Container',
+          budgetPaise: 7200000,
+          publishNow: true,
+        }),
+      },
+      consignorToken
+    );
+    assert.equal(loadRes.status, 201);
+    const loadId = loadRes.data.id;
+
+    // 2. Find an available approved truck so we verify breakdown sets it UNDER_REPAIR
+    const vehListRes = await apiReq<any[]>('/vehicles', {}, transporterToken);
+    assert.equal(vehListRes.status, 200);
+    const truck = vehListRes.data.find(
+      (v) => v.kyc === 'APPROVED' && !v.engagedBookingId && !v.heldBidId
+    );
+    assert.ok(truck?.id, 'Expected available approved truck');
+
+    const bidRes = await apiReq<any>(
+      `/loads/${loadId}/bids`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          amountPaise: 7000000,
+          advancePct: 20,
+          vehicleId: truck.id,
+          note: 'Reporting for Ranjangaon gate',
+        }),
+      },
+      transporterToken
+    );
+    assert.equal(bidRes.status, 201);
+
+    const acceptRes = await apiReq<any>(`/bids/${bidRes.data.id}/accept`, { method: 'POST' }, consignorToken);
+    assert.equal(acceptRes.status, 201);
+    const bookingId = acceptRes.data.booking.id as string;
+
+    // 3. Consignor pays advance into Admin Escrow
+    const payRes = await apiReq<any>(`/bookings/${bookingId}/pay`, { method: 'POST' }, consignorToken);
+    assert.equal(payRes.status, 200);
+    const capRes = await apiReq<any>(
+      `/bookings/${bookingId}/test-capture`,
+      { method: 'POST', body: JSON.stringify({ method: 'netbanking' }) },
+      consignorToken
+    );
+    assert.equal(capRes.status, 200);
+
+    // 4. Transporter reports truck breakdown before loading -> cancels booking & reopens bidding
+    const cancelRes = await apiReq<any>(
+      `/bookings/${bookingId}/cancel-pre-loading`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          reason: 'TRUCK_BREAKDOWN',
+          note: 'Clutch plate failure 20km before Ranjangaon factory gate',
+        }),
+      },
+      transporterToken
+    );
+    assert.equal(cancelRes.status, 200);
+    assert.equal(cancelRes.data.booking.refundStatus, 'REFUND_PENDING');
+    assert.equal(cancelRes.data.load.status, 'OPEN');
+
+    // Vehicle marked UNDER_REPAIR & disengaged
+    const vehAfter = await apiReq<any[]>('/vehicles', {}, transporterToken);
+    const repairedTruck = vehAfter.data.find((v) => v.id === truck.id);
+    assert.equal(repairedTruck.operationalStatus, 'UNDER_REPAIR');
+    assert.equal(repairedTruck.isAvailable, false);
+    assert.equal(repairedTruck.engagedBookingId, undefined);
+
+    // Load is back in open marketplace for fresh bidding
+    const openLoads = await apiReq<any[]>('/loads', {}, transporterToken);
+    assert.ok(openLoads.data.some((l) => l.id === loadId && l.status === 'OPEN'));
+
+    // 5. Admin issues 100% zero-fee Consignor refund
+    const refundRes = await apiReq<any>(
+      `/bookings/${bookingId}/refund-advance`,
+      { method: 'POST', body: '{}' },
+      adminToken
+    );
+    assert.equal(refundRes.status, 200);
+    assert.equal(refundRes.data.booking.refundStatus, 'REFUNDED');
+    assert.equal(
+      refundRes.data.booking.refundAmountPaise,
+      refundRes.data.booking.advancePaise
+    );
+    assert.equal(refundRes.data.entry.type, 'REFUND');
+    assert.equal(refundRes.data.entry.amountPaise, refundRes.data.booking.advancePaise);
+
+    // Cancelled/refunded booking cannot have advance or balance released afterwards
+    const blockedAdvanceRelease = await apiReq<any>(
+      `/bookings/${bookingId}/release-advance`,
+      { method: 'POST', body: '{}' },
+      adminToken
+    );
+    assert.equal(blockedAdvanceRelease.status, 409);
+
+    const blockedBalanceRelease = await apiReq<any>(
+      `/bookings/${bookingId}/release`,
+      { method: 'POST', body: '{}' },
+      adminToken
+    );
+    assert.equal(blockedBalanceRelease.status, 409);
+  });
 });
+
 

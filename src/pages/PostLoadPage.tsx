@@ -160,11 +160,14 @@ export function PostLoadPage() {
     return q || 'Mumbai';
   });
   const [originAddress, setOriginAddress] = useState('Taloja MIDC Phase II, Plot G-14');
+  const [factoryName, setFactoryName] = useState('');
   const [destCity, setDestCity] = useState(() => {
     const q = initialParams.get('dest')?.trim();
     return q || 'Pune';
   });
   const [destAddress, setDestAddress] = useState('Chakan Industrial Area Phase III');
+  const [consigneeName, setConsigneeName] = useState('');
+  const [consigneePhone, setConsigneePhone] = useState('');
   const [loadingDate, setLoadingDate] = useState(() => {
     const d = new Date(Date.now() + 86400000);
     return d.toISOString().slice(0, 16);
@@ -254,8 +257,11 @@ export function PostLoadPage() {
         body: JSON.stringify({
           originCity,
           originAddress,
+          factoryName: factoryName.trim() || undefined,
           destCity,
           destAddress,
+          consigneeName: consigneeName.trim() || undefined,
+          consigneePhone: consigneePhone.trim() || undefined,
           loadingAt: new Date(loadingDate).toISOString(),
           material,
           hsn,
@@ -573,16 +579,30 @@ export function PostLoadPage() {
                 </div>
               </div>
 
-              <div>
-                <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1.5">
-                  Origin Pickup Gate / Industrial Area
-                </label>
-                <input
-                  type="text"
-                  value={originAddress}
-                  onChange={(e) => setOriginAddress(e.target.value)}
-                  className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1.5">
+                    Factory / Loading Gate Name (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={factoryName}
+                    onChange={(e) => setFactoryName(e.target.value)}
+                    placeholder="e.g. Taloja Plant Gate 2"
+                    className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1.5">
+                    Origin Pickup Gate / Industrial Area
+                  </label>
+                  <input
+                    type="text"
+                    value={originAddress}
+                    onChange={(e) => setOriginAddress(e.target.value)}
+                    className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm"
+                  />
+                </div>
               </div>
 
               <div>
@@ -595,6 +615,34 @@ export function PostLoadPage() {
                   onChange={(e) => setDestAddress(e.target.value)}
                   className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm"
                 />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1.5">
+                    Consignee / Receiver Name (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={consigneeName}
+                    onChange={(e) => setConsigneeName(e.target.value)}
+                    placeholder="e.g. Chakan Assembly Plant Stores"
+                    className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1.5">
+                    Consignee Mobile / WhatsApp (Optional)
+                  </label>
+                  <input
+                    type="tel"
+                    inputMode="numeric"
+                    value={consigneePhone}
+                    onChange={(e) => setConsigneePhone(e.target.value)}
+                    placeholder="10-digit receiver mobile"
+                    className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm font-mono tabular-nums"
+                  />
+                </div>
               </div>
 
               <div>

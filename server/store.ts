@@ -1903,6 +1903,77 @@ function createSeedState(): DatabaseState {
     ],
     partnerTruckBids: [],
     partnerTruckBidMessages: [],
+    payoutAccounts: [
+      {
+        id: 'pa-consignor-1',
+        companyId: 'comp-consignor-1',
+        companyName: 'Bharat Steel Works Pvt. Ltd.',
+        role: 'CONSIGNOR',
+        accountHolderName: 'Bharat Steel Works Pvt. Ltd.',
+        bankName: 'ICICI Bank',
+        accountNumberMasked: '••••7842',
+        accountNumberLast4: '7842',
+        ifsc: 'ICIC0000391',
+        upiId: 'bharatsteel@icici',
+        preferredMethod: 'BOTH',
+        whatsappNumber: '+919820011223',
+        mobileNumber: '+919820011223',
+        verifiedByAdmin: true,
+        verifiedAt: hoursAgo(120),
+        updatedAt: hoursAgo(120),
+      },
+      {
+        id: 'pa-transporter-1',
+        companyId: 'comp-transporter-1',
+        companyName: 'Mahadev Roadways & Fleet',
+        role: 'TRANSPORTER',
+        accountHolderName: 'Mahadev Roadways & Fleet',
+        bankName: 'State Bank of India',
+        accountNumberMasked: '••••3910',
+        accountNumberLast4: '3910',
+        ifsc: 'SBIN0004412',
+        upiId: 'mahadevroadways@sbi',
+        preferredMethod: 'BOTH',
+        whatsappNumber: '+919821144556',
+        mobileNumber: '+919821144556',
+        verifiedByAdmin: true,
+        verifiedAt: hoursAgo(120),
+        updatedAt: hoursAgo(120),
+      },
+      {
+        id: 'pa-transporter-3',
+        companyId: 'comp-transporter-3',
+        companyName: 'Sahyadri Express Carriers',
+        role: 'TRANSPORTER',
+        accountHolderName: 'Sahyadri Express Carriers',
+        bankName: 'HDFC Bank',
+        accountNumberMasked: '••••5518',
+        accountNumberLast4: '5518',
+        ifsc: 'HDFC0001204',
+        upiId: 'sahyadricarriers@hdfcbank',
+        preferredMethod: 'UPI',
+        whatsappNumber: '+919824488990',
+        mobileNumber: '+919824488990',
+        verifiedByAdmin: true,
+        verifiedAt: hoursAgo(100),
+        updatedAt: hoursAgo(100),
+      },
+    ],
+    platformSettlementConfig: {
+      commissionMode: 'PERCENT',
+      commissionPercent: 5,
+      commissionFlatPaise: 150000,
+      commissionApplyBase: 'AGREED_FREIGHT',
+      adminCompanyName: 'Golden Wheels Roadlines Governance Escrow',
+      adminWhatsappPhone: '+919810099001',
+      adminSupportPhone: '+919810099001',
+      adminUpiId: 'goldenwheels@okaxis',
+      adminBankName: 'HDFC Bank',
+      adminAccountHolder: 'Golden Wheels Roadlines Pvt. Ltd.',
+      adminAccountMasked: '••••9901',
+      adminIfsc: 'HDFC0000240',
+      updatedAt: hoursAgo(120),
+    },
   };
 }
 
@@ -2143,6 +2214,14 @@ class Store {
         }
         if (!Array.isArray(parsed.partnerTruckBidMessages)) {
           parsed.partnerTruckBidMessages = [];
+          changed = true;
+        }
+        if (!Array.isArray(parsed.payoutAccounts)) {
+          parsed.payoutAccounts = seed.payoutAccounts;
+          changed = true;
+        }
+        if (!parsed.platformSettlementConfig) {
+          parsed.platformSettlementConfig = seed.platformSettlementConfig;
           changed = true;
         }
         if (Array.isArray(parsed.bids)) {

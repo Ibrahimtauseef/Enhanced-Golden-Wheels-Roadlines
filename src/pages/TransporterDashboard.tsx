@@ -5,6 +5,7 @@ import {
   Download,
   Gavel,
   IdCard,
+  Landmark,
   MessageSquare,
   Plus,
   Search,
@@ -19,6 +20,7 @@ import { PlaceBidModal } from '../components/FreightBidPanel';
 import { MarketHeatMapCard } from '../components/MarketHeatMapCard';
 import { NotificationsPanel } from '../components/NotificationsPanel';
 import { PaginationBar } from '../components/PaginationBar';
+import { PaymentAccountModal } from '../components/PaymentAccountModal';
 import {
   PartnerTruckBidModal,
   truckToPartnerTarget,
@@ -81,6 +83,7 @@ export function TransporterDashboard() {
   const [quickActionsOpen, setQuickActionsOpen] = useState(false);
   const [fleetModalOpen, setFleetModalOpen] = useState(false);
   const [balanceModalOpen, setBalanceModalOpen] = useState(false);
+  const [payoutModalOpen, setPayoutModalOpen] = useState(false);
   const [bidLoad, setBidLoad] = useState<Load | null>(null);
   const [bidDefaultVehicleId, setBidDefaultVehicleId] = useState<string | undefined>(undefined);
   const [partnerBidTarget, setPartnerBidTarget] = useState<{
@@ -1089,29 +1092,29 @@ export function TransporterDashboard() {
         }}
       />
 
-      {/* Floating Quick Actions Menu (FAB) — clears mobile bottom nav */}
+      {/* Floating Quick Actions Menu (FAB) — clears mobile bottom nav & top bar */}
       {quickActionsOpen && (
         <div
           onClick={() => setQuickActionsOpen(false)}
           aria-hidden="true"
-          className="fixed inset-0 bg-[#001633]/20 z-30 no-print"
+          className="fixed inset-0 bg-[#001633]/25 z-[45] no-print"
         />
       )}
 
-      <div className="fixed bottom-[72px] right-4 lg:bottom-6 lg:right-6 z-40 flex flex-col items-end gap-2.5 no-print">
+      <div className="fixed bottom-[68px] right-4 lg:bottom-6 lg:right-6 z-50 flex flex-col items-end gap-2 no-print">
         {quickActionsOpen && (
           <div
             role="menu"
             aria-label="Transporter Quick Actions"
-            className="w-72 sm:w-80 bg-white border border-[#c4c6cf] rounded-xl shadow-2xl overflow-hidden"
+            className="w-[min(20rem,calc(100vw-2rem))] max-h-[calc(100dvh-200px)] lg:max-h-[calc(100dvh-112px)] bg-white border border-[#c4c6cf] rounded-xl shadow-2xl overflow-hidden flex flex-col"
           >
-            <div className="px-4 py-2.5 bg-[#f7f9fc] border-b border-[#e0e3e6] flex items-center justify-between">
+            <div className="px-3.5 py-2 bg-[#f7f9fc] border-b border-[#e0e3e6] flex items-center justify-between shrink-0">
               <span className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#3e608b]">
                 Quick Actions
               </span>
               <span className="text-[11px] text-[#74777f]">Fleet &amp; Bidding</span>
             </div>
-            <div className="divide-y divide-[#eef0f3]">
+            <div className="divide-y divide-[#eef0f3] overflow-y-auto overscroll-contain">
               <button
                 type="button"
                 role="menuitem"
@@ -1119,10 +1122,10 @@ export function TransporterDashboard() {
                   setQuickActionsOpen(false);
                   setAddVehicleOpen(true);
                 }}
-                className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
+                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
               >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-9 h-9 rounded-lg bg-[#001633] text-white flex items-center justify-center shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[#001633] text-white flex items-center justify-center shrink-0">
                     <Truck className="w-4 h-4" />
                   </div>
                   <div className="min-w-0">
@@ -1142,10 +1145,10 @@ export function TransporterDashboard() {
                   setQuickActionsOpen(false);
                   setAddDriverOpen(true);
                 }}
-                className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
+                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
               >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-9 h-9 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
                     <UserPlus className="w-4 h-4 text-[#3e608b]" />
                   </div>
                   <div className="min-w-0">
@@ -1165,10 +1168,10 @@ export function TransporterDashboard() {
                   setQuickActionsOpen(false);
                   navigate('/transporter/loads');
                 }}
-                className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
+                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
               >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-9 h-9 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
                     <Search className="w-4 h-4 text-[#3e608b]" />
                   </div>
                   <div className="min-w-0">
@@ -1188,10 +1191,10 @@ export function TransporterDashboard() {
                   setQuickActionsOpen(false);
                   navigate('/consignor/trucks');
                 }}
-                className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
+                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
               >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-9 h-9 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
                     <Gavel className="w-4 h-4 text-[#3e608b]" />
                   </div>
                   <div className="min-w-0">
@@ -1211,10 +1214,10 @@ export function TransporterDashboard() {
                   setQuickActionsOpen(false);
                   navigate('/bids');
                 }}
-                className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
+                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
               >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-9 h-9 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
                     <MessageSquare className="w-4 h-4 text-[#3e608b]" />
                   </div>
                   <div className="min-w-0">
@@ -1236,10 +1239,10 @@ export function TransporterDashboard() {
                   setPage(1);
                   scrollToOpsPanel();
                 }}
-                className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
+                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
               >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-9 h-9 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
                     <ArrowRight className="w-4 h-4 text-[#3e608b]" />
                   </div>
                   <div className="min-w-0">
@@ -1259,16 +1262,39 @@ export function TransporterDashboard() {
                   setQuickActionsOpen(false);
                   navigate('/transporter/dispatch');
                 }}
-                className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
+                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
               >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-9 h-9 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
                     <IdCard className="w-4 h-4 text-[#3e608b]" />
                   </div>
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-[#001633]">Dispatch Fleet &amp; POD</div>
                     <div className="text-[11px] text-[#44474e] truncate">
                       Assign drivers &amp; scan trip POD
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-[#74777f] shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setQuickActionsOpen(false);
+                  setPayoutModalOpen(true);
+                }}
+                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
+                    <Landmark className="w-4 h-4 text-[#3e608b]" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#001633]">Payout Bank / UPI</div>
+                    <div className="text-[11px] text-[#44474e] truncate">
+                      Link account for advance &amp; balance
                     </div>
                   </div>
                 </div>
@@ -1284,7 +1310,7 @@ export function TransporterDashboard() {
           aria-expanded={quickActionsOpen}
           aria-haspopup="menu"
           aria-label="Toggle Transporter Quick Actions Menu"
-          className={`h-12 px-4 rounded-xl shadow-[0_10px_28px_rgba(0,22,51,0.28)] border inline-flex items-center gap-2 text-xs sm:text-sm font-semibold cursor-pointer transition-colors ${
+          className={`h-11 px-4 rounded-xl shadow-[0_10px_28px_rgba(0,22,51,0.28)] border inline-flex items-center gap-2 text-xs sm:text-sm font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
             quickActionsOpen
               ? 'bg-white text-[#001633] border-[#001633]'
               : 'bg-[#001633] hover:bg-[#102b4e] text-white border-white/15'
@@ -1294,6 +1320,13 @@ export function TransporterDashboard() {
           <span>{quickActionsOpen ? 'Close' : 'Quick Actions'}</span>
         </button>
       </div>
+
+      <PaymentAccountModal
+        open={payoutModalOpen}
+        onClose={() => setPayoutModalOpen(false)}
+        title="Transporter Bank Account / UPI"
+        subtitle="Admin releases net advance (after Factory Loading Challan) and final POD balance to this account."
+      />
     </DashboardShell>
   );
 }
