@@ -50,6 +50,7 @@ function getNavForRole(
     return [
       { label: t('nav.consignor.dashboard', 'Dashboard'), to: '/consignor/dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
       { label: t('nav.consignor.postLoad', 'Post a Load'), to: '/consignor/post-load', icon: <PackagePlus className="w-4 h-4" /> },
+      { label: t('nav.bids', 'Bid Desk'), to: '/bids', icon: <Gavel className="w-4 h-4" /> },
       { label: t('nav.consignor.findTrucks', 'Find Trucks'), to: '/consignor/trucks', icon: <Search className="w-4 h-4" /> },
       { label: t('nav.consignor.liveTrips', 'Live Trips'), to: '/trips/trip-1', icon: <Route className="w-4 h-4" /> },
     ];
@@ -58,6 +59,7 @@ function getNavForRole(
     return [
       { label: t('nav.transporter.operations', 'Operations'), to: '/transporter/dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
       { label: t('nav.transporter.loadBoard', 'Load Board'), to: '/transporter/loads', icon: <ClipboardCheck className="w-4 h-4" /> },
+      { label: t('nav.bids', 'Bid Desk'), to: '/bids', icon: <Gavel className="w-4 h-4" /> },
       { label: t('nav.consignor.findTrucks', 'Find Trucks'), to: '/consignor/trucks', icon: <Search className="w-4 h-4" /> },
       { label: t('nav.transporter.dispatch', 'Dispatch & Sync'), to: '/transporter/dispatch', icon: <Route className="w-4 h-4" /> },
       { label: t('nav.transporter.fleet', 'Fleet & Docs'), to: '/transporter/vehicles', icon: <Truck className="w-4 h-4" /> },

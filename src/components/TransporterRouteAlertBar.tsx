@@ -12,16 +12,26 @@ import {
   Send,
   SlidersHorizontal,
   Trash2,
+  Truck,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../context/I18nContext';
 import { api } from '../lib/api';
+import {
+  BROWSER_PUSH_STATUS_EVENT,
+  FLEET_LOAD_MATCHED_EVENT,
+  getBrowserNotificationPermission,
+  requestBrowserNotificationPermission,
+  type BrowserPushPermission,
+} from '../lib/browserNotifications';
 import { Link } from '../lib/router';
 import {
   VEHICLE_TYPES,
   formatINR,
-  type Load,
+  type FleetAlertCoverageResponse,
+  type FleetLoadMatchedEventPayload,
+  type MatchedFleetVehicleSummary,
   type NotificationItem,
   type RoutePreference,
   type SavedFrequentRoute,
@@ -40,7 +50,10 @@ interface MatchedBanner {
   weightMt: number;
   budgetPaise: number;
   reasons: string[];
+  matchSource?: 'FLEET_AVAILABILITY' | 'SAVED_ROUTE' | 'BOTH';
   matchedRouteLabel?: string;
+  matchedVehicles?: MatchedFleetVehicleSummary[];
+  registeredSourceCity?: string;
 }
 
 export const ROUTE_PREFS_UPDATED_EVENT = 'gw:route-preferences-updated';
@@ -49,13 +62,6 @@ export function emitRoutePrefsUpdated(pref: RoutePreference) {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(ROUTE_PREFS_UPDATED_EVENT, { detail: pref }));
   }
-}
-
-function getBrowserPushState(): 'granted' | 'denied' | 'default' | 'unsupported' {
-  if (typeof window === 'undefined' || !('Notification' in window)) {
-    return 'unsupported';
-  }
-  return Notification.permission;
 }
 
 export function TransporterRouteAlertBar() {
@@ -72,8 +78,12 @@ export function TransporterRouteAlertBar() {
   const [selectedVehicles, setSelectedVehicles] = useState<string[]>([]);
   const [pushEnabled, setPushEnabled] = useState(false);
   const [inAppAlertsEnabled, setInAppAlertsEnabled] = useState(true);
-  const [browserPerm, setBrowserPerm] = useState<'granted' | 'denied' | 'default' | 'unsupported'>(() =>
-    getBrowserPushState()
+  const [fleetAlertsEnabled, setFleetAlertsEnabled] = useState(true);
+  const [fleetPushEnabled, setFleetPushEnabled] = useState(true);
+  const [fleetCoverage, setFleetCoverage] = useState<FleetAlertCoverageResponse | null>(null);
+  const [testingFleetAlert, setTestingFleetAlert] = useState(false);
+  const [browserPerm, setBrowserPerm] = useState<BrowserPushPermission>(() =>
+    getBrowserNotificationPermission()
   );
 
   // Add new saved frequent route form state
@@ -96,17 +106,33 @@ export function TransporterRouteAlertBar() {
     setSelectedVehicles(p.vehicleTypes || []);
     setPushEnabled(Boolean(p.browserPushEnabled));
     setInAppAlertsEnabled(p.inAppAlertsEnabled !== false);
+    setFleetAlertsEnabled(p.fleetAvailabilityAlertsEnabled !== false);
+    setFleetPushEnabled(p.fleetAvailabilityPushEnabled !== false);
   }, []);
 
   const loadPreferences = useCallback(async () => {
     if (!user || user.role !== 'TRANSPORTER') return;
     try {
-      const p = await api<RoutePreference>('/transporter/route-preferences');
+      const [p, cov] = await Promise.all([
+        api<RoutePreference>('/transporter/route-preferences'),
+        api<FleetAlertCoverageResponse>('/transporter/fleet-alert-coverage').catch(() => null),
+      ]);
       syncFromPref(p);
+      if (cov) setFleetCoverage(cov);
     } catch {
       // ignore initial error
     }
   }, [syncFromPref, user]);
+
+  const loadFleetCoverage = useCallback(async () => {
+    if (!user || user.role !== 'TRANSPORTER') return;
+    try {
+      const cov = await api<FleetAlertCoverageResponse>('/transporter/fleet-alert-coverage');
+      setFleetCoverage(cov);
+    } catch {
+      // ignore
+    }
+  }, [user]);
 
   const checkRecentMatchNotification = useCallback(async () => {
     if (!user || user.role !== 'TRANSPORTER') return;
@@ -116,7 +142,11 @@ export function TransporterRouteAlertBar() {
       if (unreadMatch && unreadMatch.targetUrl.includes('/loads/')) {
         const loadId = unreadMatch.targetUrl.split('/loads/')[1]?.split('/')[0];
         if (loadId) {
-          const titleClean = unreadMatch.title.replace(/^Matched Load\s+/i, '').replace(/^Route Match:\s+/i, '');
+          const isFleet = unreadMatch.title.toLowerCase().startsWith('fleet match');
+          const titleClean = unreadMatch.title
+            .replace(/^Fleet Match\s+/i, '')
+            .replace(/^Matched Load\s+/i, '')
+            .replace(/^Route Match:\s+/i, '');
           const [codePart, routePart] = titleClean.split(':').map((s) => s.trim());
           const [oCity, dCity] = (routePart || '').split('→').map((s) => s.trim());
           setAlert({
@@ -128,7 +158,12 @@ export function TransporterRouteAlertBar() {
             material: unreadMatch.body,
             weightMt: 0,
             budgetPaise: 0,
-            reasons: ['Matches your saved frequent route'],
+            matchSource: isFleet ? 'FLEET_AVAILABILITY' : 'SAVED_ROUTE',
+            reasons: [
+              isFleet
+                ? 'Matches your available fleet at registered source city'
+                : 'Matches your saved frequent route',
+            ],
           });
         }
       }
@@ -149,70 +184,52 @@ export function TransporterRouteAlertBar() {
       } else {
         void loadPreferences();
       }
+      void loadFleetCoverage();
     };
+
+    const onPermissionChange = (evt: Event) => {
+      const custom = evt as CustomEvent<BrowserPushPermission | undefined>;
+      setBrowserPerm(custom.detail ?? getBrowserNotificationPermission());
+    };
+
+    const onFleetOrRouteMatched = (evt: Event) => {
+      const payload = (evt as CustomEvent<FleetLoadMatchedEventPayload>).detail;
+      if (!payload || payload.companyId !== user.companyId) return;
+      const ld = payload.load;
+      setAlert({
+        id: payload.notificationId || `match-${ld.id}-${Date.now()}`,
+        loadId: ld.id,
+        code: ld.code,
+        originCity: ld.originCity,
+        destCity: ld.destCity,
+        material: ld.material,
+        weightMt: ld.weightMt,
+        budgetPaise: ld.budgetPaise,
+        reasons: payload.reasons || [],
+        matchSource: payload.matchSource,
+        matchedRouteLabel: payload.matchedRouteLabel,
+        matchedVehicles: payload.matchedVehicles,
+        registeredSourceCity: payload.registeredSourceCity,
+      });
+    };
+
     window.addEventListener(ROUTE_PREFS_UPDATED_EVENT, onExternalUpdate);
-
-    const es = new EventSource('/api/events');
-    const onMatched = (evt: MessageEvent) => {
-      try {
-        const payload = JSON.parse(evt.data) as {
-          load: Load;
-          companyId: string;
-          reasons: string[];
-          matchedRouteId?: string;
-          matchedRouteLabel?: string;
-          pushEnabled?: boolean;
-        };
-        if (payload.companyId !== user.companyId) return;
-        const ld = payload.load;
-        setAlert({
-          id: `match-${ld.id}-${Date.now()}`,
-          loadId: ld.id,
-          code: ld.code,
-          originCity: ld.originCity,
-          destCity: ld.destCity,
-          material: ld.material,
-          weightMt: ld.weightMt,
-          budgetPaise: ld.budgetPaise,
-          reasons: payload.reasons || [],
-          matchedRouteLabel: payload.matchedRouteLabel,
-        });
-
-        pushToast(
-          `New load on ${ld.originCity} → ${ld.destCity}: ${ld.material} (${ld.weightMt} MT)`,
-          'info'
-        );
-
-        const shouldPush = payload.pushEnabled ?? true;
-        if (
-          shouldPush &&
-          typeof window !== 'undefined' &&
-          'Notification' in window &&
-          Notification.permission === 'granted'
-        ) {
-          new Notification(`Route Match: ${ld.originCity} → ${ld.destCity}`, {
-            body: `${ld.code} · ${ld.material} (${ld.weightMt} MT · ${formatINR(ld.budgetPaise)})`,
-            tag: `gw-load-${ld.id}`,
-          });
-        }
-      } catch {
-        // ignore parse errors
-      }
-    };
-
-    es.addEventListener('load:matched', onMatched as EventListener);
+    window.addEventListener(BROWSER_PUSH_STATUS_EVENT, onPermissionChange);
+    window.addEventListener(FLEET_LOAD_MATCHED_EVENT, onFleetOrRouteMatched);
     return () => {
       window.removeEventListener(ROUTE_PREFS_UPDATED_EVENT, onExternalUpdate);
-      es.removeEventListener('load:matched', onMatched as EventListener);
-      es.close();
+      window.removeEventListener(BROWSER_PUSH_STATUS_EVENT, onPermissionChange);
+      window.removeEventListener(FLEET_LOAD_MATCHED_EVENT, onFleetOrRouteMatched);
     };
-  }, [user, loadPreferences, checkRecentMatchNotification, syncFromPref, pushToast]);
+  }, [user, loadPreferences, loadFleetCoverage, checkRecentMatchNotification, syncFromPref]);
 
   if (!user || user.role !== 'TRANSPORTER') return null;
 
   const savedRoutes: SavedFrequentRoute[] = prefs?.savedRoutes ?? [];
   const activeSavedRoutes = savedRoutes.filter((r) => r.alertsEnabled);
   const pushRoutesCount = activeSavedRoutes.filter((r) => r.pushEnabled).length;
+  const eligibleFleetCount = fleetCoverage?.eligibleVehiclesCount ?? 0;
+  const monitoredSourceCities = fleetCoverage?.monitoredSourceCities ?? [];
 
   const toggleVehicleItem = (value: string) => {
     setSelectedVehicles((prev) =>
@@ -221,17 +238,18 @@ export function TransporterRouteAlertBar() {
   };
 
   const enableBrowserPush = async () => {
-    const state = getBrowserPushState();
+    const state = getBrowserNotificationPermission();
     setBrowserPerm(state);
     if (state === 'unsupported') {
       pushToast('Browser notifications are unavailable in this preview frame; live top-bar alerts stay active.', 'info');
       return;
     }
-    try {
-      const perm = await Notification.requestPermission();
-      setBrowserPerm(perm);
-      if (perm === 'granted') {
-        setPushEnabled(true);
+    const perm = await requestBrowserNotificationPermission();
+    setBrowserPerm(perm);
+    if (perm === 'granted') {
+      setPushEnabled(true);
+      setFleetPushEnabled(true);
+      try {
         const updated = await api<RoutePreference>('/transporter/route-preferences', {
           method: 'PUT',
           body: JSON.stringify({
@@ -242,19 +260,22 @@ export function TransporterRouteAlertBar() {
             vehicleTypes: selectedVehicles,
             browserPushEnabled: true,
             inAppAlertsEnabled,
+            fleetAvailabilityAlertsEnabled: fleetAlertsEnabled,
+            fleetAvailabilityPushEnabled: true,
             savedRoutes,
           }),
         });
         syncFromPref(updated);
         emitRoutePrefsUpdated(updated);
-        pushToast('Browser push notifications enabled for saved routes.', 'success');
-      } else {
-        setPushEnabled(false);
-        pushToast('Browser notification permission blocked or dismissed; in-app route alerts remain active.', 'info');
+        pushToast('Browser push notifications enabled for fleet availability and saved routes.', 'success');
+      } catch {
+        pushToast('Browser push permission granted.', 'success');
       }
-    } catch {
-      setBrowserPerm(getBrowserPushState());
-      pushToast('Browser push permission blocked in this frame; in-app alerts remain active.', 'info');
+    } else if (perm === 'denied') {
+      setPushEnabled(false);
+      pushToast('Browser notification permission blocked in browser settings; in-app alerts remain active.', 'info');
+    } else {
+      pushToast('Browser notification permission dismissed; click Allow Browser Push when ready.', 'info');
     }
   };
 
@@ -295,8 +316,8 @@ export function TransporterRouteAlertBar() {
       setNewMinWeight('');
       pushToast(`Saved alert for ${o} → ${d}.`, 'success');
 
-      if (newPushEnabled && getBrowserPushState() === 'default') {
-        void Notification.requestPermission().then((perm) => setBrowserPerm(perm)).catch(() => {});
+      if (newPushEnabled && getBrowserNotificationPermission() === 'default') {
+        void requestBrowserNotificationPermission().then((perm) => setBrowserPerm(perm));
       }
     } catch (err) {
       pushToast((err as Error).message, 'error');
@@ -320,8 +341,8 @@ export function TransporterRouteAlertBar() {
       );
       syncFromPref(res.pref);
       emitRoutePrefsUpdated(res.pref);
-      if (patch.pushEnabled && getBrowserPushState() === 'default') {
-        void Notification.requestPermission().then((perm) => setBrowserPerm(perm)).catch(() => {});
+      if (patch.pushEnabled && getBrowserNotificationPermission() === 'default') {
+        void requestBrowserNotificationPermission().then((perm) => setBrowserPerm(perm));
       }
     } catch (err) {
       pushToast((err as Error).message, 'error');
@@ -360,8 +381,28 @@ export function TransporterRouteAlertBar() {
     }
   };
 
-  const savePrefs = async () => {
+  const handleSendTestFleetAlert = async (vehicleId?: string) => {
+    setTestingFleetAlert(true);
+    try {
+      await api('/transporter/fleet-alerts/test', {
+        method: 'POST',
+        body: JSON.stringify({ vehicleId }),
+      });
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setTestingFleetAlert(false);
+    }
+  };
+
+  const savePrefs = async (overrides?: {
+    fleetAvailabilityAlertsEnabled?: boolean;
+    fleetAvailabilityPushEnabled?: boolean;
+    closeModal?: boolean;
+  }) => {
     setSaving(true);
+    const nextFleetAlerts = overrides?.fleetAvailabilityAlertsEnabled ?? fleetAlertsEnabled;
+    const nextFleetPush = overrides?.fleetAvailabilityPushEnabled ?? fleetPushEnabled;
     try {
       const updated = await api<RoutePreference>('/transporter/route-preferences', {
         method: 'PUT',
@@ -373,13 +414,18 @@ export function TransporterRouteAlertBar() {
           vehicleTypes: selectedVehicles,
           browserPushEnabled: pushEnabled,
           inAppAlertsEnabled,
+          fleetAvailabilityAlertsEnabled: nextFleetAlerts,
+          fleetAvailabilityPushEnabled: nextFleetPush,
           savedRoutes,
         }),
       });
       syncFromPref(updated);
       emitRoutePrefsUpdated(updated);
-      setPrefsOpen(false);
-      pushToast('Route alerts and preferences saved.', 'success');
+      void loadFleetCoverage();
+      if (overrides?.closeModal !== false) {
+        setPrefsOpen(false);
+      }
+      pushToast('Fleet availability & route alert preferences saved.', 'success');
     } catch (err) {
       pushToast((err as Error).message, 'error');
     } finally {
@@ -401,27 +447,31 @@ export function TransporterRouteAlertBar() {
 
   return (
     <div className="no-print space-y-2 mb-5">
-      {/* Persistent compact Saved Route Alerts Strip */}
+      {/* Persistent compact Fleet & Saved Route Alerts Strip */}
       <div className="bg-[#f2f4f7] border border-[#c4c6cf] rounded-lg px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[#001633] min-w-0">
           <BellRing className="w-4 h-4 text-[#da7912] shrink-0" aria-hidden="true" />
           <span className="font-semibold whitespace-nowrap">
             {lang === 'hi'
-              ? `सेव किए गए रूट अलर्ट (${activeSavedRoutes.length}):`
-              : `Frequent Route Alerts (${activeSavedRoutes.length} active):`}
+              ? `फ्रीक्वेंट रूट (${activeSavedRoutes.length}) · फ्लीट पुश (${eligibleFleetCount}):`
+              : `Fleet & Route Alerts (${eligibleFleetCount} truck${eligibleFleetCount === 1 ? '' : 's'} · ${activeSavedRoutes.length} route${activeSavedRoutes.length === 1 ? '' : 's'}):`}
           </span>
-          <span className="text-[#44474e] truncate">{routeSummaryText}</span>
+          <span className="text-[#44474e] truncate">
+            {monitoredSourceCities.length > 0
+              ? `Source hubs: ${monitoredSourceCities.slice(0, 3).join(', ')}${monitoredSourceCities.length > 3 ? ` +${monitoredSourceCities.length - 3}` : ''}`
+              : routeSummaryText}
+          </span>
           <span aria-hidden="true" className="text-[#9fa3ab]">·</span>
           <span
             className={`font-medium whitespace-nowrap ${
-              browserPerm === 'granted' && pushRoutesCount > 0
+              browserPerm === 'granted' && (fleetPushEnabled || pushRoutesCount > 0)
                 ? 'text-[#218653]'
                 : 'text-[#3e608b]'
             }`}
           >
-            {browserPerm === 'granted' && pushRoutesCount > 0
-              ? `Push On (${pushRoutesCount} route${pushRoutesCount === 1 ? '' : 's'})`
-              : pushRoutesCount > 0
+            {browserPerm === 'granted' && (fleetPushEnabled || pushRoutesCount > 0)
+              ? `Browser Push Active`
+              : fleetAlertsEnabled || pushRoutesCount > 0
               ? 'In-App Alerts Active'
               : 'Alerts Paused'}
           </span>
@@ -441,14 +491,15 @@ export function TransporterRouteAlertBar() {
           <button
             type="button"
             onClick={() => {
-              setBrowserPerm(getBrowserPushState());
+              setBrowserPerm(getBrowserNotificationPermission());
+              void loadFleetCoverage();
               setPrefsOpen(true);
             }}
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-white border border-[#c4c6cf] hover:bg-[#e6e8eb] text-[11px] font-semibold text-[#001633] cursor-pointer whitespace-nowrap shrink-0"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
             <span>
-              {lang === 'hi' ? 'रूट अलर्ट प्रबंधित करें' : 'Manage Route Alerts'}
+              {lang === 'hi' ? 'फ्लीट व रूट अलर्ट' : 'Manage Alerts'}
             </span>
           </button>
         </div>
@@ -463,7 +514,13 @@ export function TransporterRouteAlertBar() {
           <div className="space-y-1 min-w-0">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <span className="text-[11px] font-bold uppercase tracking-wider text-[#ffb77d]">
-                {lang === 'hi' ? 'नया रूट मैच लोड' : 'New Route Match'}
+                {alert.matchedVehicles && alert.matchedVehicles.length > 0
+                  ? lang === 'hi'
+                    ? 'फ्लीट उपलब्धता मैच'
+                    : `Fleet Match · ${alert.registeredSourceCity || alert.originCity}`
+                  : lang === 'hi'
+                  ? 'नया रूट मैच लोड'
+                  : 'New Route Match'}
               </span>
               <span aria-hidden="true" className="text-[#3e608b]">·</span>
               <span className="font-mono text-xs font-bold text-[#afc7f3]">{alert.code}</span>
@@ -474,6 +531,13 @@ export function TransporterRouteAlertBar() {
               </span>
             </div>
             <div className="text-xs text-[#d5e3ff] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              {alert.matchedVehicles && alert.matchedVehicles.length > 0 && (
+                <span className="inline-flex items-center gap-1 font-mono font-bold text-[#a7dec0]">
+                  <Truck className="w-3.5 h-3.5 shrink-0" />
+                  {alert.matchedVehicles.map((v) => v.regNo).slice(0, 2).join(', ')}
+                  {alert.matchedVehicles.length > 2 ? ` +${alert.matchedVehicles.length - 2}` : ''}
+                </span>
+              )}
               <span>{alert.material}</span>
               {alert.weightMt > 0 && <span className="tabular-nums">· {alert.weightMt} MT</span>}
               {alert.budgetPaise > 0 && (
@@ -507,13 +571,13 @@ export function TransporterRouteAlertBar() {
         </div>
       )}
 
-      {/* Saved Frequent Routes & Push Alerts Modal */}
+      {/* Saved Frequent Routes & Fleet Push Alerts Modal */}
       {prefsOpen && (
         <div
           className="fixed inset-0 z-50 bg-[#001633]/60 flex items-center justify-center p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Saved Frequent Routes and Push Alerts"
+          aria-label="Fleet Availability and Frequent Route Push Alerts"
           onClick={(e) => {
             if (e.target === e.currentTarget) setPrefsOpen(false);
           }}
@@ -523,11 +587,11 @@ export function TransporterRouteAlertBar() {
               <div>
                 <h3 className="font-display text-base font-bold text-[#001633]">
                   {lang === 'hi'
-                    ? 'सेव किए गए रूट और पुश नोटिफिकेशन अलर्ट'
-                    : 'Saved Frequent Routes & Load Alerts'}
+                    ? 'फ्लीट उपलब्धता व रूट पुश अलर्ट'
+                    : 'Fleet Availability & Route Push Alerts'}
                 </h3>
                 <p className="text-xs text-[#44474e]">
-                  Save your regular freight corridors to get instant in-app and browser push notifications when matching loads are posted.
+                  Receive instant browser push notifications when newly posted loads match your available trucks at their registered source city or saved freight routes.
                 </p>
               </div>
               <button
@@ -569,17 +633,27 @@ export function TransporterRouteAlertBar() {
                       type="button"
                       onClick={() => void enableBrowserPush()}
                       className={`h-9 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
-                        browserPerm === 'granted' && pushEnabled
+                        browserPerm === 'granted' && (pushEnabled || fleetPushEnabled)
                           ? 'bg-[#e6f4ec] border border-[#218653]/30 text-[#218653]'
                           : 'bg-[#001633] text-white hover:bg-[#102b4e]'
                       }`}
                     >
                       <Bell className="w-3.5 h-3.5" />
                       <span>
-                        {browserPerm === 'granted' && pushEnabled
+                        {browserPerm === 'granted' && (pushEnabled || fleetPushEnabled)
                           ? 'Browser Push Ready'
                           : 'Allow Browser Push'}
                       </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleSendTestFleetAlert()}
+                      disabled={testingFleetAlert}
+                      className="h-9 px-3 rounded-lg border border-[#3e608b] bg-[#f7f9fc] hover:bg-[#eceef1] text-xs font-semibold text-[#001633] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+                    >
+                      <Truck className="w-3.5 h-3.5 text-[#da7912]" />
+                      <span>{testingFleetAlert ? 'Sending...' : 'Test Fleet Push'}</span>
                     </button>
 
                     <button
@@ -589,7 +663,7 @@ export function TransporterRouteAlertBar() {
                       className="h-9 px-3 rounded-lg border border-[#c4c6cf] bg-white hover:bg-[#f2f4f7] text-xs font-semibold text-[#001633] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
                     >
                       <Send className="w-3.5 h-3.5 text-[#3e608b]" />
-                      <span>{testingAlert ? 'Sending...' : 'Send Test Alert'}</span>
+                      <span>{testingAlert ? 'Sending...' : 'Test Route Alert'}</span>
                     </button>
                   </div>
                 </div>
@@ -601,8 +675,114 @@ export function TransporterRouteAlertBar() {
                     onChange={(e) => setInAppAlertsEnabled(e.target.checked)}
                     className="w-4 h-4 rounded border-[#c4c6cf] accent-[#001633]"
                   />
-                  <span>Show live top-bar load match banner when a saved route matches</span>
+                  <span>Show live top-bar load match banner when a fleet truck or saved route matches</span>
                 </label>
+              </div>
+
+              {/* 1B. Fleet Availability at Registered Source Location */}
+              <div className="pb-5 border-b border-[#e0e3e6] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-[#001633] text-sm flex items-center gap-1.5">
+                      <Truck className="w-4 h-4 text-[#3e608b]" />
+                      <span>Fleet Availability Source-Location Push</span>
+                    </div>
+                    <p className="text-[11px] text-[#44474e] mt-0.5">
+                      Automatically matches newly published loads to your KYC-approved, available trucks registered at that origin city.
+                    </p>
+                  </div>
+                  <span className="text-[11px] font-semibold text-[#001633] tabular-nums">
+                    {eligibleFleetCount} of {fleetCoverage?.totalVehiclesCount ?? 0} trucks monitored
+                  </span>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                  <label className="inline-flex items-center gap-2 text-xs text-[#191c1e] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={fleetAlertsEnabled}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setFleetAlertsEnabled(checked);
+                        void savePrefs({ fleetAvailabilityAlertsEnabled: checked, closeModal: false });
+                      }}
+                      className="w-4 h-4 rounded border-[#c4c6cf] accent-[#001633]"
+                    />
+                    <span>Alert for available trucks at source city</span>
+                  </label>
+
+                  <label className="inline-flex items-center gap-2 text-xs text-[#191c1e] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={fleetPushEnabled}
+                      disabled={!fleetAlertsEnabled}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setFleetPushEnabled(checked);
+                        if (checked && getBrowserNotificationPermission() === 'default') {
+                          void requestBrowserNotificationPermission().then((perm) => setBrowserPerm(perm));
+                        }
+                        void savePrefs({ fleetAvailabilityPushEnabled: checked, closeModal: false });
+                      }}
+                      className="w-4 h-4 rounded border-[#c4c6cf] accent-[#001633]"
+                    />
+                    <span>Push browser notification on fleet match</span>
+                  </label>
+                </div>
+
+                {fleetCoverage && fleetCoverage.items.length > 0 && (
+                  <div className="border border-[#e0e3e6] rounded-lg divide-y divide-[#e0e3e6] max-h-48 overflow-y-auto">
+                    {fleetCoverage.items.map((item) => (
+                      <div
+                        key={item.vehicleId}
+                        className="px-3 py-2.5 bg-white flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-bold text-[#001633]">{item.regNo}</span>
+                            <span className="text-[11px] text-[#44474e]">
+                              {item.category} · {item.capacityMt} MT
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[#44474e] mt-0.5">
+                            Source:{' '}
+                            <strong className="text-[#001633]">{item.registeredSourceCity}</strong>
+                            {item.preferredDest ? ` → Prefers ${item.preferredDest}` : ''}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {item.eligibleForAlerts ? (
+                            <>
+                              <span className="text-[11px] font-semibold text-[#218653] tabular-nums">
+                                Active · {item.matchingOpenLoadsCount} open load{item.matchingOpenLoadsCount === 1 ? '' : 's'}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={testingFleetAlert}
+                                onClick={() => void handleSendTestFleetAlert(item.vehicleId)}
+                                className="px-2 py-1 rounded border border-[#c4c6cf] hover:bg-[#f2f4f7] text-[11px] font-semibold text-[#001633] cursor-pointer"
+                              >
+                                Test
+                              </button>
+                            </>
+                          ) : (
+                            <span className="text-[11px] font-medium text-[#74777f]">
+                              Paused ({item.ineligibleReason})
+                            </span>
+                          )}
+                          <Link
+                            to={`/transporter/vehicles/${item.vehicleId}`}
+                            onClick={() => setPrefsOpen(false)}
+                            className="text-[11px] font-semibold text-[#3e608b] hover:underline"
+                          >
+                            Edit
+                          </Link>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* 2. Add New Frequent Route Alert */}

@@ -4,19 +4,26 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Eye,
+  FileCheck,
   FileDown,
   FileText,
   Navigation,
   Printer,
   QrCode,
   Receipt,
+  ScanLine,
   Smartphone,
   Star,
+  Trash2,
   Truck,
+  Upload,
+  X,
 } from 'lucide-react';
 import { DashboardShell } from '../components/AppShell';
 import { BottomSheetModal } from '../components/BottomSheetModal';
 import { BrandMark } from '../components/BrandMark';
+import { DocumentScanOverlay } from '../components/DocumentScanOverlay';
 import { EscrowSummaryPanel } from '../components/EscrowSummaryPanel';
 import { EwayBillModule } from '../components/EwayBillModule';
 import { IndiaCorridorMap } from '../components/IndiaCorridorMap';
@@ -30,6 +37,7 @@ import { TripAiEtaCard } from '../components/TripAiEtaCard';
 import { TripInvoiceModal } from '../components/TripInvoiceModal';
 import { TripProgressBar } from '../components/TripProgressBar';
 import { UnlockedContactsCard } from '../components/UnlockedContactsCard';
+import { processComplianceFile } from '../components/VehicleDocumentsIntake';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../context/I18nContext';
 import { api, downloadFile } from '../lib/api';
@@ -96,6 +104,21 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
   const [myComment, setMyComment] = useState('');
   const [myTags, setMyTags] = useState<string[]>(['On-Time Delivery', 'Clean POD']);
   const [submittingReview, setSubmittingReview] = useState(false);
+
+  const [podModalOpen, setPodModalOpen] = useState(false);
+  const [podReceiverName, setPodReceiverName] = useState('');
+  const [podFileKey, setPodFileKey] = useState('pod-signed-gate-receipt.jpg');
+  const [podScanPayload, setPodScanPayload] = useState<{
+    fileName: string;
+    mimeType: string;
+    previewDataUrl: string;
+    sizeLabel: string;
+  } | null>(null);
+  const [podScanOpen, setPodScanOpen] = useState(false);
+  const [processingPodFile, setProcessingPodFile] = useState(false);
+  const [submittingPod, setSubmittingPod] = useState(false);
+  const [podPreviewOpen, setPodPreviewOpen] = useState(false);
+  const podFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const fetchEtaTelemetry = useCallback(async () => {
     try {
@@ -303,9 +326,53 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
     }
   };
 
+  const handlePickPodFile = async (file: File | undefined) => {
+    if (!file) return;
+    setProcessingPodFile(true);
+    try {
+      const processed = await processComplianceFile(file);
+      setPodScanPayload(processed);
+      setPodFileKey(processed.fileName);
+      pushToast(`POD file ready (${processed.sizeLabel}).`, 'success');
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setProcessingPodFile(false);
+    }
+  };
+
+  const handleSubmitPod = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!trip) return;
+    setSubmittingPod(true);
+    try {
+      await api(`/trips/${trip.id}/deliver`, {
+        method: 'POST',
+        body: JSON.stringify({
+          receiverName: podReceiverName,
+          podFileKey: podScanPayload?.fileName || podFileKey,
+          podPreviewDataUrl: podScanPayload?.previewDataUrl,
+          podMimeType: podScanPayload?.mimeType,
+        }),
+      });
+      setPodModalOpen(false);
+      setPodReceiverName('');
+      setPodScanPayload(null);
+      pushToast('Signed POD uploaded and delivery confirmed!', 'success');
+      void fetchTrip();
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setSubmittingPod(false);
+    }
+  };
+
   const hasOpenDispute = disputes.some((d) => d.status !== 'RESOLVED');
   const isTripCompleted = Boolean(trip?.deliveredAt || load?.status === 'DELIVERED');
   const alreadyReviewedByMe = Boolean(user && reviews.some((r) => r.reviewerId === user.id));
+  const podDoc = documents.find((d) => d.type === 'POD');
+  const podPreviewUrl = trip?.podPreviewDataUrl || podDoc?.previewDataUrl;
+  const podMime = trip?.podMimeType || podDoc?.mimeType || 'image/jpeg';
 
   return (
     <DashboardShell
@@ -952,9 +1019,24 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
 
               {/* Documents */}
               <div className="bg-white border border-[#e0e3e6] rounded-lg p-5 space-y-3 print-avoid-break">
-                <h2 className="font-display text-base font-bold text-[#001633]">
-                  Trip Documents &amp; POD
-                </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-display text-base font-bold text-[#001633]">
+                    Trip Documents &amp; POD
+                  </h2>
+                  {!trip.podFileKey &&
+                    trip.startedAt &&
+                    !trip.deliveredAt &&
+                    (user?.role === 'TRANSPORTER' || user?.role === 'ADMIN') && (
+                      <button
+                        type="button"
+                        onClick={() => setPodModalOpen(true)}
+                        className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-[#218653] hover:bg-[#196b41] text-white text-xs font-semibold cursor-pointer whitespace-nowrap no-print"
+                      >
+                        <ScanLine className="w-3.5 h-3.5" />
+                        <span>Scan &amp; Submit POD</span>
+                      </button>
+                    )}
+                </div>
                 <EwayBillModule
                   load={load}
                   compact
@@ -967,20 +1049,47 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
                 />
                 <div className="space-y-2.5 text-sm">
                   {trip.podFileKey ? (
-                    <div className="flex items-center justify-between p-3 rounded bg-[#e6f4ec]/50 border border-[#a7dec0]">
-                      <div className="flex items-center gap-2.5">
-                        <FileText className="w-4 h-4 text-[#218653]" />
-                        <span>
-                          Signed POD ({trip.podFileKey}) · Receiver: {trip.receiverName}
-                        </span>
+                    <div className="p-3 rounded-lg bg-[#e6f4ec]/50 border border-[#a7dec0] space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <FileText className="w-4 h-4 text-[#218653] shrink-0" />
+                          <span className="text-xs sm:text-sm font-medium text-[#001633] truncate">
+                            Signed POD ({trip.podFileKey}) · Receiver: {trip.receiverName}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {podPreviewUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setPodPreviewOpen(true)}
+                              className="inline-flex items-center gap-1 h-8 px-2.5 rounded border border-[#a7dec0] bg-white hover:bg-[#f7f9fc] text-xs font-semibold text-[#001633] cursor-pointer whitespace-nowrap no-print"
+                            >
+                              <Eye className="w-3.5 h-3.5 text-[#218653]" />
+                              <span>View POD Scan</span>
+                            </button>
+                          )}
+                          <StatusBadge status="APPROVED" />
+                        </div>
                       </div>
-                      <StatusBadge status="APPROVED" />
+                      {podPreviewUrl && podMime.startsWith('image/') && (
+                        <button
+                          type="button"
+                          onClick={() => setPodPreviewOpen(true)}
+                          className="block w-full text-left rounded-lg overflow-hidden border border-[#a7dec0] bg-white hover:opacity-95 cursor-pointer"
+                        >
+                          <img
+                            src={podPreviewUrl}
+                            alt={`Signed POD for ${load.code}`}
+                            className="w-full max-h-48 object-contain bg-[#f7f9fc]"
+                          />
+                        </button>
+                      )}
                     </div>
                   ) : (
                     documents.length === 0 && (
                       <div className="text-xs text-[#74777f] pt-1">
-                        Proof of Delivery (POD) will appear here once uploaded by the transporter at
-                        destination.
+                        Proof of Delivery (POD) will appear here once scanned or uploaded by the
+                        transporter at destination.
                       </div>
                     )
                   )}
@@ -1428,6 +1537,199 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
           </div>
         </form>
       </BottomSheetModal>
+
+      {/* Inline Camera POD Scan & Delivery Modal */}
+      <BottomSheetModal
+        open={podModalOpen}
+        onClose={() => {
+          setPodModalOpen(false);
+          setPodScanPayload(null);
+        }}
+        title="Scan & Submit Signed POD"
+        subtitle={load ? `${load.code} · ${load.originCity} → ${load.destCity}` : undefined}
+        maxWidthClass="sm:max-w-md"
+      >
+        <form onSubmit={handleSubmitPod} className="space-y-4">
+          <div>
+            <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+              Consignee Receiver Full Name
+            </label>
+            <input
+              type="text"
+              required
+              value={podReceiverName}
+              onChange={(e) => setPodReceiverName(e.target.value)}
+              placeholder="e.g. R. Subramanian (Plant Store)"
+              className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+              Capture Signed POD Slip (Camera / Upload)
+            </label>
+            <input
+              ref={podFileInputRef}
+              type="file"
+              accept="application/pdf,image/png,image/jpeg,image/webp"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                void handlePickPodFile(file);
+                e.target.value = '';
+              }}
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={processingPodFile}
+                onClick={() => setPodScanOpen(true)}
+                className="inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+              >
+                <ScanLine className="w-3.5 h-3.5 text-[#a7dec0]" />
+                <span>Scan POD Camera</span>
+              </button>
+              <button
+                type="button"
+                disabled={processingPodFile}
+                onClick={() => podFileInputRef.current?.click()}
+                className="inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-lg border border-[#c4c6cf] bg-[#f7f9fc] hover:bg-[#eceef1] text-[#001633] text-xs font-semibold cursor-pointer whitespace-nowrap"
+              >
+                <Upload className="w-3.5 h-3.5 text-[#3e608b]" />
+                <span>{processingPodFile ? 'Processing...' : 'Choose File'}</span>
+              </button>
+            </div>
+
+            {podScanPayload && (
+              <div className="p-2.5 rounded-lg bg-[#e6f4ec]/50 border border-[#a7dec0] flex items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {podScanPayload.mimeType.startsWith('image/') ? (
+                    <img
+                      src={podScanPayload.previewDataUrl}
+                      alt={podScanPayload.fileName}
+                      className="w-11 h-11 rounded object-cover border border-[#a7dec0] shrink-0"
+                    />
+                  ) : (
+                    <FileCheck className="w-5 h-5 text-[#218653] shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[#001633] truncate">
+                      {podScanPayload.fileName}
+                    </div>
+                    <div className="text-[11px] text-[#218653] font-mono tabular-nums">
+                      {podScanPayload.sizeLabel} · Ready to submit
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPodScanPayload(null)}
+                  aria-label="Clear captured POD"
+                  className="p-1.5 rounded text-[#74777f] hover:text-[#ba1a1a] cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+              Signed POD Filename
+            </label>
+            <input
+              type="text"
+              required
+              value={podFileKey}
+              onChange={(e) => setPodFileKey(e.target.value)}
+              className="w-full h-11 px-3 rounded border border-[#c4c6cf] text-sm font-mono"
+            />
+          </div>
+
+          <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5 pt-2">
+            <button
+              type="button"
+              onClick={() => {
+                setPodModalOpen(false);
+                setPodScanPayload(null);
+              }}
+              className="w-full sm:w-auto px-4 h-11 sm:h-10 rounded-lg border border-[#c4c6cf] text-sm font-semibold cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submittingPod || processingPodFile}
+              className="w-full sm:w-auto px-5 h-11 sm:h-10 rounded-lg bg-[#218653] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {submittingPod ? 'Uploading...' : 'Confirm Delivery & Submit POD'}
+            </button>
+          </div>
+        </form>
+      </BottomSheetModal>
+
+      <DocumentScanOverlay
+        open={podScanOpen}
+        docType="POD"
+        subjectLabel={vehicle?.regNo || load?.code}
+        onClose={() => setPodScanOpen(false)}
+        onCaptured={(result) => {
+          setPodScanPayload({
+            fileName: result.fileName,
+            mimeType: result.mimeType,
+            previewDataUrl: result.previewDataUrl,
+            sizeLabel: result.sizeLabel,
+          });
+          setPodFileKey(result.fileName);
+          pushToast(`Signed POD scanned (${result.sizeLabel}). Ready to submit.`, 'success');
+        }}
+      />
+
+      {podPreviewOpen && podPreviewUrl && (
+        <div
+          className="fixed inset-0 z-50 bg-[#001633]/65 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Signed POD Preview"
+        >
+          <div className="bg-white border border-[#e0e3e6] rounded-xl max-w-2xl w-full overflow-hidden shadow-2xl">
+            <div className="px-4 py-3 border-b border-[#e0e3e6] bg-[#f7f9fc] flex items-center justify-between gap-2">
+              <div className="min-w-0 flex items-center gap-2">
+                <span className="font-display text-sm font-bold text-[#001633] truncate">
+                  Signed POD · {trip?.podFileKey}
+                </span>
+                <StatusBadge status="APPROVED" />
+              </div>
+              <button
+                type="button"
+                onClick={() => setPodPreviewOpen(false)}
+                aria-label="Close POD preview"
+                className="p-1.5 rounded hover:bg-[#eceef1] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3">
+              <div className="text-xs text-[#44474e]">
+                Receiver: <strong className="text-[#001633]">{trip?.receiverName}</strong>
+              </div>
+              {podMime === 'application/pdf' ? (
+                <iframe
+                  src={podPreviewUrl}
+                  title="Signed POD"
+                  className="w-full h-[420px] border border-[#e0e3e6] rounded-lg"
+                />
+              ) : (
+                <img
+                  src={podPreviewUrl}
+                  alt="Signed POD Scan"
+                  className="w-full max-h-[460px] object-contain border border-[#e0e3e6] rounded-lg bg-[#f7f9fc]"
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </DashboardShell>
   );
 }

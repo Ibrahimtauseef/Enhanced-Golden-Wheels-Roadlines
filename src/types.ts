@@ -722,6 +722,8 @@ export interface Trip {
   etaText: string;
   receiverName?: string;
   podFileKey?: string;
+  podPreviewDataUrl?: string;
+  podMimeType?: string;
   milestones: TripMilestone[];
   pings: GpsPing[];
   booking?: Booking;
@@ -789,6 +791,113 @@ export interface TripAnalyticsResponse {
     freightPaise: number;
   }>;
   recentTrips: TripAnalyticsRecentRow[];
+}
+
+export interface BidWorkspaceItem {
+  kind: 'LOAD_BID' | 'PARTNER_TRUCK_BID';
+  bidId: string;
+  status: BidStatus;
+  actionRequired: boolean;
+  proposedByRole: 'CONSIGNOR' | 'TRANSPORTER' | 'REQUESTER' | 'OWNER';
+  proposedByMe: boolean;
+  loadId?: string;
+  loadCode?: string;
+  material?: string;
+  weightMt?: number;
+  vehicleType?: string;
+  targetBudgetPaise?: number;
+  route: string;
+  originCity: string;
+  destCity: string;
+  distanceKm?: number;
+  vehicleId?: string;
+  vehicleRegNo?: string;
+  vehicleCategory?: string;
+  counterpartyCompanyId: string;
+  counterpartyName: string;
+  amountPaise: number;
+  advancePercent: number;
+  freeLoadingHours: number;
+  detentionRatePerDayPaise: number;
+  validityHours: number;
+  expiresAt?: string;
+  termsChecklist?: string[];
+  note?: string;
+  createdAt: string;
+}
+
+export interface BidWorkspaceResponse {
+  summary: {
+    totalCount: number;
+    pendingCount: number;
+    actionRequiredCount: number;
+    expiringSoonCount: number;
+    acceptedCount: number;
+    rejectedOrExpiredCount: number;
+    winRatePct: number | null;
+    activePipelinePaise: number;
+  };
+  items: BidWorkspaceItem[];
+}
+
+export interface SmartRouteHistoryCorridor {
+  corridor: string;
+  originCity: string;
+  destCity: string;
+  runsCount: number;
+  completedTripsCount: number;
+  totalDistanceKm: number;
+  totalFreightPaise: number;
+  avgRatePerKmPaise: number;
+  avgTransitHours: number | null;
+  lastSeenAt: string;
+  vehiclesUsed: string[];
+  sources: string[];
+  alertSaved: boolean;
+  liveForwardLoadsCount: number;
+  liveReturnLoadsCount: number;
+  topForwardLoad?: {
+    id: string;
+    code: string;
+    material: string;
+    weightMt: number;
+    budgetPaise: number;
+  };
+  topReturnLoad?: {
+    id: string;
+    code: string;
+    material: string;
+    weightMt: number;
+    budgetPaise: number;
+  };
+}
+
+export interface SmartRouteHistoryRun {
+  id: string;
+  vehicleId: string;
+  vehicleRegNo: string;
+  corridor: string;
+  originCity: string;
+  destCity: string;
+  runsCount: number;
+  source: string;
+  lastSeenAt: string;
+  freightPaise?: number;
+  tripId?: string;
+}
+
+export interface SmartRouteHistoryResponse {
+  summary: {
+    totalCorridors: number;
+    totalLoggedRuns: number;
+    topYieldCorridor: string | null;
+    topYieldRatePerKmPaise: number;
+    avgCorridorRatePerKmPaise: number;
+    backhaulOpportunityCount: number;
+    savedAlertsCoveredCount: number;
+  };
+  corridors: SmartRouteHistoryCorridor[];
+  recentRuns: SmartRouteHistoryRun[];
 }
 
 export type SegmentEtaStatus = 'COMPLETED' | 'ACTIVE' | 'UPCOMING';
@@ -1028,8 +1137,62 @@ export interface RoutePreference {
   vehicleTypes: string[];
   browserPushEnabled: boolean;
   inAppAlertsEnabled?: boolean;
+  fleetAvailabilityAlertsEnabled?: boolean;
+  fleetAvailabilityPushEnabled?: boolean;
   savedRoutes?: SavedFrequentRoute[];
   updatedAt: string;
+}
+
+export interface MatchedFleetVehicleSummary {
+  id: string;
+  regNo: string;
+  category: string;
+  capacityMt: number;
+  registeredSourceCity: string;
+  preferredDest?: string;
+  distanceFromOriginKm: number | null;
+  bodyCompatible: boolean;
+  destMatch: boolean;
+}
+
+export interface FleetAlertCoverageItem {
+  vehicleId: string;
+  regNo: string;
+  category: string;
+  capacityMt: number;
+  registeredSourceCity: string;
+  preferredDest?: string;
+  availableFrom?: string;
+  operationalStatus: VehicleOperationalStatus;
+  isAvailable: boolean;
+  kyc: KycStatus;
+  engaged: boolean;
+  eligibleForAlerts: boolean;
+  ineligibleReason?: string;
+  matchingOpenLoadsCount: number;
+}
+
+export interface FleetAlertCoverageResponse {
+  fleetAvailabilityAlertsEnabled: boolean;
+  fleetAvailabilityPushEnabled: boolean;
+  browserPushEnabled: boolean;
+  monitoredSourceCities: string[];
+  eligibleVehiclesCount: number;
+  totalVehiclesCount: number;
+  items: FleetAlertCoverageItem[];
+}
+
+export interface FleetLoadMatchedEventPayload {
+  load: Load;
+  companyId: string;
+  reasons: string[];
+  matchSource?: 'FLEET_AVAILABILITY' | 'SAVED_ROUTE' | 'BOTH';
+  matchedRouteId?: string;
+  matchedRouteLabel?: string;
+  matchedVehicles?: MatchedFleetVehicleSummary[];
+  registeredSourceCity?: string;
+  pushEnabled: boolean;
+  notificationId?: string;
 }
 
 export type HeatSignal = 'HIGH_DEMAND' | 'BALANCED' | 'SURPLUS_FLEET';

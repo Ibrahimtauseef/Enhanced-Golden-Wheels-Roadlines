@@ -1554,9 +1554,7 @@ export function ConsignorDashboard() {
                 role="menuitem"
                 onClick={() => {
                   setQuickActionsOpen(false);
-                  setLoadFilter('BIDS_WAITING');
-                  setPage(1);
-                  scrollToLoadsTable();
+                  navigate('/bids');
                 }}
                 className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
               >
@@ -1565,11 +1563,11 @@ export function ConsignorDashboard() {
                     <Gavel className="w-4 h-4 text-[#3e608b]" />
                   </div>
                   <div className="min-w-0">
-                    <div className="text-xs font-bold text-[#001633]">Review Waiting Bids</div>
+                    <div className="text-xs font-bold text-[#001633]">Bid Management Desk</div>
                     <div className="text-[11px] text-[#44474e] truncate tabular-nums">
                       {bidsWaitingCount > 0
                         ? `${bidsWaitingCount} bid(s) waiting for action`
-                        : 'Filter loads with pending bids'}
+                        : 'Manage all quotes & counteroffers'}
                     </div>
                   </div>
                 </div>

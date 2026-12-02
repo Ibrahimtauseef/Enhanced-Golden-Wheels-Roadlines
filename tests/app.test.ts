@@ -2305,5 +2305,199 @@ describe('Golden Wheels Roadlines API & Core Workflows', () => {
     assert.ok(driverDocs.some((d) => d.type === 'DL' && d.status === 'IN_REVIEW'));
     assert.ok(driverDocs.some((d) => d.type === 'DRIVER_PHOTO' && d.status === 'IN_REVIEW'));
   });
+
+  it('serves role-scoped bid workspace summary & items across consignor and transporter', async () => {
+    const unauth = await apiReq<any>('/bids/workspace', {});
+    assert.equal(unauth.status, 401);
+
+    const conWs = await apiReq<any>('/bids/workspace', {}, consignorToken);
+    assert.equal(conWs.status, 200);
+    assert.ok(conWs.data.summary);
+    assert.equal(typeof conWs.data.summary.totalCount, 'number');
+    assert.equal(typeof conWs.data.summary.actionRequiredCount, 'number');
+    assert.ok(Array.isArray(conWs.data.items));
+    assert.ok(conWs.data.items.every((i: any) => i.kind === 'LOAD_BID'));
+
+    const trWs = await apiReq<any>('/bids/workspace', {}, transporterToken);
+    assert.equal(trWs.status, 200);
+    assert.ok(trWs.data.summary);
+    assert.equal(typeof trWs.data.summary.activePipelinePaise, 'number');
+    assert.ok(Array.isArray(trWs.data.items));
+    assert.ok(trWs.data.items.length >= 1);
+  });
+
+  it('aggregates smart route history corridors, yield, and backhaul counts (fleet & per-vehicle)', async () => {
+    const forbidden = await apiReq<any>('/transporter/route-history', {}, consignorToken);
+    assert.equal(forbidden.status, 403);
+
+    const globalRes = await apiReq<any>('/transporter/route-history', {}, transporterToken);
+    assert.equal(globalRes.status, 200);
+    assert.ok(globalRes.data.summary);
+    assert.ok(globalRes.data.summary.totalCorridors >= 1);
+    assert.ok(globalRes.data.summary.totalLoggedRuns >= 1);
+    assert.ok(Array.isArray(globalRes.data.corridors));
+    assert.ok(Array.isArray(globalRes.data.recentRuns));
+
+    const vehRes = await apiReq<any[]>('/vehicles', {}, transporterToken);
+    assert.equal(vehRes.status, 200);
+    const firstVeh = vehRes.data[0];
+    assert.ok(firstVeh?.id);
+
+    const scopedRes = await apiReq<any>(
+      `/transporter/route-history?vehicleId=${encodeURIComponent(firstVeh.id)}`,
+      {},
+      transporterToken
+    );
+    assert.equal(scopedRes.status, 200);
+    assert.ok(Array.isArray(scopedRes.data.corridors));
+    for (const run of scopedRes.data.recentRuns) {
+      assert.equal(run.vehicleId, firstVeh.id);
+    }
+  });
+
+  it('persists scanned camera POD image preview on delivered trip and POD document record', async () => {
+    const tinyPngDataUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+
+    const tripsRes = await apiReq<any[]>('/trips', {}, transporterToken);
+    assert.equal(tripsRes.status, 200);
+    const targetTrip = tripsRes.data[0];
+    assert.ok(targetTrip?.id);
+
+    const deliverRes = await apiReq<any>(
+      `/trips/${targetTrip.id}/deliver`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          receiverName: 'R. Subramanian (Dock 4)',
+          podFileKey: 'pod-camera-scan-dock4.png',
+          podMimeType: 'image/png',
+          podPreviewDataUrl: tinyPngDataUrl,
+        }),
+      },
+      transporterToken
+    );
+    assert.equal(deliverRes.status, 200);
+    assert.equal(deliverRes.data.podFileKey, 'pod-camera-scan-dock4.png');
+    assert.equal(deliverRes.data.podMimeType, 'image/png');
+    assert.equal(deliverRes.data.podPreviewDataUrl, tinyPngDataUrl);
+
+    const detailRes = await apiReq<any>(`/trips/${targetTrip.id}`, {}, transporterToken);
+    assert.equal(detailRes.status, 200);
+    assert.equal(detailRes.data.trip.podPreviewDataUrl, tinyPngDataUrl);
+    const podDoc = detailRes.data.documents.find((d: any) => d.type === 'POD');
+    assert.ok(podDoc);
+    assert.equal(podDoc.previewDataUrl, tinyPngDataUrl);
+    assert.equal(podDoc.mimeType, 'image/png');
+  });
+
+  it('matches newly posted loads to available fleet vehicles at their registered source city and filters invalid trucks', async () => {
+    const covForbidden = await apiReq<any>('/transporter/fleet-alert-coverage', {}, consignorToken);
+    assert.equal(covForbidden.status, 403);
+
+    const testForbidden = await apiReq<any>('/transporter/fleet-alerts/test', { method: 'POST' }, consignorToken);
+    assert.equal(testForbidden.status, 403);
+
+    const vehRes = await apiReq<any[]>('/vehicles', {}, transporterToken);
+    assert.equal(vehRes.status, 200);
+    const targetVeh = vehRes.data.find(
+      (v) => v.kyc === 'APPROVED' && !v.engagedBookingId && !v.heldBidId
+    );
+    assert.ok(targetVeh?.id, 'Expected an approved unheld non-engaged transporter vehicle');
+
+    const availRes = await apiReq<any>(
+      `/vehicles/${targetVeh.id}/availability`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          isAvailable: true,
+          operationalStatus: 'AVAILABLE',
+          availableCity: 'Nagpur',
+          preferredDest: 'Any Corridor',
+          availableFrom: new Date(Date.now() - 3600_000).toISOString(),
+          syncGpsToCity: true,
+        }),
+      },
+      transporterToken
+    );
+    assert.equal(availRes.status, 200);
+    assert.equal(availRes.data.availableCity, 'Nagpur');
+
+    const covRes = await apiReq<any>('/transporter/fleet-alert-coverage', {}, transporterToken);
+    assert.equal(covRes.status, 200);
+    assert.ok(covRes.data.monitoredSourceCities.includes('Nagpur'));
+    const vehCov = covRes.data.items.find((i: any) => i.vehicleId === targetVeh.id);
+    assert.equal(vehCov.eligibleForAlerts, true);
+    assert.equal(vehCov.registeredSourceCity, 'Nagpur');
+
+    const fitWeight = Math.max(5, Math.min(targetVeh.capacityMt, 14));
+    const postMatchRes = await apiReq<any>(
+      '/loads',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          originCity: 'Nagpur',
+          destCity: 'Hyderabad',
+          material: 'Processed Cotton Bales',
+          weightMt: fitWeight,
+          vehicleType: targetVeh.category,
+          budgetPaise: 3800000,
+          publishNow: true,
+        }),
+      },
+      consignorToken
+    );
+    assert.equal(postMatchRes.status, 201);
+    const matchedLoad = postMatchRes.data;
+
+    const notifRes = await apiReq<any>('/notifications', {}, transporterToken);
+    assert.equal(notifRes.status, 200);
+    const matchNotif = notifRes.data.items.find(
+      (n: any) =>
+        n.category === 'MATCH' &&
+        n.targetUrl === `/loads/${matchedLoad.id}/negotiate`
+    );
+    assert.ok(matchNotif, 'Expected MATCH notification for fleet vehicle at Nagpur');
+    assert.ok(matchNotif.body.includes(targetVeh.regNo));
+    assert.ok(matchNotif.body.includes('Nagpur'));
+
+    // Overweight load at same source city should NOT trigger a fleet-availability match
+    const overweightRes = await apiReq<any>(
+      '/loads',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          originCity: 'Nagpur',
+          destCity: 'Hyderabad',
+          material: 'Heavy Turbine Rotor',
+          weightMt: targetVeh.capacityMt + 25,
+          vehicleType: targetVeh.category,
+          budgetPaise: 9500000,
+          publishNow: true,
+        }),
+      },
+      consignorToken
+    );
+    assert.equal(overweightRes.status, 201);
+    const notifAfterOverweight = await apiReq<any>('/notifications', {}, transporterToken);
+    const falseMatch = notifAfterOverweight.data.items.find(
+      (n: any) => n.targetUrl === `/loads/${overweightRes.data.id}/negotiate`
+    );
+    assert.equal(falseMatch, undefined);
+
+    // Live test fleet push endpoint
+    const testFleetRes = await apiReq<any>(
+      '/transporter/fleet-alerts/test',
+      {
+        method: 'POST',
+        body: JSON.stringify({ vehicleId: targetVeh.id }),
+      },
+      transporterToken
+    );
+    assert.equal(testFleetRes.status, 200);
+    assert.equal(testFleetRes.data.ok, true);
+    assert.equal(testFleetRes.data.matchedVehicles[0].id, targetVeh.id);
+    assert.equal(testFleetRes.data.matchedVehicles[0].registeredSourceCity, 'Nagpur');
+  });
 });
 

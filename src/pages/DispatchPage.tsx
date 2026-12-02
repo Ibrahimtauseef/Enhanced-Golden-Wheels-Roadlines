@@ -1,21 +1,26 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  FileCheck,
   Lock,
+  ScanLine,
   ShieldCheck,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { DashboardShell } from '../components/AppShell';
 import { BottomSheetModal } from '../components/BottomSheetModal';
 import { ConsentVerificationModal } from '../components/ConsentVerificationModal';
+import { DocumentScanOverlay } from '../components/DocumentScanOverlay';
 import { PaginationBar } from '../components/PaginationBar';
 import { RatingStars } from '../components/RatingStars';
 import { ListRowsSkeleton, SkeletonBlock } from '../components/Skeleton';
 import { StatusBadge } from '../components/StatusBadge';
 import { useToast } from '../components/ToastContext';
 import { TripProgressBar } from '../components/TripProgressBar';
+import { processComplianceFile } from '../components/VehicleDocumentsIntake';
 import { api } from '../lib/api';
 import { Link, useRouter } from '../lib/router';
 import {
@@ -50,6 +55,15 @@ export function DispatchPage() {
   const [podTrip, setPodTrip] = useState<Trip | null>(null);
   const [receiverName, setReceiverName] = useState('');
   const [podFileKey, setPodFileKey] = useState('pod-signed-gate-receipt.pdf');
+  const [podScanPayload, setPodScanPayload] = useState<{
+    fileName: string;
+    mimeType: string;
+    previewDataUrl: string;
+    sizeLabel: string;
+  } | null>(null);
+  const [podScanOpen, setPodScanOpen] = useState(false);
+  const [processingPodFile, setProcessingPodFile] = useState(false);
+  const podFileInputRef = useRef<HTMLInputElement | null>(null);
   const [busy, setBusy] = useState(false);
   const [bookingPage, setBookingPage] = useState(1);
   const [bookingPageSize, setBookingPageSize] = useState(5);
@@ -181,6 +195,21 @@ export function DispatchPage() {
     }
   };
 
+  const handlePickPodFile = async (file: File | undefined) => {
+    if (!file) return;
+    setProcessingPodFile(true);
+    try {
+      const processed = await processComplianceFile(file);
+      setPodScanPayload(processed);
+      setPodFileKey(processed.fileName);
+      pushToast(`POD file ready (${processed.sizeLabel}).`, 'success');
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setProcessingPodFile(false);
+    }
+  };
+
   const handleDeliverPod = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!podTrip) return;
@@ -188,10 +217,16 @@ export function DispatchPage() {
     try {
       await api(`/trips/${podTrip.id}/deliver`, {
         method: 'POST',
-        body: JSON.stringify({ receiverName, podFileKey }),
+        body: JSON.stringify({
+          receiverName,
+          podFileKey: podScanPayload?.fileName || podFileKey,
+          podPreviewDataUrl: podScanPayload?.previewDataUrl,
+          podMimeType: podScanPayload?.mimeType,
+        }),
       });
       setPodTrip(null);
       setReceiverName('');
+      setPodScanPayload(null);
       pushToast('POD uploaded and delivery confirmed!', 'success');
       void loadData();
     } catch (err) {
@@ -761,7 +796,10 @@ export function DispatchPage() {
       {/* C6: Deliver & Upload POD Modal / Mobile Bottom Sheet */}
       <BottomSheetModal
         open={Boolean(podTrip)}
-        onClose={() => setPodTrip(null)}
+        onClose={() => {
+          setPodTrip(null);
+          setPodScanPayload(null);
+        }}
         title="Deliver & Upload POD"
         maxWidthClass="sm:max-w-md"
       >
@@ -780,6 +818,75 @@ export function DispatchPage() {
             />
           </div>
 
+          <div className="space-y-2">
+            <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+              Capture Signed POD Slip (Camera / Upload)
+            </label>
+            <input
+              ref={podFileInputRef}
+              type="file"
+              accept="application/pdf,image/png,image/jpeg,image/webp"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                void handlePickPodFile(file);
+                e.target.value = '';
+              }}
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={processingPodFile}
+                onClick={() => setPodScanOpen(true)}
+                className="inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-lg bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+              >
+                <ScanLine className="w-3.5 h-3.5 text-[#a7dec0]" />
+                <span>Scan POD Camera</span>
+              </button>
+              <button
+                type="button"
+                disabled={processingPodFile}
+                onClick={() => podFileInputRef.current?.click()}
+                className="inline-flex items-center justify-center gap-1.5 h-10 px-3 rounded-lg border border-[#c4c6cf] bg-[#f7f9fc] hover:bg-[#eceef1] text-[#001633] text-xs font-semibold cursor-pointer whitespace-nowrap"
+              >
+                <Upload className="w-3.5 h-3.5 text-[#3e608b]" />
+                <span>{processingPodFile ? 'Processing...' : 'Choose File'}</span>
+              </button>
+            </div>
+
+            {podScanPayload && (
+              <div className="p-2.5 rounded-lg bg-[#e6f4ec]/50 border border-[#a7dec0] flex items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {podScanPayload.mimeType.startsWith('image/') ? (
+                    <img
+                      src={podScanPayload.previewDataUrl}
+                      alt={podScanPayload.fileName}
+                      className="w-11 h-11 rounded object-cover border border-[#a7dec0] shrink-0"
+                    />
+                  ) : (
+                    <FileCheck className="w-5 h-5 text-[#218653] shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[#001633] truncate">
+                      {podScanPayload.fileName}
+                    </div>
+                    <div className="text-[11px] text-[#218653] font-mono tabular-nums">
+                      {podScanPayload.sizeLabel} · Camera/Upload Ready
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPodScanPayload(null)}
+                  aria-label="Clear captured POD"
+                  className="p-1.5 rounded text-[#74777f] hover:text-[#ba1a1a] cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+          </div>
+
           <div>
             <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
               Signed POD Scan / Photo Filename
@@ -796,21 +903,41 @@ export function DispatchPage() {
           <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5 pt-2">
             <button
               type="button"
-              onClick={() => setPodTrip(null)}
+              onClick={() => {
+                setPodTrip(null);
+                setPodScanPayload(null);
+              }}
               className="w-full sm:w-auto px-4 h-11 sm:h-10 rounded-lg border border-[#c4c6cf] text-sm font-semibold cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
-              disabled={busy}
-              className="w-full sm:w-auto px-5 h-11 sm:h-10 rounded-lg bg-[#218653] text-white text-sm font-semibold cursor-pointer"
+              disabled={busy || processingPodFile}
+              className="w-full sm:w-auto px-5 h-11 sm:h-10 rounded-lg bg-[#218653] text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
             >
               {busy ? 'Uploading...' : 'Confirm Delivery & Submit POD'}
             </button>
           </div>
         </form>
       </BottomSheetModal>
+
+      <DocumentScanOverlay
+        open={podScanOpen}
+        docType="POD"
+        subjectLabel={podTrip?.vehicle?.regNo || selectedBooking?.code}
+        onClose={() => setPodScanOpen(false)}
+        onCaptured={(result) => {
+          setPodScanPayload({
+            fileName: result.fileName,
+            mimeType: result.mimeType,
+            previewDataUrl: result.previewDataUrl,
+            sizeLabel: result.sizeLabel,
+          });
+          setPodFileKey(result.fileName);
+          pushToast(`Signed POD scanned (${result.sizeLabel}). Ready to submit.`, 'success');
+        }}
+      />
       {/* Inline 3-Step Consent Verification Workflow */}
       {consentFlow?.type === 'VAHAN_RC' && (
         <ConsentVerificationModal

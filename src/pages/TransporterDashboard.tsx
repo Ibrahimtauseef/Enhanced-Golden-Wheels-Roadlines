@@ -34,6 +34,7 @@ import {
   RecommendedTrucksInline,
   TransporterLoadFinder,
 } from '../components/TransporterLoadFinder';
+import { SmartRouteHistoryPanel } from '../components/SmartRouteHistoryPanel';
 import { TripAnalyticsPanel } from '../components/TripAnalyticsPanel';
 import { TripProgressBar } from '../components/TripProgressBar';
 import { useAuth } from '../context/AuthContext';
@@ -62,7 +63,7 @@ export function TransporterDashboard() {
   const { pushToast } = useToast();
   const { t } = useI18n();
 
-  const [tab, setTab] = useState<'bids' | 'active' | 'completed' | 'analytics'>('active');
+  const [tab, setTab] = useState<'bids' | 'active' | 'completed' | 'analytics' | 'history'>('active');
   const [loads, setLoads] = useState<Load[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [vehicles, setVehicles] = useState<Vehicle[]>([]);
@@ -90,12 +91,14 @@ export function TransporterDashboard() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
 
-  const scrollToOpsPanel = () => {
-    document.getElementById('transporter-ops-panel')?.scrollIntoView({
-      behavior: 'smooth',
-      block: 'start',
+  const scrollToOpsPanel = useCallback(() => {
+    requestAnimationFrame(() => {
+      document.getElementById('transporter-ops-panel')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
     });
-  };
+  }, []);
 
   const loadHeatMap = useCallback(async () => {
     setHeatLoading(true);
@@ -362,13 +365,17 @@ export function TransporterDashboard() {
                 { id: 'bids', label: `My Bids (${openBids.length + partnerBids.length})` },
                 { id: 'completed', label: `Completed (${completedTrips.length})` },
                 { id: 'analytics', label: 'Trip Analytics' },
+                { id: 'history', label: 'Route History' },
               ].map((t) => (
                 <button
                   key={t.id}
                   type="button"
                   onClick={() => {
-                    setTab(t.id as 'bids' | 'active' | 'completed' | 'analytics');
+                    setTab(t.id as 'bids' | 'active' | 'completed' | 'analytics' | 'history');
                     setPage(1);
+                    if (window.innerWidth < 1024) {
+                      scrollToOpsPanel();
+                    }
                   }}
                   className={`px-3.5 py-2.5 text-xs sm:text-sm font-semibold border-b-2 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     tab === t.id
@@ -380,7 +387,7 @@ export function TransporterDashboard() {
                 </button>
               ))}
             </div>
-            {tab !== 'analytics' && (
+            {tab !== 'analytics' && tab !== 'history' && (
               <button
                 type="button"
                 onClick={handleExportCsv}
@@ -446,6 +453,38 @@ export function TransporterDashboard() {
 
             {tab === 'bids' && (
               <>
+                <div className="px-5 py-2.5 bg-[#f7f9fc] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-[#001633]">
+                    Quick Bid Desk Filters:
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Link
+                      to="/bids?status=ACTION_REQUIRED"
+                      className="px-2.5 py-1 rounded border border-[#da7912]/40 bg-[#fff8ed] text-[#9b5000] font-semibold hover:bg-[#ffedd5] whitespace-nowrap"
+                    >
+                      Action Required →
+                    </Link>
+                    <Link
+                      to="/bids?status=PENDING"
+                      className="px-2.5 py-1 rounded border border-[#3e608b]/40 bg-[#f4f8ff] text-[#001633] font-semibold hover:bg-[#e8f0fe] whitespace-nowrap"
+                    >
+                      Pending Pipeline →
+                    </Link>
+                    {partnerBids.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          document
+                            .getElementById('transporter-partner-bids-section')
+                            ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                        }
+                        className="px-2.5 py-1 rounded border border-[#c4c6cf] bg-white text-[#3e608b] font-semibold hover:text-[#001633] cursor-pointer whitespace-nowrap"
+                      >
+                        Partner Trucks ({partnerBids.length}) ↓
+                      </button>
+                    )}
+                  </div>
+                </div>
                 {openBids.length === 0 && partnerBids.length === 0 ? (
                   <div className="p-8 text-center text-sm text-[#44474e]">
                     You have no active bids. Browse Find Loads or Find Trucks to place 2-way quotes.
@@ -495,7 +534,7 @@ export function TransporterDashboard() {
                     })}
 
                     {partnerBids.length > 0 && (
-                      <div className="bg-[#f7f9fc]">
+                      <div id="transporter-partner-bids-section" className="scroll-mt-20 bg-[#f7f9fc]">
                         <div className="px-5 py-2.5 border-b border-[#e0e3e6] text-[11px] font-bold uppercase tracking-[0.08em] text-[#3e608b]">
                           2-Way Partner Truck Negotiations ({partnerBids.length})
                         </div>
@@ -621,10 +660,13 @@ export function TransporterDashboard() {
                 refreshSignal={trips.length + bookings.length}
               />
             )}
+            {tab === 'history' && (
+              <SmartRouteHistoryPanel refreshSignal={trips.length + bookings.length} />
+            )}
             </div>
           )}
 
-          {tab !== 'analytics' && currentTotal > 0 && (
+          {tab !== 'analytics' && tab !== 'history' && currentTotal > 0 && (
             <PaginationBar
               totalItems={currentTotal}
               page={page}
@@ -1167,6 +1209,54 @@ export function TransporterDashboard() {
                 role="menuitem"
                 onClick={() => {
                   setQuickActionsOpen(false);
+                  navigate('/bids');
+                }}
+                className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
+                    <MessageSquare className="w-4 h-4 text-[#3e608b]" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#001633]">Bid Management Desk</div>
+                    <div className="text-[11px] text-[#44474e] truncate tabular-nums">
+                      {openBids.length + partnerBids.length} active quote(s) &amp; counteroffers
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-[#74777f] shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setQuickActionsOpen(false);
+                  setTab('history');
+                  setPage(1);
+                  scrollToOpsPanel();
+                }}
+                className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-lg bg-[#f4f8ff] border border-[#c4c6cf] text-[#001633] flex items-center justify-center shrink-0">
+                    <ArrowRight className="w-4 h-4 text-[#3e608b]" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#001633]">Smart Route History</div>
+                    <div className="text-[11px] text-[#44474e] truncate">
+                      Corridor yield, backhauls &amp; route alerts
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-[#74777f] shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setQuickActionsOpen(false);
                   navigate('/transporter/dispatch');
                 }}
                 className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#f7f9fc] transition-colors cursor-pointer"
@@ -1178,7 +1268,7 @@ export function TransporterDashboard() {
                   <div className="min-w-0">
                     <div className="text-xs font-bold text-[#001633]">Dispatch Fleet &amp; POD</div>
                     <div className="text-[11px] text-[#44474e] truncate">
-                      Assign drivers &amp; upload trip POD
+                      Assign drivers &amp; scan trip POD
                     </div>
                   </div>
                 </div>

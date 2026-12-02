@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
+  Bell,
   CalendarClock,
   Camera,
   CheckCircle2,
@@ -22,12 +23,20 @@ import { CitySelect } from '../components/CitySelect';
 import { ConsentVerificationModal } from '../components/ConsentVerificationModal';
 import { DocumentScanOverlay, type ScanDocType } from '../components/DocumentScanOverlay';
 import { PaginationBar } from '../components/PaginationBar';
+import { SmartRouteHistoryPanel } from '../components/SmartRouteHistoryPanel';
 import { SplitDetailSkeleton } from '../components/Skeleton';
 import { StatusBadge, VerifiedStamp } from '../components/StatusBadge';
 import { useToast } from '../components/ToastContext';
+import { ROUTE_PREFS_UPDATED_EVENT } from '../components/TransporterRouteAlertBar';
 import { processComplianceFile } from '../components/VehicleDocumentsIntake';
 import { useI18n } from '../context/I18nContext';
 import { api } from '../lib/api';
+import {
+  BROWSER_PUSH_STATUS_EVENT,
+  getBrowserNotificationPermission,
+  requestBrowserNotificationPermission,
+  type BrowserPushPermission,
+} from '../lib/browserNotifications';
 import { Link } from '../lib/router';
 import {
   daysUntil,
@@ -88,8 +97,20 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
   const [availableFrom, setAvailableFrom] = useState(() => new Date().toISOString().slice(0, 10));
   const [indicativeRateRupees, setIndicativeRateRupees] = useState(50000);
   const [savingAvail, setSavingAvail] = useState(false);
+  const [browserPerm, setBrowserPerm] = useState<BrowserPushPermission>(() =>
+    getBrowserNotificationPermission()
+  );
   const [docPage, setDocPage] = useState(1);
   const [docPageSize, setDocPageSize] = useState(5);
+
+  useEffect(() => {
+    const onPerm = (evt: Event) => {
+      const custom = evt as CustomEvent<BrowserPushPermission | undefined>;
+      setBrowserPerm(custom.detail ?? getBrowserNotificationPermission());
+    };
+    window.addEventListener(BROWSER_PUSH_STATUS_EVENT, onPerm);
+    return () => window.removeEventListener(BROWSER_PUSH_STATUS_EVENT, onPerm);
+  }, []);
 
   const fetchDetail = useCallback(async () => {
     try {
@@ -314,9 +335,10 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
       });
       setVehicle(updated);
       setIsAvailable(Boolean(updated.isAvailable));
+      window.dispatchEvent(new CustomEvent(ROUTE_PREFS_UPDATED_EVENT));
       pushToast(
         updated.isAvailable
-          ? 'Truck marked AVAILABLE and published for load & truck recommendations.'
+          ? `Truck marked AVAILABLE at ${updated.availableCity || availableCity} with live load push active.`
           : `Truck condition saved as ${(updated.operationalStatus || operationalStatus).replace(/_/g, ' ')} (excluded from search).`,
         'success'
       );
@@ -498,6 +520,14 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
                   itemLabel="documents"
                 />
               )}
+            </div>
+
+            <div className="bg-white border border-[#e0e3e6] rounded-lg p-5">
+              <SmartRouteHistoryPanel
+                vehicleId={vehicle.id}
+                compact
+                refreshSignal={vehicle.gpsUpdatedAt || documents.length}
+              />
             </div>
           </div>
 
@@ -917,6 +947,8 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
                   label="Preferred Return / Dest"
                   value={preferredDest}
                   onChange={setPreferredDest}
+                  allowAll
+                  allLabel="Any Corridor"
                   allowCustom
                   compact
                   customPlaceholder="Enter preferred return city"
@@ -966,6 +998,37 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
                   ? 'Saving Availability...'
                   : `Save Availability (${formatINR(indicativeRateRupees * 100)})`}
               </button>
+
+              {vehicle.kyc === 'APPROVED' &&
+                !vehicle.engagedBookingId &&
+                operationalStatus === 'AVAILABLE' &&
+                isAvailable && (
+                  <div className="pt-2 border-t border-[#e0e3e6] flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-1.5 text-[#218653] font-medium min-w-0">
+                      <Bell className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        Real-time load push active at{' '}
+                        <strong className="text-[#001633]">{availableCity || 'source city'}</strong>
+                      </span>
+                    </div>
+                    {browserPerm === 'default' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void requestBrowserNotificationPermission().then((perm) => {
+                            setBrowserPerm(perm);
+                            if (perm === 'granted') {
+                              pushToast('Browser push notifications enabled for this truck.', 'success');
+                            }
+                          });
+                        }}
+                        className="px-2.5 py-1 rounded bg-[#fff3e6] border border-[#da7912]/40 text-[11px] font-semibold text-[#9b5000] hover:bg-[#ffe8cf] cursor-pointer whitespace-nowrap"
+                      >
+                        Allow Browser Push
+                      </button>
+                    )}
+                  </div>
+                )}
             </form>
 
             {/* Document & Photo Intake Upload */}
@@ -973,9 +1036,52 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
               onSubmit={handleUpload}
               className="bg-white border border-[#e0e3e6] rounded-lg p-5 space-y-4"
             >
-              <h3 className="font-display text-base font-bold text-[#001633]">
-                Upload Documents &amp; Photo Intake
-              </h3>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display text-base font-bold text-[#001633]">
+                  Upload Documents &amp; Photo Intake
+                </h3>
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#218653]">
+                  <ScanLine className="w-3.5 h-3.5" />
+                  <span>1-Tap Camera Scan</span>
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+                  Quick-Scan via Camera
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { type: 'RC', label: 'RC Card' },
+                      { type: 'INSURANCE', label: 'Insurance' },
+                      { type: 'PERMIT', label: 'Permit' },
+                      { type: 'PUC', label: 'PUC' },
+                      { type: 'CHASSIS_RUB', label: 'Chassis' },
+                      { type: 'TRUCK_PHOTO', label: 'Truck Photo' },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.type}
+                      type="button"
+                      disabled={processingUploadFile}
+                      onClick={() => {
+                        setDocType(item.type);
+                        setSelectedFilePayload(null);
+                        setScanOverlayOpen(true);
+                      }}
+                      className={`h-8 px-2 rounded border text-[11px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                        docType === item.type
+                          ? 'bg-[#001633] text-white border-[#001633]'
+                          : 'bg-[#f7f9fc] hover:bg-[#eceef1] text-[#001633] border-[#c4c6cf]'
+                      }`}
+                    >
+                      <Camera className="w-3 h-3 shrink-0" />
+                      <span>{item.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
 
               <div>
                 <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
@@ -1200,7 +1306,9 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
         subjectLabel={vehicle?.regNo}
         onClose={() => setScanOverlayOpen(false)}
         onCaptured={(result) => {
-          setDocType(result.docType);
+          if (result.docType !== 'POD' && result.docType !== 'EWAY_BILL') {
+            setDocType(result.docType);
+          }
           setSelectedFilePayload({
             fileName: result.fileName,
             mimeType: result.mimeType,

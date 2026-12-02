@@ -3,6 +3,7 @@ import { AdminQuickMenu } from './components/AdminQuickMenu';
 import { PublicHeader } from './components/AppShell';
 import { OtpAuthCard } from './components/OtpAuthCard';
 import { ToastProvider } from './components/ToastContext';
+import { TransporterFleetPushService } from './components/TransporterFleetPushService';
 import { AuthProvider, defaultHomeForRole, useAuth } from './context/AuthContext';
 import { I18nProvider } from './context/I18nContext';
 import { Link, matchRoute, RouterProvider, useRouter } from './lib/router';
@@ -15,6 +16,7 @@ import { AdminFleetPage } from './pages/AdminFleetPage';
 import { AdminKycPage } from './pages/AdminKycPage';
 import { AdminOverviewPage } from './pages/AdminOverviewPage';
 import { AdminVehicleAuditPage } from './pages/AdminVehicleAuditPage';
+import { BidManagementPage } from './pages/BidManagementPage';
 import { CheckoutPage } from './pages/CheckoutPage';
 import { ConsignorDashboard } from './pages/ConsignorDashboard';
 import { DispatchPage } from './pages/DispatchPage';
@@ -122,6 +124,13 @@ function AppRoutes() {
 
   if (path === '/' || path === '') return <LandingPage />;
   if (path === '/login') return <LoginPage />;
+  if (path === '/bids') {
+    return (
+      <ProtectedRoute allowedRoles={['CONSIGNOR', 'TRANSPORTER', 'ADMIN']}>
+        <BidManagementPage />
+      </ProtectedRoute>
+    );
+  }
 
   // Consignor routes
   if (path === '/consignor/dashboard') {
@@ -341,6 +350,7 @@ export default function App() {
               </div>
             )}
             <AppRoutes />
+            <TransporterFleetPushService />
             <AdminQuickMenu />
           </AuthProvider>
         </ToastProvider>

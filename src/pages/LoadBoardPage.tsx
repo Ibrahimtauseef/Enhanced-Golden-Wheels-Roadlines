@@ -299,6 +299,15 @@ export function LoadBoardPage() {
     setPage(1);
   };
 
+  const scrollToLoadResults = useCallback(() => {
+    requestAnimationFrame(() => {
+      document.getElementById('load-board-results')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    });
+  }, []);
+
   const handleApplyIntelligentCriteria = (c: IntelligentLoadSearchCriteria) => {
     setOriginFilter(c.originCity);
     setDestFilter(c.destCity);
@@ -311,6 +320,7 @@ export function LoadBoardPage() {
     setIncludeReturnFilter(c.includeReturn);
     setSort('best_match');
     setPage(1);
+    scrollToLoadResults();
   };
 
   const swapCities = () => {
@@ -482,6 +492,7 @@ export function LoadBoardPage() {
     setSort(p.sort);
     setPage(1);
     pushToast(`Applied filter preset "${p.name}".`, 'info');
+    scrollToLoadResults();
   };
 
   const deleteSavedPreset = (id: string) => {
@@ -1000,7 +1011,7 @@ export function LoadBoardPage() {
         </aside>
 
         {/* Main Load Cards */}
-        <div className="lg:col-span-9 space-y-4">
+        <div id="load-board-results" className="lg:col-span-9 space-y-4 scroll-mt-20">
           {/* Quick Smart Presets + Saved Filter Presets Strip */}
           <div className="bg-white border border-[#e0e3e6] rounded-lg px-4 py-3 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1014,6 +1025,7 @@ export function LoadBoardPage() {
                   onClick={() => {
                     setMinBudgetRupees(minBudgetRupees === '50000' ? '' : '50000');
                     setSort('highest');
+                    scrollToLoadResults();
                   }}
                   className={`px-2.5 h-7 rounded-md border text-xs font-semibold cursor-pointer ${
                     minBudgetRupees === '50000'
@@ -1025,7 +1037,10 @@ export function LoadBoardPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setBidFilter((prev) => (prev === 'unbid' ? 'all' : 'unbid'))}
+                  onClick={() => {
+                    setBidFilter((prev) => (prev === 'unbid' ? 'all' : 'unbid'));
+                    scrollToLoadResults();
+                  }}
                   className={`px-2.5 h-7 rounded-md border text-xs font-semibold cursor-pointer ${
                     bidFilter === 'unbid'
                       ? 'bg-[#001633] border-[#001633] text-white'
@@ -1036,7 +1051,10 @@ export function LoadBoardPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDistanceBand((prev) => (prev === 'short' ? 'all' : 'short'))}
+                  onClick={() => {
+                    setDistanceBand((prev) => (prev === 'short' ? 'all' : 'short'));
+                    scrollToLoadResults();
+                  }}
                   className={`px-2.5 h-7 rounded-md border text-xs font-semibold cursor-pointer ${
                     distanceBand === 'short'
                       ? 'bg-[#001633] border-[#001633] text-white'
@@ -1047,7 +1065,10 @@ export function LoadBoardPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setMinWeight((prev) => (prev === 20 ? 0 : 20))}
+                  onClick={() => {
+                    setMinWeight((prev) => (prev === 20 ? 0 : 20));
+                    scrollToLoadResults();
+                  }}
                   className={`px-2.5 h-7 rounded-md border text-xs font-semibold cursor-pointer ${
                     minWeight === 20
                       ? 'bg-[#001633] border-[#001633] text-white'
@@ -1058,7 +1079,10 @@ export function LoadBoardPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => applyDatePreset(dateFrom === toInputDate(0) ? 'all' : 'today')}
+                  onClick={() => {
+                    applyDatePreset(dateFrom === toInputDate(0) ? 'all' : 'today');
+                    scrollToLoadResults();
+                  }}
                   className={`px-2.5 h-7 rounded-md border text-xs font-semibold cursor-pointer ${
                     dateFrom === toInputDate(0) && dateTo === toInputDate(0)
                       ? 'bg-[#001633] border-[#001633] text-white'
@@ -1488,7 +1512,10 @@ export function LoadBoardPage() {
             {renderFilterFields()}
             <button
               type="button"
-              onClick={() => setMobileFiltersOpen(false)}
+              onClick={() => {
+                setMobileFiltersOpen(false);
+                scrollToLoadResults();
+              }}
               className="w-full h-11 rounded-lg bg-[#001633] text-white text-sm font-semibold"
             >
               Show {loads.length} Matching Load(s)

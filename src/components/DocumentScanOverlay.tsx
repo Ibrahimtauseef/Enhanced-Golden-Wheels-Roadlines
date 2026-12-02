@@ -4,6 +4,7 @@ import {
   Camera,
   Check,
   Crop,
+  FileCheck2,
   FlipHorizontal2,
   FolderOpen,
   IdCard,
@@ -26,7 +27,9 @@ export type ScanDocType =
   | 'PUC'
   | 'CHASSIS_RUB'
   | 'DRIVER_PHOTO'
-  | 'TRUCK_PHOTO';
+  | 'TRUCK_PHOTO'
+  | 'POD'
+  | 'EWAY_BILL';
 
 export type ScanEnhancement = 'ORIGINAL' | 'DOCUMENT_CRISP' | 'GRAYSCALE_HIGH';
 export type GuideFrameMode = 'ID_CARD' | 'FULL_SHEET';
@@ -143,6 +146,26 @@ const DOC_SCAN_META: Record<
     defaultFacing: 'environment',
     defaultEnhancement: 'ORIGINAL',
     icon: Truck,
+  },
+  POD: {
+    label: 'Signed Proof of Delivery (POD)',
+    shortLabel: 'Signed POD',
+    guideTitle: 'Signed POD Slip Frame',
+    guideHint: 'Align the consignee-signed gate receipt or LR copy clearly inside the guides with stamp & signature sharp.',
+    defaultFrame: 'FULL_SHEET',
+    defaultFacing: 'environment',
+    defaultEnhancement: 'DOCUMENT_CRISP',
+    icon: FileCheck2,
+  },
+  EWAY_BILL: {
+    label: 'GST E-Way Bill (Form EWB-01)',
+    shortLabel: 'E-Way Bill',
+    guideTitle: 'E-Way Bill Frame',
+    guideHint: 'Center the 12-digit EWB barcode & validity date cleanly inside the guides.',
+    defaultFrame: 'FULL_SHEET',
+    defaultFacing: 'environment',
+    defaultEnhancement: 'DOCUMENT_CRISP',
+    icon: ScanLine,
   },
 };
 

@@ -450,6 +450,8 @@ export interface Trip {
   etaText: string;
   receiverName?: string;
   podFileKey?: string;
+  podPreviewDataUrl?: string;
+  podMimeType?: string;
   milestones: TripMilestone[];
   pings: GpsPing[];
 }
@@ -617,8 +619,62 @@ export interface RoutePreference {
   vehicleTypes: string[];
   browserPushEnabled: boolean;
   inAppAlertsEnabled?: boolean;
+  fleetAvailabilityAlertsEnabled?: boolean;
+  fleetAvailabilityPushEnabled?: boolean;
   savedRoutes?: SavedFrequentRoute[];
   updatedAt: string;
+}
+
+export interface MatchedFleetVehicleSummary {
+  id: string;
+  regNo: string;
+  category: string;
+  capacityMt: number;
+  registeredSourceCity: string;
+  preferredDest?: string;
+  distanceFromOriginKm: number | null;
+  bodyCompatible: boolean;
+  destMatch: boolean;
+}
+
+export interface FleetAlertCoverageItem {
+  vehicleId: string;
+  regNo: string;
+  category: string;
+  capacityMt: number;
+  registeredSourceCity: string;
+  preferredDest?: string;
+  availableFrom?: string;
+  operationalStatus: VehicleOperationalStatus;
+  isAvailable: boolean;
+  kyc: KycStatus;
+  engaged: boolean;
+  eligibleForAlerts: boolean;
+  ineligibleReason?: string;
+  matchingOpenLoadsCount: number;
+}
+
+export interface FleetAlertCoverageResponse {
+  fleetAvailabilityAlertsEnabled: boolean;
+  fleetAvailabilityPushEnabled: boolean;
+  browserPushEnabled: boolean;
+  monitoredSourceCities: string[];
+  eligibleVehiclesCount: number;
+  totalVehiclesCount: number;
+  items: FleetAlertCoverageItem[];
+}
+
+export interface FleetLoadMatchedEventPayload {
+  load: Load;
+  companyId: string;
+  reasons: string[];
+  matchSource?: 'FLEET_AVAILABILITY' | 'SAVED_ROUTE' | 'BOTH';
+  matchedRouteId?: string;
+  matchedRouteLabel?: string;
+  matchedVehicles?: MatchedFleetVehicleSummary[];
+  registeredSourceCity?: string;
+  pushEnabled: boolean;
+  notificationId?: string;
 }
 
 export interface DatabaseState {

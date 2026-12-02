@@ -112,6 +112,15 @@ export function FleetPage() {
     return filtered.slice(start, start + pageSize);
   }, [filtered, page, pageSize]);
 
+  const scrollToFleetResults = useCallback(() => {
+    requestAnimationFrame(() => {
+      document.getElementById('fleet-vehicle-results')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    });
+  }, []);
+
   return (
     <DashboardShell
       title="Fleet & Compliance"
@@ -185,6 +194,7 @@ export function FleetPage() {
               onClick={() => {
                 setFilter(item.id as typeof filter);
                 setPage(1);
+                scrollToFleetResults();
               }}
               className={`px-3 h-9 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                 filter === item.id
@@ -198,6 +208,7 @@ export function FleetPage() {
         </div>
       </div>
 
+      <div id="fleet-vehicle-results" className="scroll-mt-20">
       {loading ? (
         <CardGridSkeleton count={6} columns={3} />
       ) : filtered.length === 0 ? (
@@ -353,6 +364,7 @@ export function FleetPage() {
           </div>
         </div>
       )}
+      </div>
 
       <RegisterVehicleModal
         open={modalOpen}
