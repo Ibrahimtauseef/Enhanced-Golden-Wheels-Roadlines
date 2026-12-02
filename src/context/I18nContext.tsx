@@ -77,11 +77,18 @@ const TRANSLATIONS = {
     'landing.ctaDispatchFleet': 'Transporter: Dispatch Fleet',
     'landing.ctaFindTrucks': 'Find Available Trucks (10 km GPS)',
     'landing.ctaAdmin': 'Admin Governance Desk',
+    'landing.groupServicePartner': 'Service Connect Partner (Garage / Mechanic / Parts)',
+    'landing.servicePartnerSub':
+      'Truck garages, mechanics, tyre & spare parts shops · Inspect, quote & invoice fleets',
+    'landing.ctaJoinServicePartner': 'Join as Service Connect Partner',
+    'landing.ctaServicePartnerPortal': 'Sign In: Inspect, Quote & Invoice Fleets',
+    'landing.ctaServiceConnectHub': 'Service Connect (Live GPS & Repairs)',
 
     'login.title': 'Sign in to Golden Wheels Roadlines',
     'login.subtitle': 'Verify your Indian mobile number with a one-time passcode.',
     'login.registerTitle': 'Register on Golden Wheels Roadlines',
-    'login.registerSubtitle': 'Create your Consignor (Factory) or Transporter (Truck Owner / Fleet) account via mobile OTP.',
+    'login.registerSubtitle':
+      'Create your Consignor (Factory), Transporter (Fleet), or Service Connect Partner (Garage / Mechanic / Parts) account via mobile OTP.',
 
     'consignor.title': 'Factory Consignor Command Center',
     'consignor.subtitle': 'Post spot loads, track active bids, deposit bid-agreed escrow, and monitor POD delivery.',
@@ -213,11 +220,18 @@ const TRANSLATIONS = {
     'landing.ctaDispatchFleet': 'ट्रांसपोर्टर: फ्लीट डिस्पैच',
     'landing.ctaFindTrucks': 'ट्रक खोजें (10 किमी GPS)',
     'landing.ctaAdmin': 'एडमिन गवर्नेंस डेस्क',
+    'landing.groupServicePartner': 'सर्विस कनेक्ट पार्टनर (गैराज / मैकेनिक / स्पेयर पार्ट्स)',
+    'landing.servicePartnerSub':
+      'ट्रक गैराज, मैकेनिक, टायर व स्पेयर पार्ट्स शॉप · फ्लीट निरीक्षण, कोटेशन और GST इनवॉइस',
+    'landing.ctaJoinServicePartner': 'सर्विस कनेक्ट पार्टनर बनें',
+    'landing.ctaServicePartnerPortal': 'साइन इन: निरीक्षण, कोट और इनवॉइस',
+    'landing.ctaServiceConnectHub': 'सर्विस कनेक्ट (लाइव GPS और रिपेयर)',
 
     'login.title': 'गोल्डन व्हील्स रोडलाइंस में साइन इन करें',
     'login.subtitle': 'फ़ोन OTP सत्यापन या त्वरित डेमो भूमिका चयन।',
     'login.registerTitle': 'गोल्डन व्हील्स रोडलाइंस पर पंजीकरण करें',
-    'login.registerSubtitle': 'मोबाइल OTP से कंसाइनर (फैक्ट्री) या ट्रांसपोर्टर (ट्रक मालिक / फ्लीट) खाता बनाएं।',
+    'login.registerSubtitle':
+      'मोबाइल OTP से कंसाइनर (फैक्ट्री), ट्रांसपोर्टर (फ्लीट) या सर्विस कनेक्ट पार्टनर (गैराज / मैकेनिक / पार्ट्स) खाता बनाएं।',
 
     'consignor.title': 'फैक्ट्री कंसाइनर कमांड सेंटर',
     'consignor.subtitle': 'स्पॉट लोड पोस्ट करें, बोलियां देखें, बिडिंग में तय एस्क्रो जमा करें और POD डिलीवरी ट्रैक करें।',

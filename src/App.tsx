@@ -15,6 +15,7 @@ import { AdminEscrowPage } from './pages/AdminEscrowPage';
 import { AdminFleetPage } from './pages/AdminFleetPage';
 import { AdminKycPage } from './pages/AdminKycPage';
 import { AdminOverviewPage } from './pages/AdminOverviewPage';
+import { AdminServiceConnectPage } from './pages/AdminServiceConnectPage';
 import { AdminVehicleAuditPage } from './pages/AdminVehicleAuditPage';
 import { BidManagementPage } from './pages/BidManagementPage';
 import { CheckoutPage } from './pages/CheckoutPage';
@@ -29,6 +30,8 @@ import { LoadBoardPage } from './pages/LoadBoardPage';
 import { LoginPage } from './pages/LoginPage';
 import { NegotiationPage } from './pages/NegotiationPage';
 import { PostLoadPage } from './pages/PostLoadPage';
+import { ServiceConnectHubPage } from './pages/ServiceConnectHubPage';
+import { ServiceProviderDashboard } from './pages/ServiceProviderDashboard';
 import { TransporterDashboard } from './pages/TransporterDashboard';
 import { TripTrackingPage } from './pages/TripTrackingPage';
 import { VehicleDetailPage } from './pages/VehicleDetailPage';
@@ -60,6 +63,8 @@ function ProtectedRoute({
     const defaultRole: Role =
       allowedRoles.length === 1 && allowedRoles[0] === 'ADMIN'
         ? 'ADMIN'
+        : allowedRoles.includes('SERVICE_PROVIDER')
+        ? 'SERVICE_PROVIDER'
         : allowedRoles.includes('TRANSPORTER')
         ? 'TRANSPORTER'
         : 'CONSIGNOR';
@@ -237,11 +242,33 @@ function AppRoutes() {
     );
   }
 
+  if (path === '/service-connect') {
+    return (
+      <ProtectedRoute allowedRoles={['TRANSPORTER', 'ADMIN']}>
+        <ServiceConnectHubPage />
+      </ProtectedRoute>
+    );
+  }
+  if (path === '/service-provider/dashboard') {
+    return (
+      <ProtectedRoute allowedRoles={['SERVICE_PROVIDER', 'ADMIN']}>
+        <ServiceProviderDashboard />
+      </ProtectedRoute>
+    );
+  }
+
   // Admin routes
   if (path === '/admin') {
     return (
       <ProtectedRoute allowedRoles={['ADMIN']}>
         <AdminOverviewPage />
+      </ProtectedRoute>
+    );
+  }
+  if (path === '/admin/service-connect') {
+    return (
+      <ProtectedRoute allowedRoles={['ADMIN']}>
+        <AdminServiceConnectPage />
       </ProtectedRoute>
     );
   }

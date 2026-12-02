@@ -1,5 +1,15 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { ArrowLeftRight, ArrowRight, Building2, ChevronLeft, Route, ShieldCheck, Truck, UserPlus } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  ArrowRight,
+  Building2,
+  ChevronLeft,
+  Route,
+  ShieldCheck,
+  Truck,
+  UserPlus,
+  Wrench,
+} from 'lucide-react';
 import { CitySelect } from './CitySelect';
 import { useToast } from './ToastContext';
 import { defaultHomeForRole, useAuth } from '../context/AuthContext';
@@ -14,6 +24,8 @@ export function isRedirectAllowedForRole(redirectTo: string | undefined, role: R
   if (!redirectTo) return false;
   const clean = redirectTo.split('?')[0];
   if (clean.startsWith('/admin')) return role === 'ADMIN';
+  if (clean.startsWith('/service-provider')) return role === 'SERVICE_PROVIDER' || role === 'ADMIN';
+  if (clean.startsWith('/service-connect')) return role === 'TRANSPORTER' || role === 'ADMIN';
   if (clean.startsWith('/transporter/drivers')) return role === 'TRANSPORTER' || role === 'ADMIN';
   if (clean.startsWith('/transporter/vehicles/')) return role === 'TRANSPORTER' || role === 'ADMIN';
   if (clean.startsWith('/transporter')) return role === 'TRANSPORTER';
@@ -56,6 +68,7 @@ export function OtpAuthCard({
   const [phone, setPhone] = useState(() => {
     if (initialRole === 'ADMIN') return '9810099001';
     if (initialMode === 'register') return '';
+    if (initialRole === 'SERVICE_PROVIDER') return '9833011223';
     return initialRole === 'TRANSPORTER' ? '9821144556' : '9820011223';
   });
   const [otpDigits, setOtpDigits] = useState(['', '', '', '', '', '']);
@@ -85,7 +98,10 @@ export function OtpAuthCard({
       setPhone('9810099001');
     } else if (
       resolvedMode === 'register' &&
-      (phone === '9820011223' || phone === '9821144556' || phone === '9810099001')
+      (phone === '9820011223' ||
+        phone === '9821144556' ||
+        phone === '9810099001' ||
+        phone === '9833011223')
     ) {
       setPhone('');
     }
@@ -154,14 +170,31 @@ export function OtpAuthCard({
     setInlineSwitchHint(null);
     if (nextRole === 'ADMIN') {
       setMode('login');
-      if (!phone.trim() || phone === '9820011223' || phone === '9821144556') {
+      if (
+        !phone.trim() ||
+        phone === '9820011223' ||
+        phone === '9821144556' ||
+        phone === '9833011223'
+      ) {
         setPhone('9810099001');
       }
       return;
     }
     if (mode === 'login') {
-      if (!phone.trim() || phone === '9810099001' || phone === '9820011223' || phone === '9821144556') {
-        setPhone(nextRole === 'TRANSPORTER' ? '9821144556' : '9820011223');
+      if (
+        !phone.trim() ||
+        phone === '9810099001' ||
+        phone === '9820011223' ||
+        phone === '9821144556' ||
+        phone === '9833011223'
+      ) {
+        setPhone(
+          nextRole === 'TRANSPORTER'
+            ? '9821144556'
+            : nextRole === 'SERVICE_PROVIDER'
+            ? '9833011223'
+            : '9820011223'
+        );
       }
     }
   };
@@ -177,12 +210,21 @@ export function OtpAuthCard({
     setInlineSwitchHint(null);
     if (
       nextMode === 'register' &&
-      (phone === '9820011223' || phone === '9821144556' || phone === '9810099001')
+      (phone === '9820011223' ||
+        phone === '9821144556' ||
+        phone === '9810099001' ||
+        phone === '9833011223')
     ) {
       setPhone('');
     } else if (nextMode === 'login' && !phone.trim()) {
       setPhone(
-        role === 'ADMIN' ? '9810099001' : role === 'TRANSPORTER' ? '9821144556' : '9820011223'
+        role === 'ADMIN'
+          ? '9810099001'
+          : role === 'TRANSPORTER'
+          ? '9821144556'
+          : role === 'SERVICE_PROVIDER'
+          ? '9833011223'
+          : '9820011223'
       );
     }
   };
@@ -222,8 +264,10 @@ export function OtpAuthCard({
           },
         });
       } else if (msg.includes('already registered')) {
-        const matchedRole = msg.includes('TRANSPORTER')
+        const matchedRole: Role = msg.includes('TRANSPORTER')
           ? 'TRANSPORTER'
+          : msg.includes('SERVICE_PROVIDER')
+          ? 'SERVICE_PROVIDER'
           : msg.includes('ADMIN')
           ? 'ADMIN'
           : 'CONSIGNOR';
@@ -237,8 +281,10 @@ export function OtpAuthCard({
           },
         });
       } else if (msg.includes('registered as')) {
-        const matchedRole = msg.includes('TRANSPORTER')
+        const matchedRole: Role = msg.includes('TRANSPORTER')
           ? 'TRANSPORTER'
+          : msg.includes('SERVICE_PROVIDER')
+          ? 'SERVICE_PROVIDER'
           : msg.includes('ADMIN')
           ? 'ADMIN'
           : 'CONSIGNOR';
@@ -427,7 +473,7 @@ export function OtpAuthCard({
                 (mode === 'register'
                   ? t(
                       'login.registerSubtitle',
-                      'Create your Consignor (Factory) or Transporter (Truck Owner / Fleet) account via mobile OTP.'
+                      'Create your Consignor (Factory), Transporter (Fleet), or Service Connect Partner (Garage / Mechanic / Parts) account via mobile OTP.'
                     )
                   : 'Select your role and enter your registered mobile number to sign in via OTP.')}
             </p>
@@ -527,6 +573,31 @@ export function OtpAuthCard({
                 </div>
               </button>
 
+              <button
+                type="button"
+                onClick={() => selectRole('SERVICE_PROVIDER')}
+                className={`sm:col-span-2 p-3.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                  role === 'SERVICE_PROVIDER'
+                    ? 'border-[#9e5305] bg-[#fff3e6]/70 text-[#001633]'
+                    : 'border-[#c4c6cf] bg-white text-[#44474e] hover:border-[#9e5305]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-semibold text-sm text-[#001633]">
+                    <Wrench className="w-4 h-4 text-[#9e5305] shrink-0" />
+                    <span>Service Connect Partner (Garage / Mechanic / Parts)</span>
+                  </div>
+                  {mode === 'login' && (
+                    <span className="text-[11px] font-mono font-semibold text-[#9e5305]">
+                      +91 9833011223
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs mt-1 text-[#44474e]">
+                  Truck garages, mechanics, tyre &amp; spare parts shops · Inspect, quote &amp; invoice fleets
+                </div>
+              </button>
+
               {mode === 'login' && (
                 <button
                   type="button"
@@ -602,6 +673,18 @@ export function OtpAuthCard({
                   className="text-[#3e608b] font-semibold hover:underline cursor-pointer"
                 >
                   9821144556 (Transporter)
+                </button>
+                {', '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRole('SERVICE_PROVIDER');
+                    setPhone('9833011223');
+                    setInlineSwitchHint(null);
+                  }}
+                  className="text-[#9e5305] font-semibold hover:underline cursor-pointer"
+                >
+                  9833011223 (Workshop)
                 </button>
                 {', '}
                 <button
@@ -745,7 +828,12 @@ export function OtpAuthCard({
           {mode === 'register' && (
             <div className="space-y-4 pt-1 border-t border-[#e0e3e6]">
               <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#3e608b] pt-2">
-                New {role === 'TRANSPORTER' ? 'Transporter / Truck Owner' : 'Consignor / Factory'}{' '}
+                New{' '}
+                {role === 'TRANSPORTER'
+                  ? 'Transporter / Truck Owner'
+                  : role === 'SERVICE_PROVIDER'
+                  ? 'Workshop / Service Connect Partner'
+                  : 'Consignor / Factory'}{' '}
                 Registration Details
               </div>
 
@@ -765,7 +853,11 @@ export function OtpAuthCard({
                 </div>
                 <div>
                   <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
-                    {role === 'TRANSPORTER' ? 'Fleet / Owner Name *' : 'Factory / Company Name *'}
+                    {role === 'TRANSPORTER'
+                      ? 'Fleet / Owner Name *'
+                      : role === 'SERVICE_PROVIDER'
+                      ? 'Workshop / Garage Name *'
+                      : 'Factory / Company Name *'}
                   </label>
                   <input
                     type="text"
@@ -775,6 +867,8 @@ export function OtpAuthCard({
                     placeholder={
                       role === 'TRANSPORTER'
                         ? 'e.g. Mahadev Transport'
+                        : role === 'SERVICE_PROVIDER'
+                        ? 'e.g. Highway Diesel & Brake Works'
                         : 'e.g. Bharat Steel Works'
                     }
                     className="w-full h-10 px-3 rounded border border-[#c4c6cf] text-sm"

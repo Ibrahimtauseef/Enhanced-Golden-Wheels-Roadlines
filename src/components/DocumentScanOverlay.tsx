@@ -30,7 +30,14 @@ export type ScanDocType =
   | 'TRUCK_PHOTO'
   | 'POD'
   | 'LOADING_CHALLAN'
-  | 'EWAY_BILL';
+  | 'EWAY_BILL'
+  | 'WORKSHOP_LICENSE'
+  | 'GST'
+  | 'PAN'
+  | 'REPAIR_BEFORE_PHOTO'
+  | 'REPAIR_PROGRESS_PHOTO'
+  | 'REPAIR_INVOICE'
+  | 'REPAIR_RECEIPT';
 
 export type ScanEnhancement = 'ORIGINAL' | 'DOCUMENT_CRISP' | 'GRAYSCALE_HIGH';
 export type GuideFrameMode = 'ID_CARD' | 'FULL_SHEET';
@@ -177,6 +184,76 @@ const DOC_SCAN_META: Record<
     defaultFacing: 'environment',
     defaultEnhancement: 'DOCUMENT_CRISP',
     icon: ScanLine,
+  },
+  WORKSHOP_LICENSE: {
+    label: 'Workshop Trade Licence / Garage KYC',
+    shortLabel: 'Workshop Licence',
+    guideTitle: 'Workshop Licence Frame',
+    guideHint: 'Align municipal trade licence, GSTIN, or Udhyam certificate cleanly inside the frame.',
+    defaultFrame: 'FULL_SHEET',
+    defaultFacing: 'environment',
+    defaultEnhancement: 'DOCUMENT_CRISP',
+    icon: FileCheck2,
+  },
+  GST: {
+    label: 'GST Registration Certificate (REG-06)',
+    shortLabel: 'GST Certificate',
+    guideTitle: 'GST Certificate Frame',
+    guideHint: 'Align the GST registration certificate showing 15-digit GSTIN and trade name clearly.',
+    defaultFrame: 'FULL_SHEET',
+    defaultFacing: 'environment',
+    defaultEnhancement: 'DOCUMENT_CRISP',
+    icon: FileCheck2,
+  },
+  PAN: {
+    label: 'Business / Proprietor PAN Card',
+    shortLabel: 'PAN Card',
+    guideTitle: 'PAN Card Frame',
+    guideHint: 'Center the PAN card inside the corner guides with 10-character PAN and name crisp.',
+    defaultFrame: 'ID_CARD',
+    defaultFacing: 'environment',
+    defaultEnhancement: 'DOCUMENT_CRISP',
+    icon: IdCard,
+  },
+  REPAIR_BEFORE_PHOTO: {
+    label: 'Pre-Repair Breakdown Inspection Photo',
+    shortLabel: 'Before Photo',
+    guideTitle: 'Breakdown Damage Frame',
+    guideHint: 'Capture damaged axle, tyre, engine bay, or warning light clearly with truck reg visible.',
+    defaultFrame: 'FULL_SHEET',
+    defaultFacing: 'environment',
+    defaultEnhancement: 'ORIGINAL',
+    icon: Camera,
+  },
+  REPAIR_PROGRESS_PHOTO: {
+    label: 'Repair Progress & Installed Part Photo',
+    shortLabel: 'Repair Progress',
+    guideTitle: 'Workshop Bay Progress Frame',
+    guideHint: 'Capture replaced spare parts, serial markings, or wheel-bay work clearly.',
+    defaultFrame: 'FULL_SHEET',
+    defaultFacing: 'environment',
+    defaultEnhancement: 'ORIGINAL',
+    icon: Camera,
+  },
+  REPAIR_INVOICE: {
+    label: 'Workshop Tax Invoice Scan',
+    shortLabel: 'Repair Invoice',
+    guideTitle: 'GST Repair Invoice Frame',
+    guideHint: 'Align itemized repair bill showing GSTIN, HSN/SKU lines, and workshop stamp.',
+    defaultFrame: 'FULL_SHEET',
+    defaultFacing: 'environment',
+    defaultEnhancement: 'DOCUMENT_CRISP',
+    icon: FileCheck2,
+  },
+  REPAIR_RECEIPT: {
+    label: 'Repair Settlement Receipt',
+    shortLabel: 'Repair Receipt',
+    guideTitle: 'Payment Receipt Frame',
+    guideHint: 'Center UPI/UTR confirmation or signed workshop payment voucher.',
+    defaultFrame: 'FULL_SHEET',
+    defaultFacing: 'environment',
+    defaultEnhancement: 'DOCUMENT_CRISP',
+    icon: FileCheck2,
   },
 };
 

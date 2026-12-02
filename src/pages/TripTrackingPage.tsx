@@ -8,16 +8,21 @@ import {
   FileCheck,
   FileDown,
   FileText,
+  MapPin,
+  MessageCircle,
   Navigation,
+  Phone,
   Printer,
   QrCode,
   Receipt,
   ScanLine,
+  ShieldCheck,
   Smartphone,
   Star,
   Trash2,
   Truck,
   Upload,
+  Wrench,
   X,
 } from 'lucide-react';
 import { DashboardShell } from '../components/AppShell';
@@ -42,6 +47,8 @@ import { processComplianceFile } from '../components/VehicleDocumentsIntake';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../context/I18nContext';
 import { api, downloadFile } from '../lib/api';
+import { Link } from '../lib/router';
+import { buildTelHref, buildWhatsAppHref } from '../lib/whatsapp';
 import {
   formatDateIN,
   formatDateTimeIN,
@@ -51,6 +58,8 @@ import {
   type Dispute,
   type DocumentRecord,
   type Load,
+  type NearbyWorkshopSummary,
+  type RepairRequest,
   type Review,
   type Trip,
   type TripAiEtaPrediction,
@@ -81,6 +90,8 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
   const [transporterReviewCount, setTransporterReviewCount] = useState<number>(0);
   const [driverRating, setDriverRating] = useState<number>(4.8);
   const [driverReviewCount, setDriverReviewCount] = useState<number>(0);
+  const [activeRepair, setActiveRepair] = useState<RepairRequest | null>(null);
+  const [nearbyWorkshops, setNearbyWorkshops] = useState<NearbyWorkshopSummary[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [disputeModalOpen, setDisputeModalOpen] = useState(false);
@@ -183,6 +194,8 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
         transporterReviewCount?: number;
         driverRating?: number;
         driverReviewCount?: number;
+        activeRepair?: RepairRequest | null;
+        nearbyWorkshops?: NearbyWorkshopSummary[];
       }>(`/trips/${tripId}`);
       setTrip(res.trip);
       setBooking(res.booking);
@@ -195,6 +208,8 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
       setTransporterReviewCount(res.transporterReviewCount ?? 0);
       setDriverRating(res.driverRating ?? 4.8);
       setDriverReviewCount(res.driverReviewCount ?? 0);
+      setActiveRepair(res.activeRepair ?? null);
+      setNearbyWorkshops(res.nearbyWorkshops ?? []);
 
       if (res.trip?.deliveredAt || res.load?.status === 'DELIVERED') {
         try {
@@ -220,8 +235,13 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
     setAiEtaError(null);
     void fetchTrip();
     const es = new EventSource('/api/events');
-    es.addEventListener('trip:ping', () => void fetchTrip());
-    es.addEventListener('booking:updated', () => void fetchTrip());
+    const refresh = () => void fetchTrip();
+    es.addEventListener('trip:ping', refresh);
+    es.addEventListener('booking:updated', refresh);
+    es.addEventListener('service:repair-updated', refresh);
+    es.addEventListener('service:provider-status', refresh);
+    es.addEventListener('service:nearby-workshop', refresh);
+    es.addEventListener('service:gps-ping', refresh);
     return () => es.close();
   }, [fetchTrip]);
 
@@ -882,6 +902,8 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
                   trip={trip}
                   vehicle={vehicle ?? undefined}
                   booking={booking}
+                  nearbyWorkshops={nearbyWorkshops}
+                  activeRepair={activeRepair}
                   onEtaChange={setLiveEta}
                 />
 
@@ -1391,6 +1413,167 @@ export function TripTrackingPage({ tripId }: { tripId: string }) {
                   </div>
                 </div>
               </div>
+
+              {/* Active Service Connect Repair Status Card (Synchronized 3-way: zero repair pricing shown to Consignor) */}
+              {activeRepair && (
+                <div className="bg-[#fff3e6]/80 border border-[#ffb77d] rounded-lg p-4 space-y-2.5 print-avoid-break">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-[#9b5000]">
+                      <Wrench className="w-4 h-4 shrink-0" />
+                      <span>Live Repair Sync · {activeRepair.code}</span>
+                    </div>
+                    <span className="px-2 py-0.5 rounded bg-white border border-[#ffb77d] text-[10px] font-bold text-[#9b5000]">
+                      {activeRepair.status.replace(/_/g, ' ')}
+                    </span>
+                  </div>
+                  <div className="text-xs text-[#001633] font-medium">
+                    {activeRepair.issueSummary}
+                  </div>
+                  <div className="text-[11px] text-[#44474e]">
+                    Location: {activeRepair.breakdownLocationLabel}
+                    {activeRepair.providerName ? ` · Workshop: ${activeRepair.providerName}` : ''}
+                    {activeRepair.providerAddress ? ` (${activeRepair.providerAddress})` : ''}
+                  </div>
+                  {activeRepair.inspection && (
+                    <div className="text-[11px] text-[#001633] bg-white/80 rounded p-2 border border-[#ffb77d]/60">
+                      <span className="font-bold">Inspection ({activeRepair.inspection.severity}):</span>{' '}
+                      {activeRepair.inspection.findings} · Est.{' '}
+                      {activeRepair.inspection.estimatedCompletionHours}h
+                    </div>
+                  )}
+                  {activeRepair.progressUpdates?.length > 0 && (
+                    <div className="space-y-1 bg-white/80 rounded p-2 border border-[#ffb77d]/60">
+                      <div className="text-[10px] font-bold uppercase text-[#9b5000]">
+                        Repair Stage Timeline
+                      </div>
+                      {activeRepair.progressUpdates.slice(-3).map((pu) => (
+                        <div key={pu.id} className="text-[11px] text-[#44474e]">
+                          <strong className="text-[#001633]">{pu.stage.replace(/_/g, ' ')}:</strong>{' '}
+                          {pu.note}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2 pt-1 no-print">
+                    {buildTelHref(activeRepair.providerPhone) && (
+                      <a
+                        href={buildTelHref(activeRepair.providerPhone)!}
+                        className="inline-flex items-center gap-1 h-8 px-2.5 rounded bg-[#001633] text-white text-xs font-semibold"
+                      >
+                        <Phone className="w-3.5 h-3.5" />
+                        <span>{activeRepair.providerPhone}</span>
+                      </a>
+                    )}
+                    {buildWhatsAppHref(
+                      activeRepair.providerWhatsapp || activeRepair.providerPhone,
+                      `Hello ${activeRepair.providerName || 'Workshop'}, inquiring regarding live trip repair ${activeRepair.code} (${vehicle?.regNo || ''}).`
+                    ) && (
+                      <a
+                        href={
+                          buildWhatsAppHref(
+                            activeRepair.providerWhatsapp || activeRepair.providerPhone,
+                            `Hello ${activeRepair.providerName || 'Workshop'}, inquiring regarding live trip repair ${activeRepair.code} (${vehicle?.regNo || ''}).`
+                          )!
+                        }
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 h-8 px-2.5 rounded bg-[#218653] text-white text-xs font-semibold"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        <span>WhatsApp Workshop</span>
+                      </a>
+                    )}
+                    {(user?.role === 'TRANSPORTER' || user?.role === 'ADMIN') && (
+                      <Link
+                        to="/service-connect"
+                        className="inline-flex items-center gap-1.5 h-8 px-3 rounded border border-[#001633] bg-white text-[#001633] text-xs font-semibold"
+                      >
+                        <Wrench className="w-3.5 h-3.5" />
+                        <span>Service Connect Desk</span>
+                      </Link>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Nearby Approved Garages & Tyre Shops along Corridor */}
+              {nearbyWorkshops.length > 0 && (
+                <div className="bg-white border border-[#e0e3e6] rounded-lg p-4 space-y-3 print-avoid-break no-print">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="font-display text-sm font-bold text-[#001633] flex items-center gap-1.5">
+                      <ShieldCheck className="w-4 h-4 text-[#218653]" />
+                      <span>Nearby Verified Garages &amp; Tyre Shops</span>
+                    </h2>
+                    <span className="text-[10px] font-bold uppercase text-[#218653]">
+                      Paid + KYC Approved
+                    </span>
+                  </div>
+                  <div className="space-y-2.5">
+                    {nearbyWorkshops.slice(0, 3).map((w) => {
+                      const tel = buildTelHref(w.phone);
+                      const wa = buildWhatsAppHref(
+                        w.whatsappPhone || w.phone,
+                        `Hello ${w.businessName}, truck ${vehicle?.regNo || ''} on trip ${load.code} is passing near ${w.city} (${w.distanceKm} km away).`
+                      );
+                      return (
+                        <div
+                          key={w.id}
+                          className="p-3 rounded-lg border border-[#e0e3e6] bg-[#f7f9fc] space-y-1.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-[#001633] truncate">{w.businessName}</span>
+                            <span className="font-mono text-[11px] font-bold text-[#218653] shrink-0">
+                              {w.distanceKm} km
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[#44474e] flex items-start gap-1">
+                            <MapPin className="w-3 h-3 shrink-0 mt-0.5 text-[#3e608b]" />
+                            <span>{w.address}</span>
+                          </div>
+                          <div className="text-[10px] text-[#44474e]">
+                            {w.categories.map((c) => c.replace(/_/g, ' ')).join(' · ')}
+                            {w.is24x7 ? ' · 24×7 Emergency' : ''}
+                          </div>
+                          {w.inStockParts?.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {w.inStockParts.slice(0, 2).map((part, idx) => (
+                                <span
+                                  key={idx}
+                                  className="px-1.5 py-0.5 rounded bg-[#e6f4ec] text-[#17643d] text-[10px] font-medium"
+                                >
+                                  {part}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {tel && (
+                              <a
+                                href={tel}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#001633] text-white text-[11px] font-semibold"
+                              >
+                                <Phone className="w-3 h-3" />
+                                <span>{w.phone}</span>
+                              </a>
+                            )}
+                            {wa && (
+                              <a
+                                href={wa}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#218653] text-white text-[11px] font-semibold"
+                              >
+                                <MessageCircle className="w-3 h-3" />
+                                <span>WhatsApp</span>
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Vertical Milestone Timeline */}
               <div className="bg-white border border-[#e0e3e6] rounded-lg p-5 print-avoid-break">

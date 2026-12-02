@@ -4,6 +4,7 @@ import {
   Building2,
   CheckCircle2,
   ChevronDown,
+  ClipboardCheck,
   Gavel,
   IdCard,
   Lock,
@@ -14,6 +15,7 @@ import {
   TrendingUp,
   Truck,
   UserPlus,
+  Wrench,
 } from 'lucide-react';
 import { CitySelect } from '../components/CitySelect';
 import { PublicHeader } from '../components/AppShell';
@@ -92,6 +94,24 @@ const ROLE_TABS = [
     ctaLabel: 'Find Available Trucks',
     role: 'CONSIGNOR' as const,
     dest: '/consignor/trucks',
+  },
+  {
+    key: 'service_partners',
+    label: 'Garages, Mechanics & Parts',
+    icon: <Wrench className="w-4 h-4" />,
+    headline: 'Inspect breakdowns, quote repairs & invoice fleets directly',
+    summary:
+      'Truck garages, highway mechanics, tyre & spare parts shops join GWR Service Connect to receive nearby breakdown alerts, submit itemised part + labour quotes, and settle GST invoices cleanly.',
+    bullets: [
+      'Live breakdown & scheduled maintenance job cards from verified fleet owners',
+      'Digital inspection report, repair estimate quotes & component warranty tracking',
+      'Direct GST invoice submission & admin-verified payout release on completion',
+    ],
+    ctaLabel: 'Open Workshop Portal',
+    secondaryCtaLabel: 'Register as Service Partner',
+    secondaryRegister: true,
+    role: 'SERVICE_PROVIDER' as const,
+    dest: '/service-provider/dashboard',
   },
 ];
 
@@ -177,7 +197,10 @@ export function LandingPage() {
     const allowedForTrucks =
       targetPath === '/consignor/trucks' &&
       (user?.role === 'CONSIGNOR' || user?.role === 'ADMIN');
-    if (user && (user.role === requiredRole || allowedForTrucks)) {
+    const allowedForServiceProvider =
+      requiredRole === 'SERVICE_PROVIDER' &&
+      (user?.role === 'SERVICE_PROVIDER' || user?.role === 'ADMIN');
+    if (user && (user.role === requiredRole || allowedForTrucks || allowedForServiceProvider)) {
       navigate(targetPath);
       return;
     }
@@ -211,6 +234,14 @@ export function LandingPage() {
 
   const handleTransporterDispatchCta = () => {
     goToProtectedAction('TRANSPORTER', '/transporter/dispatch', 'dispatch');
+  };
+
+  const handleJoinServicePartnerCta = () => {
+    goToProtectedAction('SERVICE_PROVIDER', '/service-provider/dashboard', 'service-partner', true);
+  };
+
+  const handleServicePartnerPortalCta = () => {
+    goToProtectedAction('SERVICE_PROVIDER', '/service-provider/dashboard', 'service-partner', false);
   };
 
   const handleSupportSubmit = async (e: React.FormEvent) => {
@@ -334,8 +365,49 @@ export function LandingPage() {
                 </div>
               </div>
 
+              {/* Service Connect Partner (Garage / Mechanic / Parts) Actions */}
+              <div className="space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#ffd599]">
+                  {t(
+                    'landing.groupServicePartner',
+                    'Service Connect Partner (Garage / Mechanic / Parts)'
+                  )}
+                </div>
+                <p className="text-xs text-[#d5e3ff] leading-snug">
+                  {t(
+                    'landing.servicePartnerSub',
+                    'Truck garages, mechanics, tyre & spare parts shops · Inspect, quote & invoice fleets'
+                  )}
+                </p>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handleJoinServicePartnerCta}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#fff3e6] hover:bg-[#ffe3c2] border border-[#ffb77d] text-[#001633] text-sm font-semibold transition-colors max-w-full text-left cursor-pointer"
+                  >
+                    <Wrench className="w-4 h-4 text-[#9e5305] shrink-0" />
+                    <span>
+                      {t('landing.ctaJoinServicePartner', 'Join as Service Connect Partner')}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleServicePartnerPortalCta}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#001633] hover:bg-[#0b2347] border border-[#ffb77d]/70 text-white text-sm font-semibold transition-colors max-w-full text-left cursor-pointer"
+                  >
+                    <ClipboardCheck className="w-4 h-4 text-[#ffb77d] shrink-0" />
+                    <span>
+                      {t(
+                        'landing.ctaServicePartnerPortal',
+                        'Sign In: Inspect, Quote & Invoice Fleets'
+                      )}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
               {/* Secondary Links & Admin */}
-              <div className="flex flex-wrap items-center gap-4 pt-1">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-1">
                 <button
                   type="button"
                   onClick={() => goToProtectedAction('CONSIGNOR', '/consignor/trucks', 'find-trucks')}
@@ -344,6 +416,18 @@ export function LandingPage() {
                   <MapPin className="w-3.5 h-3.5 text-[#da7912]" />
                   <span>{t('landing.ctaFindTrucks')}</span>
                   <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    goToProtectedAction('TRANSPORTER', '/service-connect', 'service-connect-fleet')
+                  }
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#ffd599] hover:text-white underline underline-offset-4 cursor-pointer"
+                >
+                  <Wrench className="w-3.5 h-3.5 text-[#ffb77d]" />
+                  <span>
+                    {t('landing.ctaServiceConnectHub', 'Service Connect (Live GPS & Repairs)')}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -659,6 +743,24 @@ export function LandingPage() {
                 </Link>
 
                 <Link
+                  to="/login?mode=register&role=SERVICE_PROVIDER&redirect=%2Fservice-provider%2Fdashboard&reason=service-partner"
+                  className="p-4 rounded-lg border border-[#ffb77d] bg-[#fff3e6]/55 hover:border-[#9e5305] hover:bg-[#fff3e6]/85 flex items-center justify-between gap-3 transition-colors"
+                >
+                  <div className="flex items-start gap-3">
+                    <Wrench className="w-5 h-5 text-[#9e5305] shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-sm font-bold text-[#001633]">
+                        Service Connect Partner (Garage / Mechanic / Parts)
+                      </div>
+                      <div className="text-xs text-[#44474e] mt-0.5">
+                        Truck garages, mechanics, tyre &amp; spare parts shops · Inspect, quote &amp; invoice fleets.
+                      </div>
+                    </div>
+                  </div>
+                  <ArrowRight className="w-4 h-4 text-[#9e5305] shrink-0" />
+                </Link>
+
+                <Link
                   to="/login?mode=login&role=ADMIN&redirect=%2Fadmin&reason=admin"
                   className="p-4 rounded-lg border border-[#a7dec0] bg-[#e6f4ec]/40 hover:border-[#218653] hover:bg-[#e6f4ec]/70 flex items-center justify-between gap-3 transition-colors"
                 >
@@ -797,6 +899,8 @@ export function LandingPage() {
                       ? 'find-trucks'
                       : currentTab.role === 'CONSIGNOR'
                       ? 'post-load'
+                      : currentTab.role === 'SERVICE_PROVIDER'
+                      ? 'service-partner'
                       : 'bid-loads'
                   )
                 }
@@ -805,6 +909,16 @@ export function LandingPage() {
                 <span>{currentTab.ctaLabel}</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
+              {'secondaryRegister' in currentTab && currentTab.secondaryRegister && (
+                <button
+                  type="button"
+                  onClick={handleJoinServicePartnerCta}
+                  className="w-full h-10 rounded-lg border border-[#ffb77d] bg-[#fff3e6]/55 hover:bg-[#fff3e6] text-[#001633] text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Wrench className="w-4 h-4 text-[#9e5305]" />
+                  <span>{currentTab.secondaryCtaLabel}</span>
+                </button>
+              )}
               {'secondaryDest' in currentTab && currentTab.secondaryDest && (
                 <button
                   type="button"
@@ -983,6 +1097,9 @@ export function LandingPage() {
                   >
                     <option value="Consignor / Shipper">Consignor / Shipper</option>
                     <option value="Fleet / Truck Owner">Fleet / Truck Owner</option>
+                    <option value="Service Connect Partner (Garage / Mechanic / Parts)">
+                      Service Connect Partner (Garage / Mechanic / Parts)
+                    </option>
                     <option value="Logistics Compliance Partner">Logistics Compliance Partner</option>
                   </select>
                 </div>

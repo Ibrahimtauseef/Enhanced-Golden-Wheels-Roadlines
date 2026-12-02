@@ -10,6 +10,7 @@ import {
   LogOut,
   ShieldCheck,
   Truck,
+  Wrench,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useRouter } from '../lib/router';
@@ -43,6 +44,15 @@ const ROLE_OPTIONS: Array<{
     accent: 'text-[#3e608b]',
     dotColor: 'bg-[#3e608b]',
     icon: Truck,
+  },
+  {
+    role: 'SERVICE_PROVIDER',
+    label: 'Workshop / Garage',
+    shortLabel: 'Workshop',
+    sub: 'Highway repair bays, quotes, parts & GST billing',
+    accent: 'text-[#9e5305]',
+    dotColor: 'bg-[#9e5305]',
+    icon: Wrench,
   },
   {
     role: 'ADMIN',

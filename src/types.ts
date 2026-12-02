@@ -1,4 +1,4 @@
-export type Role = 'CONSIGNOR' | 'TRANSPORTER' | 'ADMIN';
+export type Role = 'CONSIGNOR' | 'TRANSPORTER' | 'ADMIN' | 'SERVICE_PROVIDER';
 export type KycStatus = 'PENDING' | 'IN_REVIEW' | 'APPROVED' | 'REJECTED';
 export type LoadStatus =
   | 'DRAFT'
@@ -24,7 +24,14 @@ export type DocType =
   | 'LOADING_CHALLAN'
   | 'CHASSIS_RUB'
   | 'DRIVER_PHOTO'
-  | 'TRUCK_PHOTO';
+  | 'TRUCK_PHOTO'
+  | 'WORKSHOP_LICENSE'
+  | 'SHOP_PHOTO'
+  | 'SHOP_VIDEO'
+  | 'REPAIR_BEFORE_PHOTO'
+  | 'REPAIR_PROGRESS_PHOTO'
+  | 'REPAIR_INVOICE'
+  | 'REPAIR_RECEIPT';
 export type DisputeStatus = 'OPEN' | 'UNDER_REVIEW' | 'RESOLVED';
 export type ChassisStatus = 'PENDING' | 'VERIFIED' | 'RERUB_REQUESTED';
 export type DriverVerificationStatus =
@@ -80,6 +87,14 @@ export interface DocumentRecord {
   companyId?: string;
   mimeType?: string;
   previewDataUrl?: string;
+  mediaKind?: 'PHOTO' | 'VIDEO';
+  capturedLat?: number;
+  capturedLng?: number;
+  capturedAddress?: string;
+  googlePlaceId?: string;
+  googleMapsUrl?: string;
+  capturedAt?: string;
+  durationSec?: number;
   expiresAt?: string;
   uploadedBy?: string;
   status: KycStatus;
@@ -207,6 +222,11 @@ export interface Vehicle {
   heldBidId?: string;
   heldLoadCode?: string;
   heldUntil?: string;
+  primaryGpsBindingId?: string;
+  lastTelemetrySource?: GpsProviderType;
+  lastTelemetryAt?: string;
+  odometerKm?: number;
+  activeRepairRequestId?: string;
   createdAt: string;
   documents?: DocumentRecord[];
 }
@@ -1312,7 +1332,7 @@ export interface NotificationItem {
   companyId?: string;
   title: string;
   body: string;
-  category: 'BID' | 'ESCROW' | 'TRIP' | 'KYC' | 'DISPUTE' | 'SUPPORT' | 'MATCH';
+  category: 'BID' | 'ESCROW' | 'TRIP' | 'KYC' | 'DISPUTE' | 'SUPPORT' | 'MATCH' | 'SERVICE';
   targetUrl: string;
   read: boolean;
   createdAt: string;
@@ -1972,3 +1992,429 @@ export const VEHICLE_DEFAULT_PASSING_MT: Record<string, number> = Object.fromEnt
 export const VEHICLE_TYPES: string[] = Array.from(
   new Set(VEHICLE_TYPE_GROUPS.flatMap((g) => g.options.map((o) => o.label)))
 );
+
+export type GpsProviderType = 'WHEELSEYE' | 'GENERIC_REST' | 'WEBHOOK_PUSH' | 'DRIVER_APP';
+export type GpsProviderStatus = 'UNCONFIGURED' | 'ACTIVE' | 'AUTH_ERROR' | 'SYNC_ERROR' | 'DISABLED';
+
+export interface GpsProviderConfigDto {
+  id: string;
+  companyId: string;
+  companyName: string;
+  providerType: GpsProviderType;
+  label: string;
+  apiBaseUrl?: string;
+  authHeaderName?: string;
+  authScheme?: 'Bearer' | 'ApiKey' | 'RawHeader';
+  pollIntervalSec: number;
+  status: GpsProviderStatus;
+  hasToken: boolean;
+  tokenHint?: string;
+  hasWebhookSecret: boolean;
+  webhookSecretHint?: string;
+  webhookEndpointPath: string;
+  lastSyncAt?: string;
+  lastSyncStatus?: string;
+  lastSyncError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VehicleGpsBinding {
+  id: string;
+  vehicleId: string;
+  vehicleRegNo: string;
+  companyId: string;
+  providerConfigId: string;
+  providerType: GpsProviderType;
+  externalDeviceId: string;
+  externalVehicleCode?: string;
+  imei?: string;
+  active: boolean;
+  lastSyncedAt?: string;
+  lastError?: string;
+  createdAt: string;
+}
+
+export interface VehicleTelemetryPoint {
+  id: string;
+  vehicleId: string;
+  regNo: string;
+  companyId: string;
+  providerConfigId?: string;
+  providerType: GpsProviderType;
+  lat: number;
+  lng: number;
+  speedKmph: number;
+  headingDeg?: number;
+  ignitionOn?: boolean;
+  odometerKm?: number;
+  locationLabel: string;
+  recordedAt: string;
+  ingestedAt: string;
+  rawSourceRef?: string;
+}
+
+export type ServiceProviderCategory = 'GARAGE' | 'MECHANIC' | 'TYRE_SHOP' | 'PARTS_SUPPLIER';
+export type SubscriptionPlanCode = 'BASIC' | 'PRO' | 'FLEET_PARTNER';
+export type SubscriptionStatus = 'TRIAL' | 'ACTIVE' | 'EXPIRED' | 'CANCELLED' | 'PENDING_PAYMENT';
+
+export interface ServiceProviderProfile {
+  id: string;
+  companyId: string;
+  userId: string;
+  businessName: string;
+  ownerName: string;
+  phone: string;
+  whatsappPhone: string;
+  categories: ServiceProviderCategory[];
+  city: string;
+  address: string;
+  lat: number;
+  lng: number;
+  serviceRadiusKm: number;
+  highwayCorridors: string[];
+  is24x7: boolean;
+  gstin?: string;
+  licenseNo?: string;
+  approvalStatus: KycStatus;
+  approvedAt?: string;
+  approvedBy?: string;
+  rejectionReason?: string;
+  rating: number;
+  reviewCount: number;
+  avgResponseMinutes: number;
+  subscriptionPlan: SubscriptionPlanCode;
+  subscriptionStatus: SubscriptionStatus;
+  subscriptionValidUntil?: string;
+  createdAt: string;
+  updatedAt: string;
+  distanceKm?: number;
+  withinServiceRadius?: boolean;
+  subscriptionActive?: boolean;
+  paymentCompleted?: boolean;
+  kycApproved?: boolean;
+  mapListed?: boolean;
+  inStockCount?: number;
+  inStockParts?: string[];
+  partPricing?: ProviderPartPrice[];
+  documents?: DocumentRecord[];
+  googlePlaceId?: string;
+  googleMapsUrl?: string;
+  locationVerifiedAt?: string;
+  shopPhotoDataUrl?: string;
+  shopVideoDataUrl?: string;
+  kycOnboardingSteps?: {
+    locationVerified: boolean;
+    shopPhotoUploaded: boolean;
+    shopVideoUploaded: boolean;
+    businessDocUploaded: boolean;
+  };
+}
+
+export interface NearbyWorkshopSummary {
+  id: string;
+  businessName: string;
+  ownerName: string;
+  phone: string;
+  whatsappPhone: string;
+  categories: ServiceProviderCategory[];
+  city: string;
+  address: string;
+  lat: number;
+  lng: number;
+  serviceRadiusKm: number;
+  highwayCorridors: string[];
+  is24x7: boolean;
+  rating: number;
+  reviewCount: number;
+  avgResponseMinutes: number;
+  subscriptionPlan: SubscriptionPlanCode;
+  distanceKm?: number;
+  withinServiceRadius: boolean;
+  inStockCount: number;
+  inStockParts: string[];
+  shopPhotoDataUrl?: string;
+  googleMapsUrl?: string;
+  locationVerifiedAt?: string;
+}
+
+export interface ProviderSubscription {
+  id: string;
+  providerId: string;
+  companyId: string;
+  planCode: SubscriptionPlanCode;
+  planLabel: string;
+  amountPaise: number;
+  durationDays: number;
+  status: SubscriptionStatus;
+  razorpayOrderId?: string;
+  paymentRef?: string;
+  paidAt?: string;
+  startsAt?: string;
+  endsAt?: string;
+  createdAt: string;
+}
+
+export type ComponentCategory =
+  | 'ENGINE'
+  | 'BRAKES'
+  | 'CLUTCH_GEARBOX'
+  | 'TYRES_WHEELS'
+  | 'SUSPENSION_AXLE'
+  | 'ELECTRICAL'
+  | 'COOLING_HVAC'
+  | 'BODY_HYDRAULIC';
+
+export interface ComponentCatalogItem {
+  id: string;
+  sku: string;
+  name: string;
+  category: ComponentCategory;
+  compatibleAxles: string;
+  unitLabel: string;
+  standardRateMinPaise: number;
+  standardRateMaxPaise: number;
+  standardLabourPaise: number;
+  defaultWarrantyDays: number;
+  gstRatePercent: number;
+  active: boolean;
+}
+
+export interface ProviderPartPrice {
+  id: string;
+  providerId: string;
+  catalogItemId: string;
+  sku: string;
+  partName: string;
+  category: ComponentCategory;
+  unitPricePaise: number;
+  labourChargePaise: number;
+  inStock: boolean;
+  stockQty: number;
+  warrantyDays: number;
+  notes?: string;
+  updatedAt: string;
+}
+
+export type RepairStatus =
+  | 'REQUESTED'
+  | 'DISPATCHED'
+  | 'INSPECTING'
+  | 'ESTIMATE_SUBMITTED'
+  | 'ESTIMATE_APPROVED'
+  | 'IN_REPAIR'
+  | 'ADDITIONAL_EXPENSE_PENDING'
+  | 'READY'
+  | 'COMPLETED'
+  | 'CANCELLED';
+
+export type RepairUrgency = 'EMERGENCY_ROADSIDE' | 'HIGH' | 'SCHEDULED';
+export type RepairEstimateType = 'INITIAL' | 'ADDITIONAL_EXPENSE';
+
+export interface RepairEstimateItem {
+  id: string;
+  catalogItemId?: string;
+  sku?: string;
+  partName: string;
+  itemType: 'PART' | 'LABOUR' | 'TOWING' | 'CALLOUT';
+  qty: number;
+  unitPricePaise: number;
+  labourPaise: number;
+  gstPercent: number;
+  warrantyDays: number;
+  lineTotalPaise: number;
+}
+
+export interface RepairEstimate {
+  id: string;
+  repairRequestId: string;
+  providerId: string;
+  type: RepairEstimateType;
+  version: number;
+  title: string;
+  reasonNote?: string;
+  items: RepairEstimateItem[];
+  subtotalPartsPaise: number;
+  subtotalLabourPaise: number;
+  taxPaise: number;
+  totalPaise: number;
+  status: 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
+  submittedByUserId: string;
+  submittedByName: string;
+  submittedAt: string;
+  decidedByUserId?: string;
+  decidedByName?: string;
+  decidedAt?: string;
+  decisionNote?: string;
+}
+
+export interface RepairInspection {
+  id: string;
+  repairRequestId: string;
+  providerId: string;
+  mechanicName: string;
+  findings: string;
+  severity: 'MINOR' | 'MODERATE' | 'CRITICAL';
+  recommendedActions: string;
+  estimatedCompletionHours: number;
+  odometerKm?: number;
+  photoFileKeys: string[];
+  photoPreviewDataUrls: string[];
+  submittedAt: string;
+}
+
+export interface RepairProgressUpdate {
+  id: string;
+  repairRequestId: string;
+  stage: RepairStatus;
+  note: string;
+  actorRole: Role | 'DRIVER';
+  actorName: string;
+  photoFileKeys: string[];
+  photoPreviewDataUrls: string[];
+  createdAt: string;
+}
+
+export interface RepairInvoice {
+  id: string;
+  invoiceNumber: string;
+  receiptNumber?: string;
+  repairRequestId: string;
+  providerId: string;
+  providerName: string;
+  providerGstin?: string;
+  ownerCompanyId: string;
+  ownerCompanyName: string;
+  vehicleRegNo: string;
+  items: RepairEstimateItem[];
+  subtotalPaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
+  igstPaise: number;
+  totalTaxPaise: number;
+  grandTotalPaise: number;
+  paymentStatus: 'UNPAID' | 'PAID';
+  paymentMethod?: string;
+  paymentRef?: string;
+  paidAt?: string;
+  issuedAt: string;
+}
+
+export interface RepairRequest {
+  id: string;
+  code: string;
+  vehicleId: string;
+  vehicleRegNo: string;
+  vehicleCategory: string;
+  ownerCompanyId: string;
+  ownerName: string;
+  ownerPhone?: string;
+  transporterCompanyId?: string;
+  bookingId?: string;
+  bookingCode?: string;
+  tripId?: string;
+  driverId?: string;
+  driverName?: string;
+  driverPhone?: string;
+  requestedByUserId: string;
+  requestedByRole: Role | 'DRIVER';
+  requestedByName: string;
+  providerId?: string;
+  providerName?: string;
+  providerPhone?: string;
+  providerWhatsapp?: string;
+  providerAddress?: string;
+  providerLat?: number;
+  providerLng?: number;
+  categoryNeeded: ServiceProviderCategory;
+  urgency: RepairUrgency;
+  breakdownLat?: number;
+  breakdownLng?: number;
+  breakdownLocationLabel: string;
+  issueSummary: string;
+  status: RepairStatus;
+  previousVehicleOpStatus?: VehicleOperationalStatus;
+  assignedAt?: string;
+  providerAcceptedAt?: string;
+  providerDeclinedReason?: string;
+  beforePhotoDataUrls?: string[];
+  inspection?: RepairInspection;
+  estimates: RepairEstimate[];
+  progressUpdates: RepairProgressUpdate[];
+  invoice?: RepairInvoice;
+  pricingHiddenForRole?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface VehicleMaintenanceRecord {
+  id: string;
+  vehicleId: string;
+  vehicleRegNo: string;
+  ownerCompanyId: string;
+  repairRequestId?: string;
+  repairCode?: string;
+  providerId?: string;
+  providerName?: string;
+  serviceType: 'BREAKDOWN_REPAIR' | 'PREVENTIVE_SERVICE' | 'TYRE_REPLACEMENT' | 'INSPECTION';
+  summary: string;
+  odometerKm?: number;
+  totalCostPaise: number;
+  invoiceNumber?: string;
+  receiptNumber?: string;
+  completedAt: string;
+  nextServiceDueKm?: number;
+  nextServiceDueAt?: string;
+}
+
+export interface ComponentReplacementRecord {
+  id: string;
+  vehicleId: string;
+  vehicleRegNo: string;
+  ownerCompanyId: string;
+  repairRequestId: string;
+  providerId: string;
+  providerName: string;
+  catalogItemId?: string;
+  sku?: string;
+  partName: string;
+  category: ComponentCategory | 'OTHER';
+  qty: number;
+  warrantyDays: number;
+  warrantyExpiresAt: string;
+  odometerKm?: number;
+  replacedAt: string;
+}
+
+export interface ServiceDispute {
+  id: string;
+  repairRequestId: string;
+  repairCode: string;
+  vehicleRegNo: string;
+  providerId: string;
+  providerName: string;
+  raisedById: string;
+  raisedByName: string;
+  raisedByRole: Role;
+  reason: string;
+  description: string;
+  status: DisputeStatus;
+  resolution?: string;
+  refundAmountPaise?: number;
+  resolvedBy?: string;
+  resolvedAt?: string;
+  createdAt: string;
+}
+
+export interface RepairWhatsAppDispatch {
+  id: string;
+  repairRequestId: string;
+  recipientRole: 'OWNER' | 'TRANSPORTER' | 'DRIVER' | 'SERVICE_PROVIDER' | 'ADMIN';
+  recipientName: string;
+  recipientPhone: string;
+  summaryTitle: string;
+  messagePreview: string;
+  createdAt: string;
+}
+

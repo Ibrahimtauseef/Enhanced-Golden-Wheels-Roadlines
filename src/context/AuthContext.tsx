@@ -28,6 +28,7 @@ const AuthContext = createContext<AuthContextValue>({
 export function defaultHomeForRole(role: Role): string {
   if (role === 'CONSIGNOR') return '/consignor/dashboard';
   if (role === 'TRANSPORTER') return '/transporter/dashboard';
+  if (role === 'SERVICE_PROVIDER') return '/service-provider/dashboard';
   return '/admin';
 }
 

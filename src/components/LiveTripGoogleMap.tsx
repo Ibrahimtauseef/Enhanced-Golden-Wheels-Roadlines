@@ -17,15 +17,21 @@ import {
   MapPin,
   Maximize2,
   Navigation,
+  Phone,
   Route as RouteIcon,
+  ShieldCheck,
   Truck,
+  Wrench,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { buildTelHref, buildWhatsAppHref } from '../lib/whatsapp';
 import {
   formatDateTimeIN,
   type Booking,
   type GpsPing,
   type Load,
+  type NearbyWorkshopSummary,
+  type RepairRequest,
   type Trip,
   type Vehicle,
 } from '../types';
@@ -46,6 +52,7 @@ type InfoTarget =
   | { kind: 'DEST' }
   | { kind: 'TRUCK' }
   | { kind: 'PING'; pingId: string }
+  | { kind: 'WORKSHOP'; providerId: string }
   | null;
 
 const MAPS_ATTRIBUTION_ID = 'gmp_mcp_codeassist_v1_aistudio';
@@ -337,17 +344,117 @@ function LiveTruckMarker({
   );
 }
 
+function NearbyWorkshopMarker({
+  workshop,
+  isAssigned,
+  isOpen,
+  onSelect,
+  onClose,
+}: {
+  workshop: NearbyWorkshopSummary;
+  isAssigned: boolean;
+  isOpen: boolean;
+  onSelect: () => void;
+  onClose: () => void;
+}) {
+  const [markerRef, marker] = useAdvancedMarkerRef();
+  const telHref = buildTelHref(workshop.phone);
+  const waHref = buildWhatsAppHref(
+    workshop.whatsappPhone || workshop.phone,
+    `Hello ${workshop.businessName}, inquiring regarding trip truck assistance / tyre or spare part availability.`
+  );
+
+  return (
+    <>
+      <AdvancedMarker
+        ref={markerRef}
+        position={{ lat: workshop.lat, lng: workshop.lng }}
+        onClick={onSelect}
+        title={`${workshop.businessName} (${workshop.distanceKm} km)`}
+        zIndex={isAssigned ? 55 : 28}
+      >
+        <Pin
+          background={isAssigned ? '#0f766e' : '#1d4ed8'}
+          borderColor="#ffffff"
+          glyphColor="#ffffff"
+          scale={isAssigned ? 1.15 : 0.92}
+        >
+          <Wrench className="w-3 h-3" />
+        </Pin>
+      </AdvancedMarker>
+      {isOpen && marker && (
+        <InfoWindow anchor={marker} onCloseClick={onClose} maxWidth={280}>
+          <div className="p-0.5 text-xs space-y-1.5">
+            <div className="flex items-center justify-between gap-1 text-[10px] font-bold uppercase tracking-[0.06em] text-[#218653]">
+              <span className="inline-flex items-center gap-1">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                {isAssigned ? 'Assigned Active Workshop' : 'GWR Paid & Approved'}
+              </span>
+              {workshop.is24x7 && (
+                <span className="px-1.5 py-0.5 rounded bg-[#e6f4ec] text-[#17643d]">24×7</span>
+              )}
+            </div>
+            <div className="font-bold text-[#001633]">{workshop.businessName}</div>
+            <div className="text-[#44474e] leading-snug">{workshop.address}</div>
+            <div className="text-[11px] text-[#44474e]">
+              {workshop.categories.map((c) => c.replace(/_/g, ' ')).join(', ')} ·{' '}
+              <strong className="text-[#001633]">{workshop.distanceKm} km</strong>
+            </div>
+            {workshop.inStockParts && workshop.inStockParts.length > 0 && (
+              <div className="flex flex-wrap gap-1 pt-0.5">
+                {workshop.inStockParts.slice(0, 3).map((part, idx) => (
+                  <span
+                    key={idx}
+                    className="px-1.5 py-0.5 rounded bg-[#eef2f6] text-[#001633] text-[10px] font-medium"
+                  >
+                    {part}
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {telHref && (
+                <a
+                  href={telHref}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#001633] text-white text-[11px] font-semibold"
+                >
+                  <Phone className="w-3 h-3" />
+                  <span>{workshop.phone}</span>
+                </a>
+              )}
+              {waHref && (
+                <a
+                  href={waHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2 py-1 rounded bg-[#218653] text-white text-[11px] font-semibold"
+                >
+                  WhatsApp
+                </a>
+              )}
+            </div>
+          </div>
+        </InfoWindow>
+      )}
+    </>
+  );
+}
+
 function CorridorMapCanvas({
   load,
   trip,
   vehicle,
   booking,
+  nearbyWorkshops = [],
+  activeRepair,
   onEtaChange,
 }: {
   load: Load;
   trip: Trip;
   vehicle?: Vehicle;
   booking: Booking;
+  nearbyWorkshops?: NearbyWorkshopSummary[];
+  activeRepair?: RepairRequest | null;
   onEtaChange?: (eta: LiveEtaSummary | null) => void;
 }) {
   const map = useMap();
@@ -754,6 +861,17 @@ function CorridorMapCanvas({
               onClose={() => setSelectedInfo(null)}
             />
           )}
+
+          {nearbyWorkshops.map((w) => (
+            <NearbyWorkshopMarker
+              key={w.id}
+              workshop={w}
+              isAssigned={activeRepair?.providerId === w.id}
+              isOpen={selectedInfo?.kind === 'WORKSHOP' && selectedInfo.providerId === w.id}
+              onSelect={() => setSelectedInfo({ kind: 'WORKSHOP', providerId: w.id })}
+              onClose={() => setSelectedInfo(null)}
+            />
+          ))}
         </GoogleMap>
 
         {/* Floating Map Controls */}
@@ -836,6 +954,12 @@ function CorridorMapCanvas({
             <span className="w-2.5 h-2.5 rounded-full bg-[#da7912] inline-block" />
             <span>Active Vehicle</span>
           </span>
+          {nearbyWorkshops.length > 0 && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-[#1d4ed8] inline-block" />
+              <span>Nearby Workshops ({nearbyWorkshops.length})</span>
+            </span>
+          )}
         </div>
         {routeNotice && <span className="text-[#74777f]">{routeNotice}</span>}
       </div>
@@ -923,12 +1047,16 @@ export function LiveTripGoogleMap({
   trip,
   vehicle,
   booking,
+  nearbyWorkshops,
+  activeRepair,
   onEtaChange,
 }: {
   load: Load;
   trip: Trip;
   vehicle?: Vehicle;
   booking: Booking;
+  nearbyWorkshops?: NearbyWorkshopSummary[];
+  activeRepair?: RepairRequest | null;
   onEtaChange?: (eta: LiveEtaSummary | null) => void;
 }) {
   const rawEnvKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
@@ -1001,6 +1129,8 @@ export function LiveTripGoogleMap({
         trip={trip}
         vehicle={vehicle}
         booking={booking}
+        nearbyWorkshops={nearbyWorkshops}
+        activeRepair={activeRepair}
         onEtaChange={onEtaChange}
       />
     </APIProvider>

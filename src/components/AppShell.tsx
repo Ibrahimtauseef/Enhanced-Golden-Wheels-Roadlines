@@ -21,12 +21,13 @@ import {
   ShieldCheck,
   Truck,
   Wallet,
+  Wrench,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useI18n } from '../context/I18nContext';
 import { Link, useRouter } from '../lib/router';
-import type { NotificationItem } from '../types';
+import type { NotificationItem, Role } from '../types';
 import { BrandMark } from './BrandMark';
 import { GlobalSearch } from './GlobalSearch';
 import { HelpCenterModal } from './HelpCenterModal';
@@ -43,7 +44,7 @@ interface NavItem {
 }
 
 function getNavForRole(
-  role: 'CONSIGNOR' | 'TRANSPORTER' | 'ADMIN',
+  role: Role,
   t: (k: string, fb?: string) => string
 ): NavItem[] {
   if (role === 'CONSIGNOR') {
@@ -64,10 +65,17 @@ function getNavForRole(
       { label: t('nav.transporter.dispatch', 'Dispatch & Sync'), to: '/transporter/dispatch', icon: <Route className="w-4 h-4" /> },
       { label: t('nav.transporter.fleet', 'Fleet & Docs'), to: '/transporter/vehicles', icon: <Truck className="w-4 h-4" /> },
       { label: t('nav.transporter.drivers', 'Drivers & DL'), to: '/transporter/drivers', icon: <IdCard className="w-4 h-4" /> },
+      { label: t('nav.transporter.serviceConnect', 'Service Connect'), to: '/service-connect', icon: <Wrench className="w-4 h-4" /> },
+    ];
+  }
+  if (role === 'SERVICE_PROVIDER') {
+    return [
+      { label: 'Workshop Desk', to: '/service-provider/dashboard', icon: <Wrench className="w-4 h-4" /> },
     ];
   }
   return [
     { label: t('nav.admin.commandDesk', 'Command Desk'), to: '/admin', icon: <LayoutDashboard className="w-4 h-4" /> },
+    { label: t('nav.admin.serviceConnect', 'Service Connect'), to: '/admin/service-connect', icon: <Wrench className="w-4 h-4" /> },
     { label: t('nav.admin.kyc', 'KYC & Permits'), to: '/admin/kyc', icon: <ShieldCheck className="w-4 h-4" /> },
     { label: t('nav.admin.documents', 'Document Management'), to: '/admin/documents', icon: <FileCheck2 className="w-4 h-4" /> },
     { label: t('nav.admin.bulkFleet', 'Bulk Fleet'), to: '/admin/fleet', icon: <BadgeCheck className="w-4 h-4" /> },
@@ -148,6 +156,8 @@ export function PublicHeader() {
                     ? '/consignor/dashboard'
                     : user.role === 'TRANSPORTER'
                     ? '/transporter/dashboard'
+                    : user.role === 'SERVICE_PROVIDER'
+                    ? '/service-provider/dashboard'
                     : '/admin'
                 }
                 className="hover:text-white transition-colors whitespace-nowrap shrink-0 font-semibold text-white"
@@ -308,6 +318,8 @@ export function DashboardShell({
                   ? t('role.consignorDesk', 'Consignor Desk')
                   : user.role === 'TRANSPORTER'
                   ? t('role.transporterPortal', 'Transporter Portal')
+                  : user.role === 'SERVICE_PROVIDER'
+                  ? 'Workshop Partner Portal'
                   : t('role.adminGovernance', 'Admin Governance')}
               </span>
             </div>

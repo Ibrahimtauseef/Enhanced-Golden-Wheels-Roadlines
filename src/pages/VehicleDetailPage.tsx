@@ -10,11 +10,13 @@ import {
   Eye,
   FileCheck,
   Phone,
+  Plus,
   RefreshCw,
   ScanLine,
   ShieldCheck,
   Trash2,
   Upload,
+  Wrench,
   X,
 } from 'lucide-react';
 import { DashboardShell } from '../components/AppShell';
@@ -44,11 +46,15 @@ import {
   formatDateIN,
   formatDateTimeIN,
   formatINR,
+  type ComponentReplacementRecord,
   type DocType,
   type DocumentRecord,
   type ParivahanVehicleVerifyResult,
+  type RepairRequest,
   type Vehicle,
+  type VehicleMaintenanceRecord,
   type VehicleOperationalStatus,
+  type VehicleTelemetryPoint,
 } from '../types';
 
 export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
@@ -103,6 +109,21 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
   const [docPage, setDocPage] = useState(1);
   const [docPageSize, setDocPageSize] = useState(5);
 
+  // Service Connect maintenance logbook & telemetry
+  const [telemetryLatest, setTelemetryLatest] = useState<VehicleTelemetryPoint | null>(null);
+  const [maintenanceRecords, setMaintenanceRecords] = useState<VehicleMaintenanceRecord[]>([]);
+  const [componentReplacements, setComponentReplacements] = useState<ComponentReplacementRecord[]>([]);
+  const [vehicleRepairs, setVehicleRepairs] = useState<RepairRequest[]>([]);
+  const [maintModalOpen, setMaintModalOpen] = useState(false);
+  const [maintType, setMaintType] = useState<'PREVENTIVE_SERVICE' | 'TYRE_REPLACEMENT' | 'INSPECTION'>('PREVENTIVE_SERVICE');
+  const [maintSummary, setMaintSummary] = useState('');
+  const [maintOdometer, setMaintOdometer] = useState('');
+  const [maintProviderName, setMaintProviderName] = useState('');
+  const [maintCostRupees, setMaintCostRupees] = useState('');
+  const [maintInvoiceNo, setMaintInvoiceNo] = useState('');
+  const [maintNextDueKm, setMaintNextDueKm] = useState('');
+  const [savingMaint, setSavingMaint] = useState(false);
+
   useEffect(() => {
     const onPerm = (evt: Event) => {
       const custom = evt as CustomEvent<BrowserPushPermission | undefined>;
@@ -145,6 +166,29 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
       setIndicativeRateRupees(
         res.vehicle.indicativeRatePaise ? Math.round(res.vehicle.indicativeRatePaise / 100) : 50000
       );
+
+      // Load Service Connect maintenance logbook & telemetry
+      void api<{
+        latestPoint?: VehicleTelemetryPoint | null;
+      }>(`/service-connect/vehicles/${vehicleId}/telemetry`)
+        .then((tel) => setTelemetryLatest(tel.latestPoint ?? null))
+        .catch(() => setTelemetryLatest(null));
+
+      void api<{
+        maintenanceRecords: VehicleMaintenanceRecord[];
+        componentReplacements: ComponentReplacementRecord[];
+        repairs: RepairRequest[];
+      }>(`/service-connect/vehicles/${vehicleId}/maintenance`)
+        .then((m) => {
+          setMaintenanceRecords(m.maintenanceRecords ?? []);
+          setComponentReplacements(m.componentReplacements ?? []);
+          setVehicleRepairs(m.repairs ?? []);
+        })
+        .catch(() => {
+          setMaintenanceRecords([]);
+          setComponentReplacements([]);
+          setVehicleRepairs([]);
+        });
     } catch (err) {
       pushToast((err as Error).message, 'error');
     } finally {
@@ -157,6 +201,8 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
     const es = new EventSource('/api/events');
     es.addEventListener('booking:updated', () => void fetchDetail());
     es.addEventListener('load:engaged', () => void fetchDetail());
+    es.addEventListener('service:repair-updated', () => void fetchDetail());
+    es.addEventListener('gps:telemetry', () => void fetchDetail());
     return () => es.close();
   }, [fetchDetail]);
 
@@ -349,6 +395,39 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
     }
   };
 
+  const handleCreateMaintenance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vehicle || !maintSummary.trim()) return;
+    setSavingMaint(true);
+    try {
+      await api(`/service-connect/vehicles/${vehicle.id}/maintenance`, {
+        method: 'POST',
+        body: JSON.stringify({
+          serviceType: maintType,
+          summary: maintSummary.trim(),
+          odometerKm: maintOdometer ? Number(maintOdometer) : undefined,
+          providerName: maintProviderName.trim() || undefined,
+          totalCostPaise: maintCostRupees ? Math.round(Number(maintCostRupees) * 100) : 0,
+          invoiceNumber: maintInvoiceNo.trim() || undefined,
+          nextServiceDueKm: maintNextDueKm ? Number(maintNextDueKm) : undefined,
+        }),
+      });
+      pushToast('Maintenance logbook entry recorded.', 'success');
+      setMaintModalOpen(false);
+      setMaintSummary('');
+      setMaintOdometer('');
+      setMaintProviderName('');
+      setMaintCostRupees('');
+      setMaintInvoiceNo('');
+      setMaintNextDueKm('');
+      void fetchDetail();
+    } catch (err) {
+      pushToast((err as Error).message, 'error');
+    } finally {
+      setSavingMaint(false);
+    }
+  };
+
   const permitDays = vehicle ? daysUntil(vehicle.permitUntil) : 99;
   const vehicleEligibility = vehicle ? evaluateVehicleEligibility(vehicle) : null;
   const pagedDocs = useMemo(
@@ -528,6 +607,181 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
                 compact
                 refreshSignal={vehicle.gpsUpdatedAt || documents.length}
               />
+            </div>
+
+            {/* Service Connect Telemetry, Maintenance Logbook & Component Warranties */}
+            <div className="bg-white border border-[#e0e3e6] rounded-lg p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#e0e3e6]">
+                <div className="flex items-center gap-2">
+                  <Wrench className="w-4 h-4 text-[#3e608b]" />
+                  <div>
+                    <h2 className="font-display text-base font-bold text-[#001633]">
+                      Service Connect · Maintenance &amp; Warranty Logbook
+                    </h2>
+                    <p className="text-[11px] text-[#44474e]">
+                      Live GPS telemetry, breakdown repairs, preventive service &amp; replaced part warranties
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMaintModalOpen(true)}
+                    className="inline-flex items-center gap-1 h-8 px-2.5 rounded border border-[#001633] bg-white hover:bg-[#f2f4f7] text-[#001633] text-xs font-semibold cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Log Service</span>
+                  </button>
+                  <Link
+                    to="/service-connect"
+                    className="inline-flex items-center gap-1 h-8 px-3 rounded bg-[#001633] hover:bg-[#102b4e] text-white text-xs font-semibold"
+                  >
+                    <span>Open Service Connect</span>
+                  </Link>
+                </div>
+              </div>
+
+              {/* Latest GPS Telemetry Strip */}
+              <div className="p-3 rounded-lg bg-[#f7f9fc] border border-[#e0e3e6] flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div>
+                  <span className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#74777f]">
+                    Latest Service Connect Telemetry
+                  </span>
+                  <div className="font-semibold text-[#001633] mt-0.5">
+                    {telemetryLatest
+                      ? `${telemetryLatest.locationLabel} (${telemetryLatest.providerType}) · ${telemetryLatest.speedKmph} km/h`
+                      : vehicle.currentLocationLabel
+                      ? `${vehicle.currentLocationLabel} · Waiting for external GPS adapter ping`
+                      : 'No telemetry ping recorded yet'}
+                  </div>
+                </div>
+                {telemetryLatest && (
+                  <span className="font-mono text-[11px] text-[#3e608b] tabular-nums">
+                    {formatDateTimeIN(telemetryLatest.recordedAt)}
+                  </span>
+                )}
+              </div>
+
+              {/* Active Repair Banner */}
+              {vehicleRepairs.some((r) => !['COMPLETED', 'CANCELLED'].includes(r.status)) && (
+                <div className="space-y-2">
+                  {vehicleRepairs
+                    .filter((r) => !['COMPLETED', 'CANCELLED'].includes(r.status))
+                    .map((rep) => (
+                      <div
+                        key={rep.id}
+                        className="p-3 rounded-lg bg-[#fff3e6] border border-[#ffb77d] flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div>
+                          <div className="font-bold text-[#9b5000]">
+                            Active Repair {rep.code} · {rep.status.replace(/_/g, ' ')}
+                          </div>
+                          <div className="text-[#44474e] mt-0.5">
+                            {rep.issueSummary}
+                            {rep.providerName ? ` · Workshop: ${rep.providerName}` : ''}
+                          </div>
+                        </div>
+                        <Link
+                          to="/service-connect"
+                          className="px-2.5 py-1 rounded bg-[#001633] text-white text-[11px] font-semibold"
+                        >
+                          Manage Repair
+                        </Link>
+                      </div>
+                    ))}
+                </div>
+              )}
+
+              {/* Maintenance Records */}
+              <div className="space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+                  Service &amp; Repair History ({maintenanceRecords.length})
+                </div>
+                {maintenanceRecords.length === 0 ? (
+                  <div className="p-3.5 rounded bg-[#f7f9fc] border border-[#e0e3e6] text-xs text-[#44474e]">
+                    No maintenance entries logged yet. Settled Service Connect repairs and manual preventive services appear here automatically.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[#e0e3e6] border border-[#e0e3e6] rounded-lg">
+                    {maintenanceRecords.slice(0, 6).map((rec) => (
+                      <div key={rec.id} className="p-3 flex flex-wrap items-start justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-bold text-[#001633]">
+                              {rec.serviceType.replace(/_/g, ' ')}
+                            </span>
+                            {rec.repairCode && (
+                              <span className="font-mono text-[11px] text-[#3e608b]">
+                                {rec.repairCode}
+                              </span>
+                            )}
+                            {rec.invoiceNumber && (
+                              <span className="font-mono text-[11px] text-[#44474e]">
+                                Inv {rec.invoiceNumber}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[#44474e] mt-0.5">{rec.summary}</div>
+                          <div className="text-[11px] text-[#74777f] mt-0.5">
+                            {rec.providerName || 'Fleet Workshop'} · {formatDateIN(rec.completedAt)}
+                            {rec.odometerKm ? ` · Odo ${rec.odometerKm.toLocaleString('en-IN')} km` : ''}
+                            {rec.nextServiceDueKm
+                              ? ` · Next due @ ${rec.nextServiceDueKm.toLocaleString('en-IN')} km`
+                              : ''}
+                          </div>
+                        </div>
+                        <div className="font-mono font-bold text-[#001633] tabular-nums">
+                          {rec.totalCostPaise > 0 ? formatINR(rec.totalCostPaise) : 'Recorded'}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Replaced Component Warranty Tracker */}
+              <div className="space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e]">
+                  Replaced Component Warranties ({componentReplacements.length})
+                </div>
+                {componentReplacements.length === 0 ? (
+                  <div className="p-3 rounded bg-[#f7f9fc] border border-[#e0e3e6] text-xs text-[#74777f]">
+                    Replaced parts with warranty coverage will be tracked automatically after repair invoice settlement.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {componentReplacements.map((part) => {
+                      const remainingDays = daysUntil(part.warrantyExpiresAt);
+                      const inWarranty = remainingDays >= 0;
+                      return (
+                        <div
+                          key={part.id}
+                          className="p-3 rounded-lg border border-[#e0e3e6] bg-[#f7f9fc] text-xs space-y-1"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="font-bold text-[#001633]">{part.partName}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold whitespace-nowrap ${
+                                inWarranty
+                                  ? 'bg-[#e6f4ec] text-[#218653]'
+                                  : 'bg-[#eceef1] text-[#74777f]'
+                              }`}
+                            >
+                              {inWarranty ? `${remainingDays}d Warranty` : 'Expired'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[#44474e]">
+                            {part.sku ? `${part.sku} · ` : ''}Qty {part.qty} · {part.providerName}
+                          </div>
+                          <div className="text-[10px] text-[#74777f] tabular-nums">
+                            Replaced {formatDateIN(part.replacedAt)} · Valid till {formatDateIN(part.warrantyExpiresAt)}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -1319,6 +1573,141 @@ export function VehicleDetailPage({ vehicleId }: { vehicleId: string }) {
           pushToast(`${result.docType} scan captured (${result.sizeLabel}). Ready to submit.`, 'success');
         }}
       />
+      {maintModalOpen && vehicle && (
+        <div
+          className="fixed inset-0 z-50 bg-[#001633]/65 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Log Preventive Service"
+        >
+          <form
+            onSubmit={handleCreateMaintenance}
+            className="bg-white border border-[#e0e3e6] rounded-xl max-w-lg w-full overflow-hidden shadow-2xl"
+          >
+            <div className="px-4 py-3 border-b border-[#e0e3e6] bg-[#f7f9fc] flex items-center justify-between">
+              <span className="font-display text-sm font-bold text-[#001633]">
+                Log Maintenance Entry · {vehicle.regNo}
+              </span>
+              <button
+                type="button"
+                onClick={() => setMaintModalOpen(false)}
+                className="p-1.5 rounded hover:bg-[#eceef1] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+                    Service Type
+                  </label>
+                  <select
+                    value={maintType}
+                    onChange={(e) => setMaintType(e.target.value as typeof maintType)}
+                    className="w-full h-10 px-3 rounded border border-[#c4c6cf] bg-white text-xs"
+                  >
+                    <option value="PREVENTIVE_SERVICE">Preventive Service / Oil Change</option>
+                    <option value="TYRE_REPLACEMENT">Tyre Replacement / Alignment</option>
+                    <option value="INSPECTION">Safety &amp; Brake Inspection</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+                    Workshop / Garage Name
+                  </label>
+                  <input
+                    type="text"
+                    value={maintProviderName}
+                    onChange={(e) => setMaintProviderName(e.target.value)}
+                    placeholder="e.g. Highway Fleet Care"
+                    className="w-full h-10 px-3 rounded border border-[#c4c6cf] text-xs"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold uppercase tracking-[0.08em] text-[#44474e] mb-1">
+                  Work Done Summary
+                </label>
+                <textarea
+                  required
+                  rows={2}
+                  value={maintSummary}
+                  onChange={(e) => setMaintSummary(e.target.value)}
+                  placeholder="Engine oil, air filter, and rear brake shoe inspection..."
+                  className="w-full p-2.5 rounded border border-[#c4c6cf] text-xs"
+                />
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-[#44474e] mb-1">
+                    Odometer (km)
+                  </label>
+                  <input
+                    type="number"
+                    value={maintOdometer}
+                    onChange={(e) => setMaintOdometer(e.target.value)}
+                    placeholder="142500"
+                    className="w-full h-9 px-2.5 rounded border border-[#c4c6cf] text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-[#44474e] mb-1">
+                    Cost (INR)
+                  </label>
+                  <input
+                    type="number"
+                    value={maintCostRupees}
+                    onChange={(e) => setMaintCostRupees(e.target.value)}
+                    placeholder="6500"
+                    className="w-full h-9 px-2.5 rounded border border-[#c4c6cf] text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-[#44474e] mb-1">
+                    Invoice No.
+                  </label>
+                  <input
+                    type="text"
+                    value={maintInvoiceNo}
+                    onChange={(e) => setMaintInvoiceNo(e.target.value)}
+                    placeholder="INV-204"
+                    className="w-full h-9 px-2.5 rounded border border-[#c4c6cf] text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-[#44474e] mb-1">
+                    Next Due (km)
+                  </label>
+                  <input
+                    type="number"
+                    value={maintNextDueKm}
+                    onChange={(e) => setMaintNextDueKm(e.target.value)}
+                    placeholder="152500"
+                    className="w-full h-9 px-2.5 rounded border border-[#c4c6cf] text-xs"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setMaintModalOpen(false)}
+                  className="h-9 px-4 rounded-lg border border-[#c4c6cf] font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingMaint}
+                  className="h-9 px-4 rounded-lg bg-[#001633] text-white font-semibold cursor-pointer disabled:opacity-60"
+                >
+                  {savingMaint ? 'Saving...' : 'Save Maintenance Record'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
     </DashboardShell>
   );
 }

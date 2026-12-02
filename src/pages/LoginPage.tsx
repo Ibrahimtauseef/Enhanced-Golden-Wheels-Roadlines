@@ -1,4 +1,4 @@
-import { ArrowRight, Building2, Gavel, Send, ShieldCheck, Truck } from 'lucide-react';
+import { ArrowRight, Building2, Gavel, Send, ShieldCheck, Truck, Wrench } from 'lucide-react';
 import { PublicHeader } from '../components/AppShell';
 import { isRedirectAllowedForRole, OtpAuthCard, type AuthMode } from '../components/OtpAuthCard';
 import { useToast } from '../components/ToastContext';
@@ -19,6 +19,10 @@ const REASON_MESSAGES: Record<string, string> = {
     'Sign in or register as a Transporter to assign verified trucks and drivers for dispatch.',
   'find-trucks':
     'Sign in or register as a Consignor (Factory / Shipper) to search available trucks within 10 km GPS.',
+  'service-partner':
+    'Sign in or register as a Service Connect Partner (Truck garage, mechanic, tyre & spare parts shop) to inspect, quote & invoice fleets.',
+  'service-connect-fleet':
+    'Sign in or register as a Transporter (Truck Owner / Fleet) to view live GPS telemetry, nearby workshops, and fleet repair jobs.',
   admin:
     'Sign in with an authorized Admin Governance mobile number (e.g. 9810099001) to open the Admin Desk.',
 };
@@ -38,6 +42,8 @@ export function LoginPage() {
   const initialRole: Role =
     rawRole === 'ADMIN'
       ? 'ADMIN'
+      : rawRole === 'SERVICE_PROVIDER'
+      ? 'SERVICE_PROVIDER'
       : rawRole === 'TRANSPORTER'
       ? 'TRANSPORTER'
       : 'CONSIGNOR';
@@ -82,8 +88,8 @@ export function LoginPage() {
               Quick Role Access (Evaluation Sandbox)
             </h2>
             <p className="mt-1 text-xs text-[#44474e]">
-              Jump directly into any of the three role workspaces with pre-seeded Indian freight
-              records.
+              Jump directly into any of the four role workspaces with pre-seeded Indian freight &amp;
+              workshop records.
             </p>
 
             <div className="mt-4 space-y-3">
@@ -140,6 +146,25 @@ export function LoginPage() {
                   </button>
                 </div>
               </div>
+
+              <button
+                type="button"
+                onClick={() => void quickLogin('SERVICE_PROVIDER')}
+                className="w-full p-3.5 rounded-lg border border-[#ffb77d] bg-[#fff3e6]/45 hover:border-[#9e5305] hover:bg-[#fff3e6]/80 flex items-center justify-between text-left transition-colors cursor-pointer"
+              >
+                <div className="flex items-start gap-3">
+                  <Wrench className="w-5 h-5 text-[#9e5305] shrink-0 mt-0.5" />
+                  <div>
+                    <div className="text-sm font-semibold text-[#001633]">
+                      Service Connect Partner (Garage / Mechanic / Parts)
+                    </div>
+                    <div className="text-xs text-[#44474e]">
+                      Truck garages, mechanics, tyre &amp; spare parts shops · Inspect, quote &amp; invoice fleets
+                    </div>
+                  </div>
+                </div>
+                <ArrowRight className="w-4 h-4 text-[#9e5305] shrink-0" />
+              </button>
 
               <button
                 type="button"

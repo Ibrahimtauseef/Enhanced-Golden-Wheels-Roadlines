@@ -2912,6 +2912,1027 @@ describe('Golden Wheels Roadlines API & Core Workflows', () => {
     );
     assert.equal(blockedBalanceRelease.status, 409);
   });
+
+  it('encrypts GPS provider credentials with AES-256, rejects unconfigured WheelsEye pulls with 422, and verifies HMAC-SHA256 webhooks', async () => {
+    // 1. Register an unconfigured WheelsEye provider -> must stay UNCONFIGURED and return 422 on sync (zero fake telemetry)
+    const unconfRes = await apiReq<any>(
+      '/service-connect/gps/providers',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          providerType: 'WHEELSEYE',
+          label: 'Unconfigured WheelsEye Feed',
+        }),
+      },
+      transporterToken
+    );
+    assert.equal(unconfRes.status, 201);
+    assert.equal(unconfRes.data.provider.status, 'UNCONFIGURED');
+
+    const unconfSync = await apiReq<any>(
+      `/service-connect/gps/providers/${unconfRes.data.provider.id}/sync`,
+      { method: 'POST', body: '{}' },
+      transporterToken
+    );
+    assert.equal(unconfSync.status, 422);
+    assert.equal(unconfSync.data.ok, false);
+    assert.equal(unconfSync.data.status, 'UNCONFIGURED');
+
+    // 2. Register Webhook Push GPS provider with raw secret -> verify AES-256-GCM encryption & masking
+    const rawToken = 'we_live_tok_super_secret_987654';
+    const rawWebhookSecret = 'whsec_gwr_test_hmac_998877';
+    const regHook = await apiReq<any>(
+      '/service-connect/gps/providers',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          providerType: 'WEBHOOK_PUSH',
+          label: 'Primary Fleet Webhook Push',
+          apiToken: rawToken,
+          webhookSecret: rawWebhookSecret,
+        }),
+      },
+      transporterToken
+    );
+    assert.equal(regHook.status, 201);
+    const providerId = regHook.data.provider.id as string;
+    assert.equal(regHook.data.provider.status, 'ACTIVE');
+    assert.equal(regHook.data.provider.hasToken, true);
+    assert.equal(regHook.data.provider.hasWebhookSecret, true);
+    assert.equal(JSON.stringify(regHook.data).includes(rawToken), false);
+    assert.equal(JSON.stringify(regHook.data).includes(rawWebhookSecret), false);
+    assert.equal(regHook.data.provider.encryptedCredentials, undefined);
+
+    const storedCfg = db.read().gpsProviders.find((p) => p.id === providerId);
+    assert.ok(storedCfg?.encryptedCredentials);
+    assert.equal(JSON.stringify(storedCfg!.encryptedCredentials).includes(rawWebhookSecret), false);
+
+    // 3. Bind an approved transporter truck to externalDeviceId
+    const vehList = await apiReq<any[]>('/vehicles', {}, transporterToken);
+    assert.equal(vehList.status, 200);
+    const veh = vehList.data.find((v) => v.kyc === 'APPROVED');
+    assert.ok(veh?.id);
+
+    const bindRes = await apiReq<any>(
+      '/service-connect/gps/bindings',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          vehicleId: veh.id,
+          providerConfigId: providerId,
+          externalDeviceId: 'WE-DEV-TEST-771',
+          imei: '356938035643809',
+        }),
+      },
+      transporterToken
+    );
+    assert.ok([200, 201].includes(bindRes.status));
+
+    const hookPayload = {
+      deviceId: 'WE-DEV-TEST-771',
+      latitude: 18.7542,
+      longitude: 73.4061,
+      speed: 56,
+      odometer: 184210,
+      locationLabel: 'Lonavala Expressway Toll Plaza',
+    };
+
+    // 4. Tampered / missing HMAC signature returns 401
+    const badSigRes = await apiReq<any>(
+      `/service-connect/gps/webhook/${providerId}`,
+      {
+        method: 'POST',
+        headers: { 'x-gwr-signature': 'sha256=deadbeefdeadbeef' },
+        body: JSON.stringify(hookPayload),
+      }
+    );
+    assert.equal(badSigRes.status, 401);
+
+    // 5. Valid HMAC-SHA256 signature ingests telemetry & updates truck location
+    const rawJson = JSON.stringify(hookPayload);
+    const hmacHex = crypto.createHmac('sha256', rawWebhookSecret).update(rawJson).digest('hex');
+    const goodHook = await apiReq<any>(
+      `/service-connect/gps/webhook/${providerId}`,
+      {
+        method: 'POST',
+        headers: { 'x-gwr-signature': `sha256=${hmacHex}` },
+        body: rawJson,
+      }
+    );
+    assert.equal(goodHook.status, 200);
+    assert.equal(goodHook.data.accepted, true);
+    assert.equal(goodHook.data.ingestedCount, 1);
+
+    const telHist = await apiReq<any>(
+      `/service-connect/vehicles/${veh.id}/telemetry`,
+      {},
+      transporterToken
+    );
+    assert.equal(telHist.status, 200);
+    assert.equal(telHist.data.latestPoint.lat, 18.7542);
+    assert.equal(telHist.data.latestPoint.lng, 73.4061);
+    assert.equal(telHist.data.latestPoint.locationLabel, 'Lonavala Expressway Toll Plaza');
+    assert.equal(telHist.data.vehicle.lastTelemetrySource, 'WEBHOOK_PUSH');
+  });
+
+  it('enforces Consignor telemetry isolation (403 unengaged vs 200 active paid booking), workshop KYC + subscription gating, and full repair & warranty lifecycle', async () => {
+    const tinyPngDataUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+
+    // 1. Register a clean Transporter + truck + driver and Consignor so isolation tests are deterministic
+    const createAcc = async (
+      phone: string,
+      role: 'CONSIGNOR' | 'TRANSPORTER' | 'SERVICE_PROVIDER',
+      name: string,
+      companyName: string
+    ) => {
+      const otp = await apiReq('/auth/otp/request', {
+        method: 'POST',
+        body: JSON.stringify({ phone, mode: 'register', role }),
+      });
+      assert.equal(otp.status, 200);
+      const ver = await apiReq('/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          phone,
+          code: otp.data.sandboxHint,
+          mode: 'register',
+          role,
+          name,
+          companyName,
+          city: 'Pune',
+        }),
+      });
+      assert.equal(ver.status, 200);
+      return ver.data as { token: string; user: { id: string; companyId: string }; company: { id: string } };
+    };
+
+    const conAcc = await createAcc('9866001101', 'CONSIGNOR', 'SC Isolation Consignor', 'Apex Auto Forgings');
+    const trAcc = await createAcc('9866001102', 'TRANSPORTER', 'SC Isolation Fleet', 'Sahyadri Heavy Haulers');
+    const spAcc = await createAcc('9866001103', 'SERVICE_PROVIDER', 'Ramesh Mistry', 'Expressway Heavy Garage');
+
+    const vehCreate = await apiReq<any>(
+      '/vehicles',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          regNo: 'MH 14 SC 5501',
+          category: '32ft Closed Container',
+          capacityMt: 18,
+          ownerCompanyId: trAcc.company.id,
+          ownerContactName: 'SC Isolation Fleet',
+          ownerPhone: '9866001102',
+          driverName: 'Ganesh Kale',
+          driverPhone: '9866001109',
+          availableCity: 'Pune',
+          preferredDest: 'Mumbai',
+          currentLat: 18.755,
+          currentLng: 73.405,
+          approveNow: true,
+          listAvailable: true,
+          verifyWithParivahan: false,
+        }),
+      },
+      adminToken
+    );
+    assert.equal(vehCreate.status, 201);
+    const vehicleId = vehCreate.data.id as string;
+
+    // Seed verified driver under trAcc so Driver Gate Pass can be issued cleanly
+    const drvCreate = await apiReq<any>(
+      '/drivers',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Ganesh Kale',
+          phone: '9866001109',
+          dlNumber: 'MH1420160099112',
+          dlValidUntil: '2032-12-31',
+          authorizedClasses: ['HMV', 'TRANS'],
+          consentAccepted: true,
+        }),
+      },
+      trAcc.token
+    );
+    assert.equal(drvCreate.status, 201);
+
+    // Admin verifies the driver if needed
+    if (drvCreate.data.status !== 'VERIFIED') {
+      await apiReq(
+        `/admin/drivers/${drvCreate.data.id}/verify`,
+        { method: 'POST', body: JSON.stringify({ decision: 'VERIFIED' }) },
+        adminToken
+      );
+    }
+
+    // Consignor cannot list fleet telemetry (403) nor access unengaged truck telemetry (403)
+    const conFleetForbid = await apiReq<any>('/service-connect/fleet/telemetry', {}, conAcc.token);
+    assert.equal(conFleetForbid.status, 403);
+    const conUnengagedTel = await apiReq<any>(
+      `/service-connect/vehicles/${vehicleId}/telemetry`,
+      {},
+      conAcc.token
+    );
+    assert.equal(conUnengagedTel.status, 403);
+
+    // 2. Service Provider onboarding, KYC review & Subscription gating
+    const spMeInit = await apiReq<any>('/service-connect/providers/me', {}, spAcc.token);
+    assert.equal(spMeInit.status, 200);
+    const providerId = spMeInit.data.provider.id as string;
+    assert.equal(spMeInit.data.provider.approvalStatus, 'PENDING');
+    assert.equal(spMeInit.data.provider.subscriptionActive, false);
+
+    await apiReq<any>(
+      '/service-connect/providers/me',
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          businessName: 'Expressway Heavy Garage Khalapur',
+          city: 'Khalapur',
+          address: 'NH-48 Khalapur Toll Naka, Km 44',
+          lat: 18.812,
+          lng: 73.285,
+          serviceRadiusKm: 120,
+          categories: ['GARAGE', 'MECHANIC', 'TYRE_SHOP'],
+          is24x7: true,
+          gstin: '27AAACR5055K1Z1',
+        }),
+      },
+      spAcc.token
+    );
+
+    const spDocRes = await apiReq<any>(
+      '/service-connect/providers/me/documents',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'WORKSHOP_LICENSE',
+          title: 'Khalapur Municipal Garage License',
+          mimeType: 'image/png',
+          previewDataUrl: tinyPngDataUrl,
+        }),
+      },
+      spAcc.token
+    );
+    assert.equal(spDocRes.status, 201);
+
+    // Before approval & subscription -> excluded from nearby discovery
+    const nearbyBefore = await apiReq<any>(
+      '/service-connect/providers/nearby?lat=18.755&lng=73.405&radiusKm=100',
+      {},
+      trAcc.token
+    );
+    assert.equal(nearbyBefore.status, 200);
+    assert.equal(nearbyBefore.data.providers.some((p: any) => p.id === providerId), false);
+
+    // Admin approves KYC WITHOUT trial -> still excluded until subscription paid
+    const spApprove = await apiReq<any>(
+      `/admin/service-connect/providers/${providerId}/review`,
+      { method: 'POST', body: JSON.stringify({ decision: 'APPROVED', grantTrial: false }) },
+      adminToken
+    );
+    assert.equal(spApprove.status, 200);
+    const nearbyApprovedUnpaid = await apiReq<any>(
+      '/service-connect/providers/nearby?lat=18.755&lng=73.405&radiusKm=100',
+      {},
+      trAcc.token
+    );
+    assert.equal(nearbyApprovedUnpaid.data.providers.some((p: any) => p.id === providerId), false);
+
+    // Provider pays PRO subscription checkout + confirm + adds part pricing
+    const subCheckout = await apiReq<any>(
+      '/service-connect/providers/me/subscription/checkout',
+      { method: 'POST', body: JSON.stringify({ planCode: 'PRO' }) },
+      spAcc.token
+    );
+    assert.equal(subCheckout.status, 201);
+    const subConfirm = await apiReq<any>(
+      '/service-connect/providers/me/subscription/confirm',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          subscriptionId: subCheckout.data.subscription.id,
+          razorpayOrderId: subCheckout.data.razorpayOrderId,
+          paymentRef: 'pay_sc_test_991122',
+        }),
+      },
+      spAcc.token
+    );
+    assert.equal(subConfirm.status, 200);
+    assert.equal(subConfirm.data.provider.subscriptionActive, true);
+
+    const catRes = await apiReq<any>('/service-connect/catalog', {}, spAcc.token);
+    assert.equal(catRes.status, 200);
+    const brakeCat = catRes.data.catalog.find((c: any) => c.category === 'BRAKES') || catRes.data.catalog[0];
+    assert.ok(brakeCat?.id);
+
+    await apiReq<any>(
+      '/service-connect/providers/me/pricing',
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          items: [
+            {
+              catalogItemId: brakeCat.id,
+              unitPricePaise: 420000,
+              labourChargePaise: 120000,
+              inStock: true,
+              stockQty: 6,
+              warrantyDays: 180,
+            },
+          ],
+        }),
+      },
+      spAcc.token
+    );
+
+    // Now provider MUST appear in nearby discovery, and disappear when subscription expired by Admin
+    const nearbyActive = await apiReq<any>(
+      `/service-connect/providers/nearby?lat=18.755&lng=73.405&radiusKm=100&partSku=${encodeURIComponent(brakeCat.sku)}`,
+      {},
+      trAcc.token
+    );
+    assert.equal(nearbyActive.data.providers.some((p: any) => p.id === providerId), true);
+
+    await apiReq<any>(
+      `/admin/service-connect/providers/${providerId}/subscription`,
+      { method: 'POST', body: JSON.stringify({ action: 'EXPIRE' }) },
+      adminToken
+    );
+    const nearbyExpired = await apiReq<any>(
+      '/service-connect/providers/nearby?lat=18.755&lng=73.405&radiusKm=100',
+      {},
+      trAcc.token
+    );
+    assert.equal(nearbyExpired.data.providers.some((p: any) => p.id === providerId), false);
+
+    // Extend back for repair assignment
+    await apiReq<any>(
+      `/admin/service-connect/providers/${providerId}/subscription`,
+      { method: 'POST', body: JSON.stringify({ action: 'EXTEND', days: 60 }) },
+      adminToken
+    );
+
+    // 3. Create Consignor booking engaging the vehicle -> verify Consignor now gets 200 telemetry & Driver can file Breakdown SOS
+    const loadRes = await apiReq<any>(
+      '/loads',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          originCity: 'Pune',
+          originAddress: 'Chakan Auto Hub',
+          factoryName: 'Apex Forgings Gate 1',
+          destCity: 'Mumbai',
+          destAddress: 'JNPT Terminal',
+          distanceKm: 155,
+          material: 'Auto Gearboxes',
+          weightMt: 16,
+          vehicleType: '32ft Closed Container',
+          budgetPaise: 4500000,
+          publishNow: true,
+        }),
+      },
+      conAcc.token
+    );
+    assert.equal(loadRes.status, 201);
+    const bidRes = await apiReq<any>(
+      `/loads/${loadRes.data.id}/bids`,
+      { method: 'POST', body: JSON.stringify({ amountPaise: 4400000, advancePercent: 20, vehicleId }) },
+      trAcc.token
+    );
+    assert.equal(bidRes.status, 201);
+    const acceptRes = await apiReq<any>(`/bids/${bidRes.data.id}/accept`, { method: 'POST' }, conAcc.token);
+    assert.equal(acceptRes.status, 201);
+    const bookingId = acceptRes.data.booking.id as string;
+
+    await apiReq<any>(
+      `/bookings/${bookingId}/assign`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ vehicleId, driverId: drvCreate.data.id, acceptConditions: true }),
+      },
+      trAcc.token
+    );
+    await apiReq<any>(`/bookings/${bookingId}/pay`, { method: 'POST' }, conAcc.token);
+    await apiReq<any>(`/bookings/${bookingId}/test-capture`, { method: 'POST', body: '{}' }, conAcc.token);
+
+    const bkAfterPay = await apiReq<any>(`/bookings/${bookingId}`, {}, conAcc.token);
+    const tripId = bkAfterPay.data.trip?.id as string;
+    assert.ok(tripId);
+
+    // Engaged truck telemetry is now accessible to Consignor (200)
+    const conEngagedTel = await apiReq<any>(
+      `/service-connect/vehicles/${vehicleId}/telemetry`,
+      {},
+      conAcc.token
+    );
+    assert.equal(conEngagedTel.status, 200);
+
+    // Consignor CANNOT create repair requests directly (403)
+    const conRepairForbid = await apiReq<any>(
+      '/service-connect/repairs',
+      { method: 'POST', body: JSON.stringify({ vehicleId, issueSummary: 'Test' }) },
+      conAcc.token
+    );
+    assert.equal(conRepairForbid.status, 403);
+
+    // Driver files Roadside Breakdown SOS via signed Driver Gate Pass token
+    const passRes = await apiReq<any>(`/bookings/${bookingId}/driver-pass`, { method: 'POST', body: '{}' }, trAcc.token);
+    const driverToken = passRes.data.token as string;
+
+    const sosRes = await apiReq<any>(
+      `/driver-pass/${driverToken}/repair-request`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          categoryNeeded: 'GARAGE',
+          breakdownLocationLabel: 'Lonavala Exit KM 49',
+          issueSummary: 'Rear air brake chamber diaphragm rupture',
+          lat: 18.756,
+          lng: 73.404,
+          beforePhotoDataUrls: [tinyPngDataUrl],
+        }),
+      }
+    );
+    assert.equal(sosRes.status, 201);
+    const repairId = sosRes.data.repair.id as string;
+
+    // Driver Gate Pass shows activeRepair with ZERO pricing exposed
+    const driverPassView = await apiReq<any>(`/driver-pass/${driverToken}`);
+    assert.equal(driverPassView.status, 200);
+    assert.equal(driverPassView.data.activeRepair.id, repairId);
+    assert.equal(driverPassView.data.activeRepair.pricingHiddenForRole, true);
+    assert.deepEqual(driverPassView.data.activeRepair.estimates, []);
+
+    // Transporter explicitly assigns approved workshop -> workshop accepts -> submits inspection -> submits INITIAL estimate
+    const assignSp = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/assign`,
+      { method: 'POST', body: JSON.stringify({ providerId }) },
+      trAcc.token
+    );
+    assert.equal(assignSp.status, 200);
+
+    const spAccept = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/provider-response`,
+      { method: 'POST', body: JSON.stringify({ action: 'ACCEPT' }) },
+      spAcc.token
+    );
+    assert.equal(spAccept.status, 200);
+    assert.equal(spAccept.data.repair.status, 'INSPECTING');
+
+    const inspRes = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/inspection`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          mechanicName: 'Ramesh Mistry',
+          severity: 'CRITICAL',
+          findings: 'Air brake chamber cracked & slack adjuster worn out.',
+          estimatedCompletionHours: 4,
+          odometerKm: 192400,
+          photoPreviewDataUrls: [tinyPngDataUrl],
+        }),
+      },
+      spAcc.token
+    );
+    assert.equal(inspRes.status, 200);
+
+    const initEstRes = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/estimates`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'INITIAL',
+          title: 'Rear Brake Overhaul & Roadside Recovery',
+          items: [
+            {
+              catalogItemId: brakeCat.id,
+              sku: brakeCat.sku,
+              partName: brakeCat.name,
+              itemType: 'PART',
+              qty: 1,
+              unitPricePaise: 420000,
+              labourPaise: 120000,
+              gstPercent: 18,
+              warrantyDays: 180,
+            },
+          ],
+        }),
+      },
+      spAcc.token
+    );
+    assert.equal(initEstRes.status, 201);
+    const initEstId = initEstRes.data.estimate.id as string;
+
+    // Privacy & Authorization Matrix checks:
+    // - Consignor & Service Provider CANNOT approve estimates (403)
+    const spApproveForbid = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/estimates/${initEstId}/decision`,
+      { method: 'POST', body: JSON.stringify({ decision: 'APPROVE' }) },
+      spAcc.token
+    );
+    assert.equal(spApproveForbid.status, 403);
+    const conApproveForbid = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/estimates/${initEstId}/decision`,
+      { method: 'POST', body: JSON.stringify({ decision: 'APPROVE' }) },
+      conAcc.token
+    );
+    assert.equal(conApproveForbid.status, 403);
+
+    // - Consignor viewing repair, trip, or maintenance logbook gets zero repair pricing / 403
+    const conRepairView = await apiReq<any>(`/service-connect/repairs/${repairId}`, {}, conAcc.token);
+    assert.equal(conRepairView.status, 200);
+    assert.equal(conRepairView.data.repair.pricingHiddenForRole, true);
+    assert.deepEqual(conRepairView.data.repair.estimates, []);
+    assert.equal(conRepairView.data.repair.invoice, undefined);
+
+    const conTripView = await apiReq<any>(`/trips/${tripId}`, {}, conAcc.token);
+    assert.equal(conTripView.status, 200);
+    assert.equal(conTripView.data.activeRepair.pricingHiddenForRole, true);
+    assert.deepEqual(conTripView.data.activeRepair.estimates, []);
+
+    const conMaintForbid = await apiReq<any>(
+      `/service-connect/vehicles/${vehicleId}/maintenance`,
+      {},
+      conAcc.token
+    );
+    assert.equal(conMaintForbid.status, 403);
+    const conPdfForbid = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/invoice.pdf`,
+      {},
+      conAcc.token
+    );
+    assert.equal(conPdfForbid.status, 403);
+
+    // Transporter approves initial estimate -> workshop submits ADDITIONAL_EXPENSE -> Transporter approves
+    const trApproveInit = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/estimates/${initEstId}/decision`,
+      { method: 'POST', body: JSON.stringify({ decision: 'APPROVE' }) },
+      trAcc.token
+    );
+    assert.equal(trApproveInit.status, 200);
+    assert.equal(trApproveInit.data.repair.status, 'IN_REPAIR');
+
+    const addEstRes = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/estimates`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'ADDITIONAL_EXPENSE',
+          title: 'Copper Air Line Replacement',
+          reasonNote: 'Found corroded copper supply pipe during disassembly.',
+          items: [
+            {
+              partName: 'Heavy Air Supply Copper Line Kit',
+              itemType: 'PART',
+              qty: 1,
+              unitPricePaise: 95000,
+              labourPaise: 30000,
+              gstPercent: 18,
+              warrantyDays: 90,
+            },
+          ],
+        }),
+      },
+      spAcc.token
+    );
+    assert.equal(addEstRes.status, 201);
+    assert.equal(addEstRes.data.repair.status, 'ADDITIONAL_EXPENSE_PENDING');
+
+    const trApproveAdd = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/estimates/${addEstRes.data.estimate.id}/decision`,
+      { method: 'POST', body: JSON.stringify({ decision: 'APPROVE' }) },
+      trAcc.token
+    );
+    assert.equal(trApproveAdd.status, 200);
+    assert.equal(trApproveAdd.data.repair.status, 'IN_REPAIR');
+
+    // Workshop posts progress update + generates GST Tax Invoice -> Transporter pays invoice
+    await apiReq<any>(
+      `/service-connect/repairs/${repairId}/progress`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          stage: 'IN_REPAIR',
+          note: 'Pressure tested brakes at 8.5 bar; zero leakage.',
+          photoPreviewDataUrls: [tinyPngDataUrl],
+        }),
+      },
+      spAcc.token
+    );
+
+    const invGen = await apiReq<any>(`/service-connect/repairs/${repairId}/invoice`, { method: 'POST', body: '{}' }, spAcc.token);
+    assert.equal(invGen.status, 201);
+    assert.equal(invGen.data.invoice.paymentStatus, 'UNPAID');
+    assert.ok(invGen.data.invoice.grandTotalPaise > 0);
+
+    // Owner can view printable GST Tax Invoice HTML
+    const ownerHtmlInv = await fetch(`${baseUrl}/api/service-connect/repairs/${repairId}/invoice.pdf`, {
+      headers: { Authorization: `Bearer ${trAcc.token}` },
+    });
+    assert.equal(ownerHtmlInv.status, 200);
+    assert.match(String(ownerHtmlInv.headers.get('content-type') || ''), /text\/html/);
+
+    // Transporter pays repair invoice -> truck restored, receipt issued, maintenance logbook + part warranty saved
+    const payInv = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/pay-invoice`,
+      { method: 'POST', body: JSON.stringify({ paymentMethod: 'UPI / Nodal Escrow' }) },
+      trAcc.token
+    );
+    assert.equal(payInv.status, 200);
+    assert.equal(payInv.data.repair.status, 'COMPLETED');
+    assert.equal(payInv.data.invoice.paymentStatus, 'PAID');
+    assert.ok(payInv.data.invoice.receiptNumber);
+
+    // Role-curtailed WhatsApp dispatch (Driver message must contain zero ₹ pricing)
+    const waRes = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/whatsapp-dispatch`,
+      { method: 'POST', body: '{}' },
+      trAcc.token
+    );
+    assert.equal(waRes.status, 200);
+    assert.ok(waRes.data.messages.owner);
+    assert.ok(waRes.data.messages.driver);
+    assert.ok(waRes.data.messages.provider);
+    assert.ok(waRes.data.messages.admin);
+    assert.equal(waRes.data.messages.driver.message.includes('₹'), false);
+
+    // Maintenance logbook & replaced component warranty check
+    const maintRes = await apiReq<any>(
+      `/service-connect/vehicles/${vehicleId}/maintenance`,
+      {},
+      trAcc.token
+    );
+    assert.equal(maintRes.status, 200);
+    assert.ok(maintRes.data.maintenanceRecords.some((m: any) => m.repairRequestId === repairId));
+    assert.ok(maintRes.data.componentReplacements.some((c: any) => c.repairRequestId === repairId && c.warrantyExpiresAt));
+
+    // Manual preventive service log entry
+    const manualMaint = await apiReq<any>(
+      `/service-connect/vehicles/${vehicleId}/maintenance`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          serviceType: 'PREVENTIVE_SERVICE',
+          summary: '20,000 km hub greasing & wheel alignment',
+          odometerKm: 192600,
+          totalCostPaise: 320000,
+        }),
+      },
+      trAcc.token
+    );
+    assert.equal(manualMaint.status, 201);
+
+    // 4. Service Dispute & Admin Governance Resolution + Audit Trail
+    const dispRes = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/disputes`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          reason: 'Labour charge discrepancy on callout line',
+          description: 'Requesting Admin review of roadside callout overtime slab.',
+        }),
+      },
+      trAcc.token
+    );
+    assert.equal(dispRes.status, 201);
+
+    const adminOver = await apiReq<any>('/admin/service-connect/overview', {}, adminToken);
+    assert.equal(adminOver.status, 200);
+    assert.ok(adminOver.data.summary.openDisputesCount >= 1);
+    assert.ok(adminOver.data.auditLogs.some((l: any) => l.action === 'REPAIR_INVOICE_PAID_COMPLETED'));
+
+    const resolveDisp = await apiReq<any>(
+      `/admin/service-connect/disputes/${dispRes.data.dispute.id}/resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          resolution: 'Verified callout slab matches PRO tariff; ₹300 goodwill credit issued.',
+          refundAmountPaise: 30000,
+        }),
+      },
+      adminToken
+    );
+    assert.equal(resolveDisp.status, 200);
+    assert.equal(resolveDisp.data.dispute.status, 'RESOLVED');
+  });
+
+  it('enforces payment + admin KYC gate for Google Maps listing, exposes nearby workshop phone/tyres on truck proximity, and syncs 3-way repair updates cleanly', async () => {
+    const createAccount = async (
+      phone: string,
+      role: 'CONSIGNOR' | 'TRANSPORTER' | 'SERVICE_PROVIDER',
+      name: string,
+      companyName: string,
+      city: string,
+      extra: Record<string, unknown> = {}
+    ) => {
+      const otp = await apiReq('/auth/otp/request', {
+        method: 'POST',
+        body: JSON.stringify({ phone, mode: 'register', role }),
+      });
+      assert.equal(otp.status, 200);
+      const ver = await apiReq('/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          phone,
+          code: otp.data.sandboxHint,
+          mode: 'register',
+          role,
+          name,
+          companyName,
+          city,
+          ...extra,
+        }),
+      });
+      assert.equal(ver.status, 200);
+      return ver.data as { token: string; user: { id: string; companyId: string }; company: { id: string } };
+    };
+
+    const conAcc = await createAccount('9877001101', 'CONSIGNOR', 'Kalyan Cement Works', 'Kalyan Cement Pvt Ltd', 'Thane');
+    const trAcc = await createAccount('9877001102', 'TRANSPORTER', 'Sahyadri Carriers', 'Sahyadri Roadlines', 'Thane');
+    const spAcc = await createAccount(
+      '9877001103',
+      'SERVICE_PROVIDER',
+      'Ganesh Owner',
+      'Shri Ganesh Highway Tyres & Spares Test',
+      'Thane',
+      {
+        categories: ['GARAGE', 'TYRE_SHOP', 'PARTS_SUPPLIER'],
+        lat: 19.276,
+        lng: 73.045,
+        serviceRadiusKm: 75,
+        address: 'NH-3 Mankoli Naka, Bhiwandi, Thane',
+      }
+    );
+
+    const meBefore = await apiReq<any>('/service-connect/providers/me', {}, spAcc.token);
+    assert.equal(meBefore.status, 200);
+    const providerId = meBefore.data.provider.id as string;
+    assert.equal(meBefore.data.provider.mapListed, false);
+
+    // 1. Workshop pays subscription FIRST while Admin KYC is still PENDING -> MUST stay hidden from Google Maps!
+    const chk = await apiReq<any>(
+      '/service-connect/providers/me/subscription/checkout',
+      { method: 'POST', body: JSON.stringify({ planCode: 'BASIC' }) },
+      spAcc.token
+    );
+    assert.equal(chk.status, 201);
+    const conf = await apiReq<any>(
+      '/service-connect/providers/me/subscription/confirm',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          subscriptionId: chk.data.subscription.id,
+          razorpayOrderId: chk.data.razorpayOrderId,
+          paymentRef: 'pay_gate_test_001',
+        }),
+      },
+      spAcc.token
+    );
+    assert.equal(conf.status, 200);
+    assert.equal(conf.data.provider.paymentCompleted, true);
+    assert.equal(conf.data.provider.kycApproved, false);
+    assert.equal(conf.data.provider.mapListed, false);
+
+    const nearbyPaidPendingKyc = await apiReq<any>(
+      '/service-connect/providers/nearby?lat=19.27&lng=73.04&radiusKm=50',
+      {},
+      trAcc.token
+    );
+    assert.equal(nearbyPaidPendingKyc.data.providers.some((p: any) => p.id === providerId), false);
+
+    // Passing trucks endpoint must be empty while hidden from Google Maps
+    const passingHidden = await apiReq<any>('/service-connect/fleet/passing-trucks', {}, spAcc.token);
+    assert.equal(passingHidden.status, 200);
+    assert.deepEqual(passingHidden.data.trucks, []);
+
+    // Add tyre stock while pending KYC
+    const catRes = await apiReq<any>('/service-connect/catalog', {}, spAcc.token);
+    const tyreSku = catRes.data.catalog.find((c: any) => c.category === 'TYRES_WHEELS') || catRes.data.catalog[0];
+    await apiReq<any>(
+      '/service-connect/providers/me/pricing',
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          items: [
+            {
+              catalogItemId: tyreSku.id,
+              unitPricePaise: 2450000,
+              labourChargePaise: 60000,
+              inStock: true,
+              stockQty: 12,
+              warrantyDays: 365,
+            },
+          ],
+        }),
+      },
+      spAcc.token
+    );
+
+    // 2. Admin approves KYC -> BOTH Paid + KYC Approved now true -> workshop goes LIVE on Google Maps
+    const approveRes = await apiReq<any>(
+      `/admin/service-connect/providers/${providerId}/review`,
+      { method: 'POST', body: JSON.stringify({ decision: 'APPROVED', grantTrial: false }) },
+      adminToken
+    );
+    assert.equal(approveRes.status, 200);
+    assert.equal(approveRes.data.provider.mapListed, true);
+
+    const nearbyAfterApprove = await apiReq<any>(
+      '/service-connect/providers/nearby?lat=19.27&lng=73.04&radiusKm=50',
+      {},
+      trAcc.token
+    );
+    const listedEntry = nearbyAfterApprove.data.providers.find((p: any) => p.id === providerId);
+    assert.ok(listedEntry);
+    assert.equal(listedEntry.mapListed, true);
+    assert.ok(listedEntry.inStockCount >= 1);
+
+    // 3. Create Truck, Driver & Engaged Trip passing near Bhiwandi (19.280, 73.050)
+    const vehCreate = await apiReq<any>(
+      '/vehicles',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          regNo: 'MH 04 GR 5511',
+          category: '32ft Closed Container',
+          capacityMt: 18,
+          ownerCompanyId: trAcc.company.id,
+          ownerContactName: 'Sahyadri Carriers',
+          ownerPhone: '9877001102',
+          driverName: 'Manoj Chauhan',
+          driverPhone: '9877001109',
+          availableCity: 'Thane',
+          preferredDest: 'Pune',
+          currentLat: 19.28,
+          currentLng: 73.05,
+          approveNow: true,
+          listAvailable: true,
+          verifyWithParivahan: false,
+        }),
+      },
+      adminToken
+    );
+    assert.equal(vehCreate.status, 201);
+    const vehicleId = vehCreate.data.id as string;
+
+    const drvCreate = await apiReq<any>(
+      '/drivers',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Manoj Chauhan',
+          phone: '9877001109',
+          dlNumber: 'MH0420160099111',
+          dlClasses: ['TRANS', 'HMV'],
+          consentAccepted: true,
+          transporterCompanyId: trAcc.company.id,
+        }),
+      },
+      adminToken
+    );
+    assert.equal(drvCreate.status, 201);
+
+    const loadRes = await apiReq<any>(
+      '/loads',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          originCity: 'Thane',
+          originAddress: 'Bhiwandi Industrial Corridor',
+          factoryName: 'Kalyan Cement Bagging Plant',
+          destCity: 'Pune',
+          destAddress: 'Chakan Logistics Hub',
+          distanceKm: 150,
+          material: 'Cement Bags',
+          weightMt: 16,
+          vehicleType: '32ft Closed Container',
+          budgetPaise: 3600000,
+          publishNow: true,
+        }),
+      },
+      conAcc.token
+    );
+    assert.equal(loadRes.status, 201);
+
+    const bidRes = await apiReq<any>(
+      `/loads/${loadRes.data.id}/bids`,
+      { method: 'POST', body: JSON.stringify({ amountPaise: 3500000, advancePercent: 20, vehicleId }) },
+      trAcc.token
+    );
+    const acceptRes = await apiReq<any>(`/bids/${bidRes.data.id}/accept`, { method: 'POST' }, conAcc.token);
+    const bookingId = acceptRes.data.booking.id as string;
+
+    await apiReq<any>(
+      `/bookings/${bookingId}/assign`,
+      { method: 'PATCH', body: JSON.stringify({ vehicleId, driverId: drvCreate.data.id, acceptConditions: true }) },
+      trAcc.token
+    );
+    await apiReq<any>(`/bookings/${bookingId}/pay`, { method: 'POST' }, conAcc.token);
+    await apiReq<any>(`/bookings/${bookingId}/test-capture`, { method: 'POST', body: '{}' }, conAcc.token);
+    const bkRes = await apiReq<any>(`/bookings/${bookingId}`, {}, conAcc.token);
+    const tripId = bkRes.data.trip.id as string;
+
+    // Push live GPS telemetry ping near Bhiwandi workshop -> verify proximity detection + passing truck visibility
+    const telRes = await apiReq<any>(
+      `/service-connect/vehicles/${vehicleId}/telemetry`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          lat: 19.281,
+          lng: 73.049,
+          locationLabel: 'NH-3 Mankoli Bridge, Bhiwandi',
+          speedKmph: 42,
+        }),
+      },
+      trAcc.token
+    );
+    assert.equal(telRes.status, 201);
+    assert.ok(Array.isArray(telRes.data.nearbyWorkshops));
+    const nearMatch = telRes.data.nearbyWorkshops.find((w: any) => w.id === providerId);
+    assert.ok(nearMatch);
+    assert.equal(nearMatch.phone, '+919877001103');
+    assert.ok(nearMatch.inStockParts.some((s: string) => s.includes(tyreSku.name)));
+
+    // Workshop now sees the passing truck on its map radar
+    const passingLive = await apiReq<any>('/service-connect/fleet/passing-trucks', {}, spAcc.token);
+    assert.equal(passingLive.status, 200);
+    assert.ok(passingLive.data.trucks.some((t: any) => t.vehicleId === vehicleId));
+
+    // Trip endpoint & Driver Gate Pass both surface nearbyWorkshops with workshop phone & stock
+    const tripView = await apiReq<any>(`/trips/${tripId}`, {}, trAcc.token);
+    assert.equal(tripView.status, 200);
+    assert.ok(tripView.data.nearbyWorkshops.some((w: any) => w.id === providerId && w.phone === '+919877001103'));
+
+    const passCreate = await apiReq<any>(`/bookings/${bookingId}/driver-pass`, { method: 'POST', body: '{}' }, trAcc.token);
+    const driverToken = passCreate.data.token as string;
+    const drvView = await apiReq<any>(`/driver-pass/${driverToken}`);
+    assert.equal(drvView.status, 200);
+    assert.ok(drvView.data.nearbyWorkshops.some((w: any) => w.id === providerId && w.phone === '+919877001103'));
+
+    // 4. 3-way synchronization: Driver initiates tyre SOS to this specific workshop -> Workshop accepts & logs progress -> Consignor notified with zero ₹
+    const sosRes = await apiReq<any>(
+      `/driver-pass/${driverToken}/repair-request`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          categoryNeeded: 'TYRE_SHOP',
+          providerId,
+          breakdownLocationLabel: 'NH-3 Mankoli Naka',
+          issueSummary: 'Rear outer radial tyre sidewall cut — needs 295/80R22.5 replacement',
+          lat: 19.281,
+          lng: 73.049,
+        }),
+      }
+    );
+    assert.equal(sosRes.status, 201);
+    const repairId = sosRes.data.repair.id as string;
+    assert.equal(sosRes.data.repair.providerId, providerId);
+
+    const accJob = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/provider-response`,
+      { method: 'POST', body: JSON.stringify({ action: 'ACCEPT' }) },
+      spAcc.token
+    );
+    assert.equal(accJob.status, 200);
+    assert.equal(accJob.data.repair.status, 'INSPECTING');
+
+    const progJob = await apiReq<any>(
+      `/service-connect/repairs/${repairId}/progress`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          stage: 'IN_REPAIR',
+          note: 'Mounted new radial tyre ₹24,500 & balanced wheel hub.',
+        }),
+      },
+      spAcc.token
+    );
+    assert.equal(progJob.status, 200);
+
+    // Consignor sees synchronized progress timeline on Trip screen without any ₹ cost leakage
+    const conTripSync = await apiReq<any>(`/trips/${tripId}`, {}, conAcc.token);
+    assert.equal(conTripSync.status, 200);
+    assert.equal(conTripSync.data.activeRepair.status, 'IN_REPAIR');
+    assert.equal(conTripSync.data.activeRepair.pricingHiddenForRole, true);
+    assert.equal(
+      conTripSync.data.activeRepair.progressUpdates.some((u: any) => u.note.includes('₹')),
+      false
+    );
+
+    // Consignor notifications contain synchronized repair milestone alert with zero ₹ figures
+    const conNotifs = await apiReq<any>('/notifications', {}, conAcc.token);
+    const repairNotifs = (conNotifs.data.items as any[]).filter((n) => n.category === 'SERVICE');
+    assert.ok(repairNotifs.length >= 2);
+    assert.equal(repairNotifs.some((n) => `${n.title} ${n.body}`.includes('₹')), false);
+
+    // Driver Gate Pass also reflects IN_REPAIR & workshop phone
+    const drvSync = await apiReq<any>(`/driver-pass/${driverToken}`);
+    assert.equal(drvSync.status, 200);
+    assert.equal(drvSync.data.activeRepair.status, 'IN_REPAIR');
+    assert.equal(drvSync.data.activeRepair.providerPhone, '+919877001103');
+  });
 });
+
 
 

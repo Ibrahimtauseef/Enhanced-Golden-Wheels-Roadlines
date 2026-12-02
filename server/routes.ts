@@ -18,6 +18,12 @@ import {
   type ParivahanVehicleVerifyResult,
 } from './parivahan';
 import { compileTripInvoice, renderTripInvoicePdf } from './pdfInvoice';
+import {
+  buildNearbyWorkshopList,
+  haversineDistanceKm,
+  sanitizeRepairForViewer,
+} from './serviceConnectAccess';
+import { registerServiceConnectRoutes } from './serviceConnectRoutes';
 import { db } from './store';
 import { INDIA_STATES_DIRECTORY } from '../src/data/indiaLocations';
 import type {
@@ -83,8 +89,15 @@ const ALLOWED_UPLOAD_DOC_TYPES: DocType[] = [
   'CHASSIS_RUB',
   'DRIVER_PHOTO',
   'TRUCK_PHOTO',
+  'WORKSHOP_LICENSE',
+  'SHOP_PHOTO',
+  'SHOP_VIDEO',
+  'REPAIR_BEFORE_PHOTO',
+  'REPAIR_PROGRESS_PHOTO',
+  'REPAIR_INVOICE',
+  'REPAIR_RECEIPT',
 ];
-const PHOTO_ONLY_DOC_TYPES: DocType[] = ['DRIVER_PHOTO', 'TRUCK_PHOTO'];
+const PHOTO_ONLY_DOC_TYPES: DocType[] = ['DRIVER_PHOTO', 'TRUCK_PHOTO', 'SHOP_PHOTO', 'REPAIR_BEFORE_PHOTO', 'REPAIR_PROGRESS_PHOTO'];
 const ALLOWED_DOC_MIMES = ['application/pdf', 'image/png', 'image/jpeg', 'image/webp'];
 const ALLOWED_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp'];
 
@@ -101,6 +114,13 @@ const DOC_DEFAULT_TITLES: Record<DocType, string> = {
   CHASSIS_RUB: 'Chassis Pencil-Rub Impression',
   DRIVER_PHOTO: 'Driver Live Photo / Portrait',
   TRUCK_PHOTO: 'Truck Photo (Registration & Body)',
+  WORKSHOP_LICENSE: 'Workshop / Garage Trade Licence',
+  SHOP_PHOTO: 'Geo-Tagged Workshop Storefront Photo',
+  SHOP_VIDEO: 'Geo-Tagged Workshop Walkthrough Video',
+  REPAIR_BEFORE_PHOTO: 'Breakdown / Pre-Repair Inspection Photo',
+  REPAIR_PROGRESS_PHOTO: 'Repair Work-in-Progress Photo',
+  REPAIR_INVOICE: 'Workshop Repair Tax Invoice',
+  REPAIR_RECEIPT: 'Workshop Payment Receipt',
 };
 
 function validateDocUploadPayload(
@@ -3527,23 +3547,33 @@ export function registerRoutes(app: Express) {
       }
 
       if (!user) {
-        if (!['CONSIGNOR', 'TRANSPORTER'].includes(role)) {
-          return { status: 400, error: 'New accounts can register as CONSIGNOR or TRANSPORTER.' };
+        if (!['CONSIGNOR', 'TRANSPORTER', 'SERVICE_PROVIDER'].includes(role)) {
+          return {
+            status: 400,
+            error: 'New accounts can register as CONSIGNOR, TRANSPORTER, or SERVICE_PROVIDER.',
+          };
         }
         isNewUser = true;
         const now = new Date().toISOString();
         const compId = `comp-${crypto.randomUUID().slice(0, 8)}`;
         const resolvedDest =
           role === 'TRANSPORTER' ? primaryDestCity || undefined : primaryDestCity || undefined;
+        const resolvedCompanyName =
+          companyName ||
+          (role === 'CONSIGNOR'
+            ? 'New Consignor Enterprise'
+            : role === 'SERVICE_PROVIDER'
+            ? 'New Highway Garage & Spares'
+            : 'New Fleet Partner');
         state.companies.push({
           id: compId,
-          name: companyName || (role === 'CONSIGNOR' ? 'New Consignor Enterprise' : 'New Fleet Partner'),
+          name: resolvedCompanyName,
           gstin,
           pan: gstin.length >= 12 ? gstin.slice(2, 12) : '',
           city,
           primaryOriginCity: city,
           primaryDestCity: resolvedDest,
-          kyc: 'APPROVED',
+          kyc: role === 'SERVICE_PROVIDER' ? 'PENDING' : 'APPROVED',
           rating: 4.5,
           createdAt: now,
         });
@@ -3565,13 +3595,49 @@ export function registerRoutes(app: Express) {
         user = {
           id: `user-${crypto.randomUUID().slice(0, 8)}`,
           phone,
-          name: name || (role === 'TRANSPORTER' ? 'Fleet Partner' : 'Marketplace Partner'),
+          name:
+            name ||
+            (role === 'TRANSPORTER'
+              ? 'Fleet Partner'
+              : role === 'SERVICE_PROVIDER'
+              ? 'Workshop Partner'
+              : 'Marketplace Partner'),
           role,
           companyId: compId,
           otpVerifiedAt: now,
           createdAt: now,
         };
         state.users.push(user);
+
+        if (role === 'SERVICE_PROVIDER') {
+          const hubCoords = resolveHubCoords(city);
+          state.serviceProviders.push({
+            id: `sp-${crypto.randomUUID().slice(0, 8)}`,
+            companyId: compId,
+            userId: user.id,
+            businessName: resolvedCompanyName,
+            ownerName: user.name,
+            phone,
+            whatsappPhone: phone,
+            categories: ['GARAGE', 'MECHANIC'],
+            city,
+            address: `${city} Highway Transport Nagar`,
+            lat: hubCoords ? hubCoords[0] : 19.076,
+            lng: hubCoords ? hubCoords[1] : 72.8777,
+            serviceRadiusKm: 100,
+            highwayCorridors: [],
+            is24x7: true,
+            gstin,
+            approvalStatus: 'PENDING',
+            rating: 4.5,
+            reviewCount: 0,
+            avgResponseMinutes: 30,
+            subscriptionPlan: 'BASIC',
+            subscriptionStatus: 'PENDING_PAYMENT',
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
       } else {
         user.otpVerifiedAt = new Date().toISOString();
       }
@@ -8964,6 +9030,18 @@ Rules:
               d.name.trim().toLowerCase() === rawBooking.driverName!.trim().toLowerCase()
           )
         : undefined);
+    const activeRepair = state.repairRequests.find(
+      (rr) =>
+        (rr.tripId === trip.id || rr.vehicleId === trip.vehicleId) &&
+        !['COMPLETED', 'CANCELLED'].includes(rr.status)
+    );
+    const latestPing = trip.pings[trip.pings.length - 1];
+    const refLat = rawVehicle?.currentLat ?? latestPing?.lat;
+    const refLng = rawVehicle?.currentLng ?? latestPing?.lng;
+    const nearbyWorkshops = buildNearbyWorkshopList(state, refLat, refLng, {
+      radiusKm: 1500,
+      includeOutOfRadius: true,
+    }).slice(0, 8);
     res.json({
       trip,
       booking,
@@ -8976,6 +9054,8 @@ Rules:
       transporterReviewCount: transporterCompany?.reviewCount ?? 0,
       driverRating: driver?.rating ?? 4.8,
       driverReviewCount: driver?.reviewCount ?? 0,
+      activeRepair: activeRepair ? sanitizeRepairForViewer(activeRepair, req.auth!.role) : null,
+      nearbyWorkshops,
     });
   });
 
@@ -9848,9 +9928,13 @@ Rules:
     }
   });
 
-  app.get('/api/trips/:id/invoice', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.get('/api/trips/:id/invoice', requireAuth, requireRole('CONSIGNOR', 'TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
     const state = db.read();
-    const compiled = compileTripInvoice(state, req.params.id, req.auth!.role);
+    const compiled = compileTripInvoice(
+      state,
+      req.params.id,
+      req.auth!.role as 'CONSIGNOR' | 'TRANSPORTER' | 'ADMIN'
+    );
     if (!compiled.ok) {
       res.status(compiled.status).json({ message: compiled.message });
       return;
@@ -9866,9 +9950,13 @@ Rules:
     res.json(compiled.invoice);
   });
 
-  app.get('/api/trips/:id/invoice.pdf', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.get('/api/trips/:id/invoice.pdf', requireAuth, requireRole('CONSIGNOR', 'TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
     const state = db.read();
-    const compiled = compileTripInvoice(state, req.params.id, req.auth!.role);
+    const compiled = compileTripInvoice(
+      state,
+      req.params.id,
+      req.auth!.role as 'CONSIGNOR' | 'TRANSPORTER' | 'ADMIN'
+    );
     if (!compiled.ok) {
       res.status(compiled.status).json({ message: compiled.message });
       return;
@@ -9962,6 +10050,14 @@ Rules:
       };
       trip.pings.push(ping);
       trip.etaText = `${Math.max(1, 5 - trip.pings.length)} hrs remaining · ${locationLabel}`;
+      const vehicle = state.vehicles.find((v) => v.id === trip.vehicleId);
+      if (vehicle) {
+        vehicle.currentLat = ping.lat;
+        vehicle.currentLng = ping.lng;
+        vehicle.currentLocationLabel = locationLabel;
+        vehicle.gpsUpdatedAt = ping.at;
+        vehicle.lastTelemetryAt = ping.at;
+      }
       const milestoneKey = req.body?.milestoneKey as TripMilestone['key'] | undefined;
       if (milestoneKey) {
         const ms = trip.milestones.find((m) => m.key === milestoneKey);
@@ -9970,7 +10066,11 @@ Rules:
           ms.location = locationLabel;
         }
       }
-      return { status: 201, ping, trip };
+      const nearbyWorkshops = buildNearbyWorkshopList(state, ping.lat, ping.lng, {
+        radiusKm: 1500,
+        includeOutOfRadius: true,
+      }).slice(0, 8);
+      return { status: 201, ping, trip, vehicle, nearbyWorkshops };
     });
 
     if ('message' in out) {
@@ -9978,7 +10078,28 @@ Rules:
       return;
     }
     broadcastEvent('trip:ping', { tripId: out.trip.id, ping: out.ping, trip: out.trip });
-    res.status(201).json(out.ping);
+    if (out.vehicle) {
+      broadcastEvent('service:gps-ping', {
+        vehicleId: out.vehicle.id,
+        regNo: out.vehicle.regNo,
+        lat: out.ping.lat,
+        lng: out.ping.lng,
+        locationLabel: out.ping.locationLabel,
+        speedKmph: out.ping.speedKmph,
+        recordedAt: out.ping.at,
+      });
+    }
+    if (out.vehicle && out.nearbyWorkshops.length > 0) {
+      broadcastEvent('service:nearby-workshop', {
+        vehicleId: out.vehicle.id,
+        regNo: out.vehicle.regNo,
+        lat: out.ping.lat,
+        lng: out.ping.lng,
+        locationLabel: out.ping.locationLabel,
+        workshops: out.nearbyWorkshops.slice(0, 5),
+      });
+    }
+    res.status(201).json({ ...out.ping, nearbyWorkshops: out.nearbyWorkshops });
   });
 
   app.post('/api/trips/:id/deliver', requireAuth, requireRole('TRANSPORTER', 'ADMIN'), (req: AuthedRequest, res: Response) => {
@@ -11376,8 +11497,20 @@ Rules:
       res.status(404).json({ message: 'Invalid or expired Driver Gate Pass link.' });
       return;
     }
-    const { booking, trip } = verified;
+    const { booking, trip, vehicle } = verified;
     const dossier = buildRoleCurtailedDossier(state, booking, 'DRIVER', '');
+    const activeRepair = state.repairRequests.find(
+      (rr) =>
+        (rr.tripId === trip.id || rr.bookingId === booking.id || (verified.vehicle && rr.vehicleId === verified.vehicle.id)) &&
+        !['COMPLETED', 'CANCELLED'].includes(rr.status)
+    );
+    const latestPing = trip.pings[trip.pings.length - 1];
+    const refLat = vehicle?.currentLat ?? latestPing?.lat;
+    const refLng = vehicle?.currentLng ?? latestPing?.lng;
+    const nearbyWorkshops = buildNearbyWorkshopList(state, refLat, refLng, {
+      radiusKm: 1500,
+      includeOutOfRadius: true,
+    }).slice(0, 8);
     res.json({
       dossier,
       trip: {
@@ -11392,6 +11525,153 @@ Rules:
         podFileKey: trip.podFileKey,
         milestones: trip.milestones,
       },
+      vehicleLocation: vehicle
+        ? {
+            vehicleId: vehicle.id,
+            regNo: vehicle.regNo,
+            lat: refLat,
+            lng: refLng,
+            locationLabel: vehicle.currentLocationLabel || latestPing?.locationLabel || vehicle.availableCity,
+            gpsUpdatedAt: vehicle.gpsUpdatedAt || latestPing?.at,
+          }
+        : null,
+      activeRepair: activeRepair ? sanitizeRepairForViewer(activeRepair, 'DRIVER') : null,
+      nearbyWorkshops,
+    });
+  });
+
+  app.post('/api/driver-pass/:token/location', (req: Request, res: Response) => {
+    const lat = Number(req.body?.lat);
+    const lng = Number(req.body?.lng);
+    const speedKmph = Math.max(0, Math.round(Number(req.body?.speedKmph || 0)));
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      res.status(400).json({ message: 'Valid GPS latitude and longitude are required.' });
+      return;
+    }
+    const locationLabel = String(
+      req.body?.locationLabel || `Live GPS (${lat.toFixed(4)}° N, ${lng.toFixed(4)}° E)`
+    )
+      .trim()
+      .slice(0, 180);
+
+    const out = db.transaction((state) => {
+      const verified = verifyDriverPassToken(req.params.token, state);
+      if (!verified) return { status: 404, message: 'Invalid or expired Driver Gate Pass.' };
+      const { trip, vehicle } = verified;
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+
+      if (vehicle) {
+        vehicle.currentLat = lat;
+        vehicle.currentLng = lng;
+        vehicle.currentLocationLabel = locationLabel;
+        vehicle.gpsUpdatedAt = nowIso;
+        vehicle.lastTelemetrySource = 'DRIVER_APP';
+        vehicle.lastTelemetryAt = nowIso;
+
+        const lastTel = state.vehicleTelemetryPoints
+          .filter((p) => p.vehicleId === vehicle.id)
+          .sort((a, b) => new Date(b.recordedAt).getTime() - new Date(a.recordedAt).getTime())[0];
+        const movedKm = lastTel ? haversineDistanceKm(lastTel.lat, lastTel.lng, lat, lng) : 999;
+        const elapsedMs = lastTel ? nowMs - new Date(lastTel.recordedAt).getTime() : 999_999;
+        if (movedKm >= 0.1 || elapsedMs >= 10_000) {
+          state.vehicleTelemetryPoints.push({
+            id: `tel-${crypto.randomUUID().slice(0, 8)}`,
+            vehicleId: vehicle.id,
+            regNo: vehicle.regNo,
+            companyId: vehicle.ownerId,
+            providerType: 'DRIVER_APP',
+            lat,
+            lng,
+            speedKmph,
+            ignitionOn: speedKmph > 0,
+            odometerKm: vehicle.odometerKm,
+            locationLabel,
+            recordedAt: nowIso,
+            ingestedAt: nowIso,
+            rawSourceRef: 'driver-pass-live',
+          });
+        }
+      }
+
+      if (!trip.deliveredAt) {
+        const lastPing = trip.pings[trip.pings.length - 1];
+        const movedPingKm = lastPing ? haversineDistanceKm(lastPing.lat, lastPing.lng, lat, lng) : 999;
+        const elapsedPingMs = lastPing ? nowMs - new Date(lastPing.at).getTime() : 999_999;
+        if (movedPingKm >= 0.25 || elapsedPingMs >= 15_000) {
+          trip.pings.push({
+            id: `ping-${crypto.randomUUID().slice(0, 8)}`,
+            tripId: trip.id,
+            lat,
+            lng,
+            locationLabel,
+            speedKmph,
+            at: nowIso,
+          });
+        }
+        if (trip.startedAt) {
+          trip.etaText = `Live corridor (${speedKmph} km/h) · ${locationLabel}`;
+        }
+      }
+
+      const nearestWorkshops = buildNearbyWorkshopList(state, lat, lng, {
+        radiusKm: 1500,
+        includeOutOfRadius: true,
+      }).slice(0, 8);
+
+      return {
+        status: 200,
+        lat,
+        lng,
+        locationLabel,
+        recordedAt: nowIso,
+        trip,
+        vehicle,
+        nearestWorkshops,
+      };
+    });
+
+    if ('message' in out) {
+      res.status(out.status).json({ message: out.message });
+      return;
+    }
+
+    if (out.vehicle) {
+      broadcastEvent('service:gps-ping', {
+        vehicleId: out.vehicle.id,
+        regNo: out.vehicle.regNo,
+        lat: out.lat,
+        lng: out.lng,
+        locationLabel: out.locationLabel,
+        speedKmph,
+        recordedAt: out.recordedAt,
+      });
+      if (out.nearestWorkshops.length > 0) {
+        broadcastEvent('service:nearby-workshop', {
+          vehicleId: out.vehicle.id,
+          regNo: out.vehicle.regNo,
+          lat: out.lat,
+          lng: out.lng,
+          locationLabel: out.locationLabel,
+          workshops: out.nearestWorkshops.slice(0, 5),
+        });
+      }
+    }
+    broadcastEvent('trip:ping', {
+      tripId: out.trip.id,
+      trip: out.trip,
+      lat: out.lat,
+      lng: out.lng,
+      locationLabel: out.locationLabel,
+    });
+
+    res.json({
+      ok: true,
+      lat: out.lat,
+      lng: out.lng,
+      locationLabel: out.locationLabel,
+      recordedAt: out.recordedAt,
+      nearbyWorkshops: out.nearestWorkshops,
     });
   });
 
@@ -14924,5 +15204,11 @@ Keep responses practical, structured in 2–5 short sentences or bullet points.`
         message: 'Unable to reach Gemini support service right now. Please verify GEMINI_API_KEY or use the FAQ / Support Desk contact tabs.',
       });
     }
+  });
+
+  registerServiceConnectRoutes(app, {
+    verifyDriverPassToken,
+    pushNotification,
+    getWebhookSecret,
   });
 }
